@@ -736,10 +736,12 @@
     var known=finiteVector(qDeg,6);
     var grip=Number.isFinite(gripDeg)?gripDeg:null;
     var labelChanged=known!==poseKnown || (grip===null)!==(lastGrip===null);
-    var changed=labelChanged || lastGrip!==grip;
+    // 仅判断是否重绘时对齐二进制遥测的精度。有效性单独判断，反馈丢失仍立即遮挡。
+    var changed=labelChanged || (grip!==null && Math.fround(lastGrip)!==Math.fround(grip));
     lastGrip=grip;poseKnown=known;
     if(known)for(var i=0;i<6;i+=1){
-      if(lastQ[i]!==qDeg[i]){lastQ[i]=qDeg[i];changed=poseDirty=true;}
+      if(Math.fround(lastQ[i])!==Math.fround(qDeg[i]))changed=poseDirty=true;
+      lastQ[i]=qDeg[i];
     }
     if(ready && labelChanged){
       if (activeView === api && (!known || grip === null)) renderer.domElement.style.visibility="hidden";

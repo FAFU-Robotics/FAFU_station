@@ -317,6 +317,19 @@ async function main() {
       await delay(100);
       assert.ok(Math.abs((await evaluate('StationUI.snapshot().arm.q_deg[0]'))-beforeDrag)<1e-4,"未启用仿真拖动时姿态应保持；允许 JSON 与 float32 遥测的舍入差异");
       const {manualOnce}=require("./simulation_session.js");
+      // 切回手动页后，等三维视图就绪且多帧读数连续有效，再开始测试焦点和拖动。
+      await wait(`(()=>{
+        const s=StationUI.deviceState(),a=StationUI.snapshot().arm;
+        const ready=s.manual && s.hudAge<100 && a.recording && a.ctrl_mode==="Gravity" &&
+          !document.getElementById("simTeachEnabled").disabled &&
+          document.querySelector("#arm3dHost canvas")?.style.visibility==="visible";
+        if(!ready){window.teachReady=null;return false;}
+        const stamp=StationUI.snapshot().hud_seq;
+        if(!window.teachReady)window.teachReady={stamp,at:performance.now(),loss:controlLosses.at(-1)};
+        const start=window.teachReady;
+        if(start.loss!==controlLosses.at(-1)){window.teachReady=null;return false;}
+        return stamp!==start.stamp && performance.now()-start.at>=250;
+      })()`);
       await manualOnce(wait,()=>document.getElementById("simTeachEnabled").click());
       await wait('!document.querySelectorAll("[data-jn]")[0].disabled');
       await evaluate(`(()=>{
@@ -489,6 +502,13 @@ async function main() {
     await run("high-rate feedback is coalesced and hidden windows suspend all pose work",async()=>{
       await evaluate('location.hash="#/arm/control"');
       await wait('document.querySelector("#arm3dHost canvas") && renderStats.lastScene!==previewScene');
+      // 同一静止姿态的 JSON 和二进制反馈精度不同，来回切换不能引起持续重绘。
+      await evaluate('window.stillPose=[3.8586185925,5.14482479,5.14482479,0,0,0];Arm3D.setPose(stillPose,43.12)');
+      await wait('Math.abs(firstJoint(renderStats.lastScene)[2]-Math.sin(stillPose[0]*Math.PI/360))<1e-6');
+      const still=await evaluate('renderStats.renders');
+      await evaluate('Arm3D.setPose(stillPose.map(Math.fround),Math.fround(43.12))');
+      await delay(250);
+      assert.equal(await evaluate('renderStats.renders'),still,"遥测舍入差异不应触发绘制");
       if(await evaluate('renderStats.canFence')){
         // 模拟上一帧长时间未完成。状态照收，只能画最终姿态，丢反馈当下必须遮掉旧画面。
         const before=await evaluate('renderStats.busy=true;renderStats.polled=0;renderStats.renders');
