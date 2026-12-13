@@ -317,7 +317,8 @@ def _spawn_local_station(web_only: bool = False, *, port: int = DEFAULT_PORT) ->
         return None
     if web_only:
         cmd.append("--web-only")
-    if _live_arm_wanted():
+    live = _live_arm_wanted()
+    if live:
         cmd.extend(["--arm", "fafu", "--allow-motion", "--camera", "auto"])
         env["STATION_ARM_WATCH"] = "1"
         env["STATION_CAMERA_WATCH"] = "1"
@@ -336,13 +337,12 @@ def _spawn_local_station(web_only: bool = False, *, port: int = DEFAULT_PORT) ->
         **bundle_options,
     }
     if os.name == "nt":
-        # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
-        # so closing the GUI / console job cannot take 9400/9470 with it.
-        kwargs["creationflags"] = (
-            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            | 0x08000000
-            | 0x01000000
-        )
+        # 纯仿真留在父作业内。受限的 Windows 作业可能拒绝子进程脱离。
+        # 真机控制不能随桌面窗口退出，保留独立启动要求，失败时不降级重试。
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        if live or cfg.arm_allow_motion or cfg.arm not in ("sim", "mock"):
+            flags |= subprocess.CREATE_BREAKAWAY_FROM_JOB
+        kwargs["creationflags"] = flags
     else:
         kwargs["start_new_session"] = True
     _log("spawn " + " ".join(cmd))

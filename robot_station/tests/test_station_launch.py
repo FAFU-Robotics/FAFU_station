@@ -134,7 +134,7 @@ class StationLaunchFilesTests(unittest.TestCase):
         self.assertIn('snap.get("code_rev")', server)
         self.assertIn("web lost, motion still up", desktop)
         self.assertNotIn('"--replace"', desktop)
-        self.assertIn("0x01000000", desktop)
+        self.assertIn("subprocess.CREATE_BREAKAWAY_FROM_JOB", desktop)
         service = (ROOT / "robot_station" / "service.py").read_text(encoding="utf-8")
         self.assertIn("_serve_http_loop", service)
         self.assertIn("replace_web_then_start", service)

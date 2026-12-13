@@ -139,7 +139,8 @@ class GravUrdfTests(unittest.TestCase):
         persist_selected_urdf("fafu_baseV1_teach.urdf")
         self.assertEqual(selected_urdf_name(), "fafu_baseV1_teach.urdf")
         path = resolve_gravity_urdf("fafu_baseV1_teach.urdf")
-        self.assertEqual(path, Path(self._tmp) / "fafu_baseV1_teach.urdf")
+        # Windows 临时目录可能采用短名，解析器返回规范目录下的文件。
+        self.assertEqual(path, Path(self._tmp).resolve(strict=True) / "fafu_baseV1_teach.urdf")
 
     def test_empty_explicit_directory_does_not_import_another_sdk(self):
         self.assertEqual(list_gravity_urdfs(), [])

@@ -68,6 +68,22 @@ class DesktopIdentityTests(unittest.TestCase):
                         sd._desktop_config()
                     setattr(self.cfg, key, False)
 
+    @unittest.skipUnless(os.name == "nt", "Windows 进程创建标志")
+    def test_windows_simulation_stays_in_its_job_without_changing_live_launch(self):
+        # 只检查创建参数。拒绝脱离作业时，真机入口不得改用较弱的标志重试。
+        base = sd.subprocess.CREATE_NEW_PROCESS_GROUP | sd.subprocess.CREATE_NO_WINDOW
+        separate = base | sd.subprocess.CREATE_BREAKAWAY_FROM_JOB
+        for web_only in (False, True):
+            for backend, live, expected in (("sim", False, base), ("mock", False, base),
+                                            ("fafu", False, separate), ("sim", True, separate)):
+                self.cfg.arm = backend
+                with (self.subTest(backend=backend, live=live, web_only=web_only),
+                      patch.object(sd, "_live_arm_wanted", return_value=live),
+                      patch.object(sd.subprocess, "Popen", side_effect=PermissionError(5, "denied")) as spawn):
+                    self.assertIsNone(sd._spawn_local_station(web_only=web_only))
+                    spawn.assert_called_once()
+                    self.assertEqual(spawn.call_args.kwargs["creationflags"], expected)
+
     def test_http_port_probe_always_finishes_request_without_proving_identity(self):
         with patch("robot_station.lock.socket.create_connection") as connect:
             sock = connect.return_value
