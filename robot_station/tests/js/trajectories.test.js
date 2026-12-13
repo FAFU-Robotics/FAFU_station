@@ -499,6 +499,17 @@ async function main() {
       await evaluate('Arm3D.setPose(stillPose.map(Math.fround),Math.fround(43.12))');
       await delay(250);
       assert.equal(await evaluate('renderStats.renders'),still,"遥测舍入差异不应触发绘制");
+      // 慢帧导致失效，再收到完全相同的实测值，不能反复提交同一幅 CAD。
+      await evaluate('Arm3D.setPose(null,null)');
+      await delay(150);
+      assert.equal(await evaluate('document.querySelector("#arm3dHost canvas").style.visibility'),"hidden");
+      assert.match(await evaluate('document.getElementById("arm3dOverlay").textContent'),/姿态未知/);
+      await evaluate('Arm3D.setPose(stillPose,43.12)');
+      await wait('document.querySelector("#arm3dHost canvas").style.visibility==="visible"');
+      await delay(150);
+      assert.equal(await evaluate('renderStats.renders'),still,"相同姿态恢复不应触发重复绘制");
+      await evaluate('Arm3D.setPose(null,null);Arm3D.setPose(stillPose,null)');
+      await wait('renderStats.renders>='+String(still+1)+' && document.getElementById("arm3dOverlay").textContent.includes("无夹爪角度")');
       if(await evaluate('renderStats.canFence')){
         // 模拟上一帧长时间未完成。状态照收，只能画最终姿态，丢反馈当下必须遮掉旧画面。
         const before=await evaluate('renderStats.busy=true;renderStats.polled=0;renderStats.renders');

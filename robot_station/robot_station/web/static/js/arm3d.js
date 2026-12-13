@@ -271,6 +271,8 @@
   var lookX = 0.04, lookY = 0.16, lookZ = 0;
   var dragging = false, lastX = 0, lastY = 0;
   var lastQ = [0, 0, 0, 0, 0, 0];
+  // 只用于手动页的显示。更换视图、模型、相机或画布后旧画面不可复用。
+  var liveFrame = null;
   var needsFit = true, cadOk = false, pathLine = null, pathFrames = [];
   var grid = null, palette = null, pathMaterial = null;
 
@@ -584,6 +586,7 @@
   }
 
   function invalidate() {
+    liveFrame = null;
     dirty = true;
     schedule();
   }
@@ -613,6 +616,12 @@
     if (!drawable()) return;
     const gl = renderer.projected ? null : renderer.getContext();
     if (gl?.isContextLost()) return;
+    const liveCanvas = gl && hostId==="arm3dHost" && !pathFrames.length;
+    if (liveCanvas && !poseKnown) {
+      renderer.domElement.style.visibility="hidden";
+      setOverlay(hintText());
+      return;
+    }
     if (gl && framePending(gl)) {
       raf = requestAnimationFrame(tick);
       return;
@@ -630,6 +639,7 @@
           tip:toolNode,jaws:[jawL,jawR]});
       } else {
         renderer.render(scene, camera);
+        if (liveCanvas) liveFrame={joints:lastQ.slice(),grip:lastGrip};
         if (gl.fenceSync) frameFence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       }
       setOverlay(hintText());
@@ -732,22 +742,38 @@
     invalidate();
   }
 
+  function sameAngle(a,b) {
+    if (a===null || b===null) return a===b;
+    return Math.fround(a)===Math.fround(b);
+  }
+
   function setPose(qDeg,gripDeg) {
     var known=finiteVector(qDeg,6);
     var grip=Number.isFinite(gripDeg)?gripDeg:null;
     var labelChanged=known!==poseKnown || (grip===null)!==(lastGrip===null);
     // 仅判断是否重绘时对齐二进制遥测的精度。有效性单独判断，反馈丢失仍立即遮挡。
-    var changed=labelChanged || (grip!==null && Math.fround(lastGrip)!==Math.fround(grip));
+    var changed=labelChanged || !sameAngle(lastGrip,grip);
     lastGrip=grip;poseKnown=known;
     if(known)for(var i=0;i<6;i+=1){
-      if(Math.fround(lastQ[i])!==Math.fround(qDeg[i]))changed=poseDirty=true;
+      if(!sameAngle(lastQ[i],qDeg[i]))changed=poseDirty=true;
       lastQ[i]=qDeg[i];
     }
     if(ready && labelChanged){
       if (activeView === api && (!known || grip === null)) renderer.domElement.style.visibility="hidden";
       if (!pathDirty) setOverlay(hintText());
     }
-    if(changed)invalidate();
+    if(!changed)return;
+    // 慢帧可能导致反馈过期。丢失时只遮挡，不再排队绘制空场景和同一套网格。
+    // 必须等到新的完整姿态，且夹爪有效性和角度也一致，才能重新显示。
+    if(liveFrame && activeView===api){
+      if(!known)return;
+      if(sameAngle(liveFrame.grip,grip) && liveFrame.joints.every((v,i)=>sameAngle(v,qDeg[i])) &&
+         !renderer.getContext().isContextLost()){
+        renderer.domElement.style.visibility="visible";
+        return;
+      }
+    }
+    invalidate();
   }
 
   function setPath(frames) {
