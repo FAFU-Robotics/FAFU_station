@@ -176,7 +176,7 @@ async function main() {
     const wait=async expression=>{
       try{return await until(async()=>{try{return await evaluate(expression);}catch(error){if(/context was destroyed|Cannot find context|Inspected target navigated/.test(error.message))return false;throw error;}});}
       catch(error){
-        const context=await evaluate('({device:window.StationUI?.deviceState?.(),arm:window.StationUI?.snapshot?.()?.arm,notice:document.getElementById("commandNotice")?.textContent,modelEvents:window.uiModelEvents,modelHint:document.getElementById("gravUrdfHint")?.textContent,errors:window.uiTestErrors,endpoint:window.uiEndpointEvents,record:window.uiRecordingEvent,recDisabled:document.getElementById("btnRecStart")?.disabled,targets:Array.from(document.querySelectorAll("[data-jn]")).map(x=>x.value),sendDisabled:document.getElementById("btnSendArm")?.disabled,draft:document.getElementById("trajDraftState")?.textContent,trajAck:document.getElementById("trajAck")?.textContent,undoDisabled:document.getElementById("btnTrajUndo")?.disabled,sent:window.testStation?.sent?.slice(-5)})');
+        const context=await evaluate('({ready:document.readyState,fixtureLoaded:!!window.testStation,device:window.StationUI?.deviceState?.(),arm:window.StationUI?.snapshot?.()?.arm,notice:document.getElementById("commandNotice")?.textContent,modelEvents:window.uiModelEvents,modelHint:document.getElementById("gravUrdfHint")?.textContent,errors:window.uiTestErrors,endpoint:window.uiEndpointEvents,record:window.uiRecordingEvent,recDisabled:document.getElementById("btnRecStart")?.disabled,targets:Array.from(document.querySelectorAll("[data-jn]")).map(x=>x.value),sendDisabled:document.getElementById("btnSendArm")?.disabled,draft:document.getElementById("trajDraftState")?.textContent,trajAck:document.getElementById("trajAck")?.textContent,undoDisabled:document.getElementById("btnTrajUndo")?.disabled,sent:window.testStation?.sent?.slice(-5)})');
         throw new Error(error.message+"; condition="+expression+"; context="+JSON.stringify(context));
       }
     };
@@ -398,7 +398,12 @@ async function main() {
       return;
     }
     await cdp("Page.navigate",{url:"http://127.0.0.1:"+server.address().port+"/"});
-    await wait('document.getElementById("trajMeta").textContent.includes("801")');
+    // 导航返回时文档可能只到了一部分。等本页夹具和 DOM 准备好后再校验具体控件。
+    // 刷新仍检查旧窗口标记，不能用上一个页面的内容满足断言。
+    const waitFixture = expression => wait(
+      'document.readyState!=="loading" && !!window.testStation && (' + expression + ')'
+    );
+    await waitFixture('document.getElementById("trajMeta").textContent.includes("801")');
     await run("offline Chinese font loads and light-mode secondary and disabled text meet contrast targets",async()=>{
       await evaluate('document.fonts.load(\'14px "Noto Sans SC"\',"机械臂 Aa 12")');
       assert.equal(await evaluate('document.fonts.check(\'14px "Noto Sans SC"\',"机械臂 Aa 12")'),true);
@@ -615,7 +620,7 @@ async function main() {
     await run("saved history survives reload and restores any earlier step",async()=>{
       await evaluate('window.trajectoryBeforeReload=true');
       await cdp("Page.reload");
-      await wait('!window.trajectoryBeforeReload && typeof window.click==="function" && document.getElementById("trajSelectedTitle").textContent==="裁剪结果"');
+      await waitFixture('!window.trajectoryBeforeReload && typeof window.click==="function" && document.getElementById("trajSelectedTitle").textContent==="裁剪结果"');
       assert.equal(await evaluate('document.getElementById("btnTrajUndo").disabled'),false);
       await evaluate('click("#btnTrajUndo")');await wait('document.getElementById("trajDraftState").dataset.editCount==="0"');
       assert.equal(await evaluate('document.querySelectorAll("#trajHistory [data-history-kind=edit].undone").length'),1);
@@ -765,7 +770,7 @@ async function main() {
       await wait('document.getElementById("trajDraftState").dataset.historyCount==="0"');
       await evaluate('sessionStorage.setItem("old-editor","1");window.trajectoryBeforeReload=true');
       await cdp("Page.reload");
-      await wait('!window.trajectoryBeforeReload && document.getElementById("trajAck").textContent.includes("旧版")');
+      await waitFixture('!window.trajectoryBeforeReload && document.getElementById("trajAck").textContent.includes("旧版")');
       assert.equal(await evaluate('document.getElementById("btnTrajApply").disabled'),true);
       const before=await evaluate('testStation.sent.length');
       await evaluate('click("#btnTrajApply");click("#btnTrajSave")');
@@ -775,7 +780,7 @@ async function main() {
     await run("partial CAD cannot masquerade as a complete arm",async()=>{
       await evaluate('sessionStorage.setItem("break-part","1");window.beforeMissingMesh=true');
       await cdp("Page.reload");
-      await wait('!window.beforeMissingMesh && window.renderStats?.renders>0');
+      await waitFixture('!window.beforeMissingMesh && window.renderStats?.renders>0');
       assert.match(await evaluate('document.getElementById("traj3dOverlay").textContent'),/简化外形/);
       assert.deepEqual(await evaluate('testStation.errors'),[]);
     });
