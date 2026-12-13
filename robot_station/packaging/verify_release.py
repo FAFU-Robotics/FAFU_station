@@ -13,14 +13,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "packaging"), str(ROOT)]
 try:
     from stage_assets import CLIENT_DEFAULTS, MANIFEST, NATIVE, SDK_DIR, source_files
-    from robot_station import __version__, control_json
+    from robot_station import APP_ID, __version__, control_json
     from robot_station.sdk_contract import HELPERS, PYTHON_APIS, matches_version
 finally:
     del sys.path[:2]
 
 PACKAGES = {
-    "windows": ("windows-exe", "FAFUArmStation.exe", "exe", "FAFUEXE1"),
-    "linux": ("linux-appimage", "FAFUArmStation-x86_64.AppImage", "image", "FAFUAPP1"),
+    "windows": ("windows-exe", f"{APP_ID}.exe", "exe", "FAFUEXE1"),
+    "linux": ("linux-appimage", f"{APP_ID}-x86_64.AppImage", "image", "FAFUAPP1"),
 }
 REPORT = "BUILD_MANIFEST.json"
 
@@ -119,7 +119,7 @@ def _linux_assets(stream, directory, report):
     # 构建时读 AppDir，下载构件后读随附的同一份资源清单。发布步骤不执行镜像。
     sidecar = directory / MANIFEST
     if not sidecar.exists():
-        sidecar = directory / "FAFUArmStation.AppDir" / "app" / MANIFEST
+        sidecar = directory / f"{APP_ID}.AppDir" / "app" / MANIFEST
     return sidecar.read_bytes()
 
 

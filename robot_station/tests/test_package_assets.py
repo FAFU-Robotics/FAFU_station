@@ -108,7 +108,7 @@ class PackageAssetsTests(unittest.TestCase):
             self.write(root / name)
         assets["verify"](self.app, "windows", wrapping=True)
         for name in ("workspace/readme.txt", "notes.txt", "runtime/python310/logs/old.jsonl",
-                     "runtime/python310/recordings/operator.cfg", "FAFUArmStation-old.exe"):
+                     "runtime/python310/recordings/operator.cfg", "FAFU_station-refactor-old.exe"):
             with self.subTest(name=name):
                 path = root / name
                 self.write(path)
@@ -186,8 +186,8 @@ class PackageAssetsTests(unittest.TestCase):
             assets["verify_windows_image"](self.app, image, data["sdk"])
 
     def test_windows_image_rejects_missing_launcher(self):
-        image, _, data = self.make_windows_image(omitted="FAFUArmStation.exe")
-        with self.assertRaisesRegex(ValueError, "FAFUArmStation.exe"):
+        image, _, data = self.make_windows_image(omitted="FAFU_station-refactor.exe")
+        with self.assertRaisesRegex(ValueError, "FAFU_station-refactor.exe"):
             assets["verify_windows_image"](self.app, image, data["sdk"])
 
     def test_inventory_matches_loaded_code_after_checking_files(self):

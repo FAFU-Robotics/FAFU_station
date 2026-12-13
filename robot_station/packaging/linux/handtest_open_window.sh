@@ -4,7 +4,7 @@ set -euo pipefail
 die() { echo "FAIL: $*" >&2; exit 1; }
 skip() { echo "NOT B: $*" >&2; exit 2; }
 if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
-  echo "bash packaging/linux/handtest_open_window.sh ./FAFUArmStation-x86_64.AppImage"
+  echo "bash packaging/linux/handtest_open_window.sh ./FAFU_station-refactor-x86_64.AppImage"
   exit 2
 fi
 if grep -qiE 'microsoft|wsl' /proc/version || [ -d /run/WSL ] || [ -n "${WSL_DISTRO_NAME:-}" ]; then
@@ -38,7 +38,7 @@ export STATION_ALLOW_LIVE_ARM=0
 # 每轮使用新日志和临时录制目录，不截断原有现场证据。
 work="$(mktemp -d -t fafu-handtest.XXXXXX)"
 export TEMP="$work" TMP="$work" STATION_RECORDINGS_DIR="$work/recordings"
-log="$work/fafu-station-app.log"
+log="$work/FAFU_station-refactor-app.log"
 echo "查看本轮日志 $work"
 "$IMAGE" --appimage-extract-and-run --sim-only >"$work/launch.log" 2>&1 &
 pid=$!

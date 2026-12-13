@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""FAFU 机械臂站控：启动服务。"""
+"""FAFU_station · 重构预览版：启动服务。"""
 from __future__ import annotations
 
 import os

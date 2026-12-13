@@ -38,8 +38,8 @@ jobs:
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build_portable.ps1 -Force
-          if ($LASTEXITCODE -ne 0 -or -not (Test-Path dist\FAFUArmStation.exe)) {
-            throw "dist\FAFUArmStation.exe was not produced"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path dist\FAFU_station-refactor.exe)) {
+            throw "dist\FAFU_station-refactor.exe was not produced"
           }
       - name: Check Windows package
         shell: pwsh
@@ -48,7 +48,7 @@ jobs:
         with:
           name: windows-exe
           path: |
-            robot_station/dist/FAFUArmStation.exe
+            robot_station/dist/FAFU_station-refactor.exe
             robot_station/dist/BUILD_MANIFEST.json
           if-no-files-found: error
 
@@ -105,13 +105,13 @@ jobs:
           fi
       - name: Check Linux package
         run: |
-          cp robot_station/dist/FAFUArmStation.AppDir/app/BUILD_ASSETS.json robot_station/dist/
+          cp robot_station/dist/FAFU_station-refactor.AppDir/app/BUILD_ASSETS.json robot_station/dist/
           python3 -I -B robot_station/packaging/verify_release.py --platform linux --directory robot_station/dist
       - uses: actions/upload-artifact@v4
         with:
           name: linux-appimage
           path: |
-            robot_station/dist/FAFUArmStation-x86_64.AppImage
+            robot_station/dist/FAFU_station-refactor-x86_64.AppImage
             robot_station/dist/BUILD_ASSETS.json
             robot_station/dist/BUILD_MANIFEST.json
           if-no-files-found: error
@@ -147,14 +147,16 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
+          name: "FAFU_station · 重构预览版 ${{ github.ref_name }}"
           body_path: ${{ steps.notes.outputs.use_file == 'true' && steps.notes.outputs.path || '' }}
           generate_release_notes: ${{ steps.notes.outputs.use_file != 'true' }}
           fail_on_unmatched_files: true
-          make_latest: true
+          # 重构分支只发布预览版，保留主线的稳定下载入口。
+          prerelease: true
+          make_latest: "false"
           files: |
-            release-files/FAFUArmStation.exe
-            release-files/FAFUArmStation-x86_64.AppImage
+            release-files/FAFU_station-refactor.exe
+            release-files/FAFU_station-refactor-x86_64.AppImage
             release-files/windows-BUILD_MANIFEST.json
             release-files/linux-BUILD_MANIFEST.json
             release-files/SHA256SUMS

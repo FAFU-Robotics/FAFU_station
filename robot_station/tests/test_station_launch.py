@@ -120,10 +120,10 @@ class StationLaunchFilesTests(unittest.TestCase):
         self.assertIn("_LOADING_HTML", desktop)
         self.assertIn('start_kwargs["gui"] = "gtk"', desktop)
         self.assertIn("edgechromium", desktop)
-        self.assertIn("正在启动机械臂站控", desktop)
+        self.assertIn("正在启动 FAFU_station 重构预览版", desktop)
         self.assertIn("_wait_ready(host, port, WAIT_S", desktop)
         self.assertIn("HOST_LOG", desktop)
-        self.assertIn("fafu-station-host.log", desktop)
+        self.assertIn("FAFU_station-refactor-host.log", desktop)
         self.assertIn(b"pick_python", live)
         self.assertIn(b"pinocchio", live)
         self.assertIn(b"PINOCCHIO_WINDOWS_DLL_PATH", live)
@@ -451,10 +451,12 @@ class StationLaunchFilesTests(unittest.TestCase):
         import station_desktop as sd
 
         html = sd._LOADING_HTML.format(url="http://127.0.0.1:9400/", host="127.0.0.1", port=9400)
-        self.assertIn("正在启动机械臂站控", html)
+        self.assertIn("正在启动 FAFU_station 重构预览版", html)
+        self.assertIn(f"<title>{sd.APP_TITLE}</title>", html)
         self.assertIn("http://127.0.0.1:9400/", html)
         offline = sd._OFFLINE_HTML.format(url="http://127.0.0.1:9400/", host="127.0.0.1", port=9400)
         self.assertIn("本机站控未启动", offline)
+        self.assertIn(f"<title>{sd.APP_TITLE}</title>", offline)
 
     def test_station_outlives_window_when_live_or_motion_up(self) -> None:
         import sys

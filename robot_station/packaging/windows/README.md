@@ -1,29 +1,29 @@
 # Windows 私有运行时与单文件包
 
-目标平台为 x64 Windows。外层 `FAFUArmStation.exe` 含启动器、ZIP 和 48 字节页脚（载荷 SHA-256、长度、魔数 `FAFUEXE1`）。安装目标为 `%LOCALAPPDATA%\FAFUArmStation`。内层同名文件负责启动私有 Python，需要与整个目录一起使用。
+目标平台为 x64 Windows。外层 `FAFU_station-refactor.exe` 含启动器、ZIP 和 48 字节页脚（载荷 SHA-256、长度、魔数 `FAFUEXE1`）。安装目标为 `%LOCALAPPDATA%\FAFU_station-refactor`。内层同名文件负责启动私有 Python，需要与整个目录一起使用。
 
 ## 从源码构建
 
 在 `robot_station` 目录运行。使用匹配的 `fafu_arm_sdk` 子模块、CPython 3.10 x64 原生扩展和 Windows .NET Framework 编译器。首次下载嵌入式 Python、get-pip 和依赖需要网络或预置缓存。显式设置 `FAFU_ARM_SDK` 时必须指向完整 SDK 根目录。先按 [SDK 说明](../../../fafu_arm_sdk/README.md) 重建并核对扩展。
 
 ```powershell
-$dest = Join-Path $PWD ("dist\local-" + [guid]::NewGuid().ToString("N") + "\FAFUArmStation")
+$dest = Join-Path $PWD ("dist\local-" + [guid]::NewGuid().ToString("N") + "\FAFU_station-refactor")
 .\packaging\windows\build_portable.ps1 -OutDir $dest
 if (-not $?) { throw "构建失败" }
-$outer = Join-Path (Split-Path $dest) "FAFUArmStation.exe"
+$outer = Join-Path (Split-Path $dest) "FAFU_station-refactor.exe"
 .\packaging\windows\verify_portable.ps1 -SourceDir $dest -Exe $outer
 ```
 
-- 默认输出到 `dist\FAFUArmStation`。使用独立空目录，父目录只放本次构建的安装包和清单。`-Force` 将识别到且没有根级录制目录的旧构建改名留存。若已有外层安装包，只有它与同目录清单一致时才会一起备份到 `package-previous-*`。安装目录和工作资料目录不能作为构建输出。
+- 默认输出到 `dist\FAFU_station-refactor`。使用独立空目录，父目录只放本次构建的安装包和清单。`-Force` 将识别到且没有根级录制目录的旧构建改名留存。若已有外层安装包，只有它与同目录清单一致时才会一起备份到 `package-previous-*`。安装目录和工作资料目录不能作为构建输出。
 - `-SkipSingleExe` 只构建便携目录。`-SkipSdk` 用于仿真目录，缺 SDK 时不生成真机单文件包。若指定的 SDK 缺文件、扩展版本不匹配或 `robot.cfg` 无效，排除问题后重新构建。
 - 默认使用站控动力学和 SDK 力矩接口。可用 `-WithPinocchio` 打入匹配 Python 3.10 的 conda-forge 环境。模型、工具、限位和数值检查同样适用，验收时需记录实际后端。
 
 | 相对输出位置 | 内容和核对事项 |
 |---|---|
-| `FAFUArmStation.exe`（目录外） | 候选安装包，校验整文件和内嵌 ZIP |
+| `FAFU_station-refactor.exe`（目录外） | 候选安装包，校验整文件和内嵌 ZIP |
 | `BUILD_MANIFEST.json` | 整包、载荷和资源清单的独立 SHA-256，连同构建日志保留 |
-| `FAFUArmStation\runtime\python310` | 私有解释器和依赖，启动时只改变进程环境 |
-| `FAFUArmStation\app` | 站控、[用户说明](../../docs/客户使用说明.md)、随包模型、资源清单 `BUILD_ASSETS.json` |
+| `FAFU_station-refactor\runtime\python310` | 私有解释器和依赖，启动时只改变进程环境 |
+| `FAFU_station-refactor\app` | 站控、[用户说明](../../docs/客户使用说明.md)、随包模型、资源清单 `BUILD_ASSETS.json` |
 | `app\vendor\fafu_arm_sdk` | 包内 SDK，核对实际载入的模块、配置路径和哈希 |
 | `Install.bat`、`Uninstall.bat` | 便携目录安装与本用户卸载，使用同一套文件检查 |
 
@@ -39,5 +39,5 @@ $outer = Join-Path (Split-Path $dest) "FAFUArmStation.exe"
 .\runtime\python310\python.exe .\app\run_station.py --stop-idle
 ```
 
-4. 确认服务已退出后运行新外层文件。安装器检查进程、占用、目录链接与程序目录中混入的旧用户资料。替换失败时尝试回滚。若提示恢复失败，保留列出的 `FAFUArmStation-previous-…` 路径及 `%TEMP%\fafu-station-setup.log` 再排查。
+4. 确认服务已退出后运行新外层文件。安装器检查进程、占用、目录链接与程序目录中混入的旧用户资料。替换失败时尝试回滚。若提示恢复失败，保留列出的 `FAFU_station-refactor-previous-…` 路径及 `%TEMP%\FAFU_station-refactor-setup.log` 再排查。
 5. 卸载使用安装目录内 `Uninstall.bat`，确认后仅移除受管理的程序项及指向它的桌面快捷方式。保留 `recordings` 中的作业、轨迹、路点和设置。整目录删除会丢失这些资料。

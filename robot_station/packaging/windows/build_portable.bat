@@ -8,7 +8,7 @@ if errorlevel 1 (
   exit /b 1
 )
 echo.
-echo Folder: %~dp0..\..\dist\FAFUArmStation
-echo Send:   %~dp0..\..\dist\FAFUArmStation.exe
+echo Folder: %~dp0..\..\dist\FAFU_station-refactor
+echo Send:   %~dp0..\..\dist\FAFU_station-refactor.exe
 pause
 exit /b 0

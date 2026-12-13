@@ -13,7 +13,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from robot_station import __version__
+from robot_station import APP_ID, APP_TITLE, __version__
 from robot_station.sdk_contract import HELPERS, PYTHON_APIS
 from tests.test_single_exe import bundle_bytes
 
@@ -25,6 +25,35 @@ check = release["check_package"]
 
 def sha(raw):
     return hashlib.sha256(raw).hexdigest()
+
+
+class ReleaseIdentityTests(unittest.TestCase):
+    def test_preview_name_is_consistent_across_platforms(self):
+        web = ROOT / "robot_station/web/static"
+        self.assertIn(f"<title>{APP_TITLE}</title>", (web / "index.html").read_text(encoding="utf-8"))
+        self.assertIn(APP_TITLE, (web / "js/app.js").read_text(encoding="utf-8"))
+        desktop = ROOT / "packaging/linux" / f"{APP_ID}.desktop"
+        fields = desktop.read_text(encoding="utf-8").splitlines()
+        self.assertIn("Name=" + APP_TITLE, fields)
+        self.assertIn("Icon=" + APP_ID, fields)
+        self.assertIn("X-AppImage-Name=" + APP_ID, fields)
+        launcher = (ROOT / "packaging/windows/SingleFileLauncher.cs").read_text(encoding="utf-8")
+        self.assertIn(f'AssemblyProduct("{APP_TITLE}")', launcher)
+        self.assertIn(f'AssemblyInformationalVersion("{__version__}")', launcher)
+        self.assertIn(f'Path.Combine(local, "{APP_ID}")', launcher)
+        self.assertIn(APP_ID + ".exe", launcher)
+        self.assertNotEqual(APP_ID, "FAFUArmStation")
+
+    def test_preview_release_uses_both_artifacts_and_keeps_stable_download(self):
+        github = ROOT.parent / ".github"
+        workflow = (github / "workflows/release.yml").read_text(encoding="utf-8")
+        notes = (github / "release-notes" / f"v{__version__}.md").read_text(encoding="utf-8")
+        self.assertIn("prerelease: true", workflow)
+        self.assertIn('make_latest: "false"', workflow)
+        for _, filename, _, _ in release["PACKAGES"].values():
+            self.assertIn("release-files/" + filename, workflow)
+            self.assertIn(filename, notes)
+        self.assertIn("git clone --branch v" + __version__ + " --recurse-submodules", notes)
 
 
 class ReleaseContractTests(unittest.TestCase):

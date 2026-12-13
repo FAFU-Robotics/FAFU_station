@@ -89,7 +89,7 @@ class LinuxPreflightTests(unittest.TestCase):
                 with patch("sys.stdout", StringIO()):
                     with patch("sys.stderr", StringIO()):
                         self.assertEqual(main(["--inspect"]), 0)
-            report = Path(tmp) / "fafu-station-preflight.json"
+            report = Path(tmp) / "FAFU_station-refactor-preflight.json"
             self.assertTrue(report.is_file())
             payload = json.loads(report.read_text(encoding="utf-8"))
             self.assertIn("fixes", payload)
@@ -107,7 +107,7 @@ class LinuxPreflightTests(unittest.TestCase):
     def test_preflight_report_path_honors_xdg(self) -> None:
         with patch.dict(os.environ, {"XDG_CACHE_HOME": r"C:\cache-preflight"}, clear=False):
             path = preflight_report_path()
-        self.assertEqual(path, Path(r"C:\cache-preflight") / "fafu-station-preflight.json")
+        self.assertEqual(path, Path(r"C:\cache-preflight") / "FAFU_station-refactor-preflight.json")
 
     def test_empty_serial_is_warning_not_blocker(self) -> None:
         with patch("robot_station.linux_preflight.serial_candidates", return_value=[]):

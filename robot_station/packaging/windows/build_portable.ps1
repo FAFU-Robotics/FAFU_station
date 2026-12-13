@@ -1,8 +1,8 @@
 ﻿# Build a private-runtime folder for customers.
 # Does not install Python globally, does not write the user/system PATH.
 #
-# Output: <repo>\dist\FAFUArmStation\  (portable tree)
-#         <repo>\dist\FAFUArmStation.exe  (send this one file; skipped with -SkipSingleExe)
+# Output: <repo>\dist\FAFU_station-refactor\  (portable tree)
+#         <repo>\dist\FAFU_station-refactor.exe  (send this one file; skipped with -SkipSingleExe)
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\build_portable.ps1
@@ -28,7 +28,7 @@ $ErrorActionPreference = "Stop"
 $PackDir = $PSScriptRoot
 $Repo = (Resolve-Path (Join-Path $PackDir "..\..")).Path
 if (-not $OutDir) {
-    $OutDir = Join-Path $Repo "dist\FAFUArmStation"
+    $OutDir = Join-Path $Repo "dist\FAFU_station-refactor"
 }
 $Cache = Join-Path $PackDir "cache"
 $PyZipName = "python-$PythonVersion-embed-amd64.zip"
@@ -262,11 +262,11 @@ if ($sdk) {
     ) | Set-Content -Encoding ascii (Join-Path $app "vendor\PUT_SDK_HERE.txt")
 }
 
-Write-Host "Compiling FAFUArmStation.exe"
+Write-Host "Compiling FAFU_station-refactor.exe"
 $csc = Get-Csc
-$exe = Join-Path $OutDir "FAFUArmStation.exe"
+$exe = Join-Path $OutDir "FAFU_station-refactor.exe"
 $cs = Join-Path $PackDir "PortableLauncher.cs"
-$ico = Join-Path $PackDir "FAFUArmStation.ico"
+$ico = Join-Path $PackDir "FAFU_station-refactor.ico"
 $cscArgs = @("/nologo", "/target:winexe", "/platform:anycpu", "/utf8output", "/out:$exe", "/r:System.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll")
 if (Test-Path $ico) { $cscArgs += "/win32icon:$ico" }
 # The command-line maintenance tools load the same replacement code into memory.
@@ -294,7 +294,7 @@ if (-not $sdk) { $inventoryArgs += "--allow-no-sdk" }
 if ($LASTEXITCODE -ne 0) { throw "Application inventory failed" }
 
 Copy-Item -Force (Join-Path $PackDir "install_shortcut.vbs") $OutDir
-Copy-Item -Force (Join-Path $PackDir "FAFUArmStation.ico") $OutDir
+Copy-Item -Force (Join-Path $PackDir "FAFU_station-refactor.ico") $OutDir
 Copy-Item -Force (Join-Path $PackDir "install_user.bat") (Join-Path $OutDir "Install.bat")
 Copy-Item -Force (Join-Path $PackDir "uninstall_user.bat") (Join-Path $OutDir "Uninstall.bat")
 Copy-Item -Force (Join-Path $Repo "start_live_arm.bat") (Join-Path $OutDir "StartLive.bat")
@@ -303,30 +303,30 @@ $liveName = (-join ([char]0x542F, [char]0x52A8, [char]0x771F, [char]0x673A)) + "
 Copy-Item -LiteralPath (Join-Path $Repo "start_live_arm.bat") -Destination (Join-Path $OutDir $liveName)
 
 $readme = @"
-FAFU Arm Station — private runtime
+FAFU_station (refactor preview) - private runtime
 ===================================
 
 Build $pkgVer. Check the release and acceptance record before distribution.
 This folder contains the unpacked runtime. The single-file package is
-  dist\FAFUArmStation.exe
+  dist\FAFU_station-refactor.exe
 
 This folder is self-contained. It does NOT install Python for Windows,
 does not add Python to PATH, and does not change other Python environments.
 
 First run of the sendable exe
 - Plug the arm USB into THIS PC
-- Double-click dist\FAFUArmStation.exe
-- It unpacks to %LOCALAPPDATA%\FAFUArmStation and opens the control window
+- Double-click dist\FAFU_station-refactor.exe
+- It unpacks to %LOCALAPPDATA%\FAFU_station-refactor and opens the control window
 - A desktop shortcut is created in the background
 - In Overview and Connection, choose the serial port and click Connect
 - Check feedback, then click Enable; connecting does not enable the motors
 
 If you run THIS folder instead
-- Double-click FAFUArmStation.exe (or 启动真机.bat) here
+- Double-click FAFU_station-refactor.exe (or 启动真机.bat) here
 - Keep this whole folder together
 
 Later
-- Double-click the desktop FAFUArmStation shortcut
+- Double-click the desktop FAFU_station-refactor shortcut
 - Before updating, finish jobs, check device state and disconnect. Close the windows.
   Request idle shutdown with runtime\python310\python.exe app\run_station.py --stop-idle.
   Install the new package only after the station has exited.
@@ -364,7 +364,7 @@ if ($SkipSingleExe) {
 } else {
     $packSingle = Join-Path $PackDir "pack_single_exe.ps1"
     Write-Host "Packing sendable single exe..."
-    & $packSingle -SourceDir $OutDir -Force:$Force -OutExe (Join-Path (Split-Path $OutDir) "FAFUArmStation.exe")
+    & $packSingle -SourceDir $OutDir -Force:$Force -OutExe (Join-Path (Split-Path $OutDir) "FAFU_station-refactor.exe")
     if ($LASTEXITCODE -ne 0) { throw "pack_single_exe.ps1 failed" }
-    Write-Host "Send: $(Join-Path (Split-Path $OutDir) 'FAFUArmStation.exe')"
+    Write-Host "Send: $(Join-Path (Split-Path $OutDir) 'FAFU_station-refactor.exe')"
 }

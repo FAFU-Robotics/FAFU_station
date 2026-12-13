@@ -1,6 +1,8 @@
-"""FAFU 机械臂站控：客户 PC 本机网页服务（机械臂 + 作业相机）。
+"""FAFU_station · 重构预览版：客户 PC 本机网页服务（机械臂 + 作业相机）。
 
 PC 用 USB 直连机械臂。
 """
 
-__version__ = "1.7.2+control.2"
+APP_TITLE = "FAFU_station · 重构预览版"
+APP_ID = "FAFU_station-refactor"
+__version__ = "2.0.0-refactor.1"

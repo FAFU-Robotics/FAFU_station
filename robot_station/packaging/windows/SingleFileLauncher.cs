@@ -1,6 +1,6 @@
 // Single-file customer launcher. This exe carries the portable tree as a zip
 // overlay (see pack_single_exe.ps1). First run unpacks to
-// %LOCALAPPDATA%\FAFUArmStation then starts the thin FAFUArmStation.exe there.
+// %LOCALAPPDATA%\FAFU_station-refactor then starts the thin FAFU_station-refactor.exe there.
 // The user never opens a zip or looks for a .bat.
 //
 // Footer (little-endian), 48 bytes at EOF:
@@ -19,16 +19,20 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
+[assembly: System.Reflection.AssemblyTitle("FAFU_station · 重构预览版")]
+[assembly: System.Reflection.AssemblyProduct("FAFU_station · 重构预览版")]
+[assembly: System.Reflection.AssemblyInformationalVersion("2.0.0-refactor.1")]
+
 public static class SingleFileLauncher
 {
-    const string Title = "FAFU 机械臂站控";
+    const string Title = "FAFU_station · 重构预览版";
     const string Magic = "FAFUEXE1";
     const int FooterSize = 48;
     const string StampName = ".bundle_sha256";
 
-    const string InstallMutex = @"Local\FAFUArmStation-SingleExe";
+    const string InstallMutex = @"Local\FAFU_station-refactor-SingleExe";
     static readonly HashSet<string> PackageNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
-        "app", "runtime", StampName, "FAFUArmStation.exe", "FAFUArmStation.ico", "Install.bat",
+        "app", "runtime", StampName, "FAFU_station-refactor.exe", "FAFU_station-refactor.ico", "Install.bat",
         "Uninstall.bat", "install_shortcut.vbs", "Readme.txt", "StartLive.bat", "启动真机.bat"
     };
 
@@ -37,7 +41,7 @@ public static class SingleFileLauncher
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         if (string.IsNullOrEmpty(local) || !Path.IsPathRooted(local))
             throw new InvalidOperationException("找不到当前用户的本地应用目录。");
-        return Path.Combine(local, "FAFUArmStation");
+        return Path.Combine(local, "FAFU_station-refactor");
     }
 
     // 两个批处理从内存调用，与单文件安装共用互斥量、目录检查、占用检查和回滚。
@@ -69,7 +73,7 @@ public static class SingleFileLauncher
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
 
-        string logPath = Path.Combine(Path.GetTempPath(), "fafu-station-setup.log");
+        string logPath = Path.Combine(Path.GetTempPath(), "FAFU_station-refactor-setup.log");
         string dest = InstallRoot();
         string err = null;
         bool unpacked = false;
@@ -123,11 +127,11 @@ public static class SingleFileLauncher
             return 1;
         }
 
-        string inner = Path.Combine(dest, "FAFUArmStation.exe");
+        string inner = Path.Combine(dest, "FAFU_station-refactor.exe");
         if (!File.Exists(inner))
         {
             MessageBox.Show(
-                "安装后找不到 FAFUArmStation.exe。\n请重新下载安装文件。\n日志: " + logPath,
+                "安装后找不到 FAFU_station-refactor.exe。\n请重新下载安装文件。\n日志: " + logPath,
                 Title);
             return 1;
         }
@@ -163,7 +167,7 @@ public static class SingleFileLauncher
 
         string stampPath = Path.Combine(dest, StampName);
         string hex = Hex(hash);
-        string inner = Path.Combine(dest, "FAFUArmStation.exe");
+        string inner = Path.Combine(dest, "FAFU_station-refactor.exe");
         string python = Path.Combine(dest, "runtime", "python310", "python.exe");
         RequireOrdinaryDirectory(dest);
         VerifyPayload(self, zipOffset, zipLen, hash);
@@ -175,26 +179,26 @@ public static class SingleFileLauncher
             try { prev = File.ReadAllText(stampPath, Encoding.ASCII).Trim(); } catch { }
             if (string.Equals(prev, hex, StringComparison.OrdinalIgnoreCase))
             {
-                splash.SetStatus("正在启动机械臂站控…");
+                splash.SetStatus("正在启动 FAFU_station 重构预览版…");
                 Application.DoEvents();
                 Log(logPath, "bundle stamp matches, skip unpack");
                 return false;
             }
         }
 
-        splash.SetStatus("正在安装机械臂站控（只需这一次）…");
+        splash.SetStatus("正在安装 FAFU_station 重构预览版…");
         Application.DoEvents();
         EnsureInstallAvailable(dest);
 
-        string staging = Path.Combine(Path.GetTempPath(), "FAFUArmStation-unpack-" + Guid.NewGuid().ToString("N"));
+        string staging = Path.Combine(Path.GetTempPath(), "FAFU_station-refactor-unpack-" + Guid.NewGuid().ToString("N"));
         string tmpZip = staging + ".zip";
         Directory.CreateDirectory(staging);
         try
         {
             CopyPayload(self, zipOffset, zipLen, tmpZip);
             ExtractZip(tmpZip, staging);
-            if (!File.Exists(Path.Combine(staging, "FAFUArmStation.exe")))
-                throw new InvalidOperationException("安装包内没有 FAFUArmStation.exe");
+            if (!File.Exists(Path.Combine(staging, "FAFU_station-refactor.exe")))
+                throw new InvalidOperationException("安装包内没有 FAFU_station-refactor.exe");
             File.WriteAllText(Path.Combine(staging, StampName), hex + "\r\n", Encoding.ASCII);
             ReplaceInstall(staging, dest);
             Log(logPath, "unpacked " + zipLen + " bytes sha256=" + hex);
@@ -202,7 +206,7 @@ public static class SingleFileLauncher
         catch (IOException ex)
         {
             throw new InvalidOperationException(
-                "无法写入安装目录。请先关闭已打开的机械臂站控再运行此文件。\n" + ex.Message,
+                "无法写入安装目录。请先关闭已打开的 FAFU_station 重构预览版再运行此文件。\n" + ex.Message,
                 ex);
         }
         catch (UnauthorizedAccessException ex)
@@ -237,7 +241,7 @@ public static class SingleFileLauncher
 
         string magic = Encoding.ASCII.GetString(footer, 40, 8);
         if (magic != Magic)
-            throw new InvalidOperationException("这不是完整的站控安装文件。请发送打包生成的单个 FAFUArmStation.exe，不要只拷便携目录里的薄启动器。");
+            throw new InvalidOperationException("这不是完整的站控安装文件。请发送打包生成的单个 FAFU_station-refactor.exe，不要只拷便携目录里的薄启动器。");
 
         zipLen = BitConverter.ToInt64(footer, 32);
         if (zipLen < 64 || zipLen > fileLen - FooterSize)
@@ -334,7 +338,7 @@ public static class SingleFileLauncher
 
     static bool HasLayout(string root)
     {
-        return File.Exists(Path.Combine(root, "FAFUArmStation.exe"))
+        return File.Exists(Path.Combine(root, "FAFU_station-refactor.exe"))
             && File.Exists(Path.Combine(root, "runtime", "python310", "python.exe"))
             && File.Exists(Path.Combine(root, "app", "station_desktop.py"));
     }
@@ -422,7 +426,7 @@ public static class SingleFileLauncher
         try { Directory.Delete(backup, true); }
         catch (Exception ex)
         {
-            Log(Path.Combine(Path.GetTempPath(), "fafu-station-setup.log"), "old backup cleanup " + backup + ": " + ex.Message);
+            Log(Path.Combine(Path.GetTempPath(), "FAFU_station-refactor-setup.log"), "old backup cleanup " + backup + ": " + ex.Message);
         }
     }
 
@@ -619,7 +623,7 @@ internal sealed class SplashForm : Form
 
     public SplashForm()
     {
-        Text = "FAFU 机械臂站控";
+        Text = "FAFU_station · 重构预览版";
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
         MinimizeBox = false;
@@ -634,7 +638,7 @@ internal sealed class SplashForm : Form
         _label.SetBounds(24, 28, 412, 48);
         _label.Font = new Font("Segoe UI", 11f);
         _label.ForeColor = Color.FromArgb(232, 238, 245);
-        _label.Text = "正在启动机械臂站控…";
+        _label.Text = "正在启动 FAFU_station 重构预览版…";
         Controls.Add(_label);
 
         _bar = new ProgressBar();

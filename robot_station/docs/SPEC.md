@@ -1,4 +1,4 @@
-# FAFU 机械臂站控规格
+# FAFU_station · 重构预览版 · 站控规格
 
 本规格描述当前代码的控制、反馈与数据契约。实现用于离线核对。现场急停、制动、持物、限位、接触、停距与负载能力均需在对应设备和工装上单独验收。
 
@@ -78,8 +78,8 @@ M7 力矩上限为原始整数码。文件语法允许 50–800，单次命令�
 
 | 平台 | 构建入口与产物 |
 | --- | --- |
-| Windows | `packaging/windows/build_portable.ps1` 生成便携目录，`pack_single_exe.ps1` 封装单个 `FAFUArmStation.exe`，尾标识 `FAFUEXE1`。 |
-| Ubuntu | `linux-appimage` 构建或 `packaging/linux/build_appimage.sh` 生成 `FAFUArmStation-x86_64.AppImage`。启动器检查扩展和 `linux_preflight`。 |
+| Windows | `packaging/windows/build_portable.ps1` 生成便携目录，`pack_single_exe.ps1` 封装单个 `FAFU_station-refactor.exe`，尾标识 `FAFUEXE1`。 |
+| Ubuntu | `linux-appimage` 构建或 `packaging/linux/build_appimage.sh` 生成 `FAFU_station-refactor-x86_64.AppImage`。启动器检查扩展和 `linux_preflight`。 |
 
 两个平台按清单复制站控允许的源码、当前平台扩展、配套串口库及 6 份交付模型。测试专用模块、其他 ABI、开发者自加模型和个人数据不随包分发。Windows 用 WebView2，Ubuntu AppImage 自带 QtWebEngine，Linux 源码窗口沿用 GTK / WebKitGTK。
 

@@ -16,23 +16,23 @@ If Not fso.FolderExists(desktop) Then
   WScript.Quit 1
 End If
 
-target = folder & "\FAFUArmStation.exe"
+target = folder & "\FAFU_station-refactor.exe"
 If Not fso.FileExists(target) Then
-  WScript.Echo "FAFUArmStation.exe not found in " & folder
+  WScript.Echo "FAFU_station-refactor.exe not found in " & folder
   WScript.Quit 1
 End If
 
-ico = folder & "\FAFUArmStation.ico"
+ico = folder & "\FAFU_station-refactor.ico"
 If Not fso.FileExists(ico) Then
   ico = target & ",0"
 End If
 
-Set sc = sh.CreateShortcut(desktop & "\FAFUArmStation.lnk")
+Set sc = sh.CreateShortcut(desktop & "\FAFU_station-refactor.lnk")
 sc.TargetPath = target
 sc.Arguments = ""
 sc.WorkingDirectory = folder
 sc.WindowStyle = 1
-sc.Description = "FAFU Arm Station (private runtime)"
+sc.Description = "FAFU_station (refactor preview)"
 sc.IconLocation = ico
 sc.Save
-WScript.Echo "Desktop shortcut: " & desktop & "\FAFUArmStation.lnk"
+WScript.Echo "Desktop shortcut: " & desktop & "\FAFU_station-refactor.lnk"

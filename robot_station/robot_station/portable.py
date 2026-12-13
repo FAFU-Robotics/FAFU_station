@@ -2,7 +2,7 @@
 
 The portable layout is::
 
-    FAFUArmStation/                  # Windows tree or AppImage AppDir
+    FAFU_station-refactor/                  # Windows tree or AppImage AppDir
       runtime/python310/             # private CPython, not on PATH
         python.exe                   # Windows
         bin/python3                  # Linux / AppImage

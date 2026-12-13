@@ -23,7 +23,7 @@ MODELS = ("fafu_baseV1.urdf", "fafu_baseV1_teach.urdf", "fafu_baseV1_d405.urdf",
 DOCUMENTS = ("SPEC.md", "PROGRAMMING.md", "使用说明.md", "客户使用说明.md", "客户使用说明-linux.md")
 MARKERS = {"windows": "station-customer-readme", "linux": "station-customer-readme-linux"}
 MANIFEST = "BUILD_ASSETS.json"
-WINDOWS_LAUNCHERS = ("FAFUArmStation.exe", "FAFUArmStation.ico", "Install.bat", "Uninstall.bat",
+WINDOWS_LAUNCHERS = ("FAFU_station-refactor.exe", "FAFU_station-refactor.ico", "Install.bat", "Uninstall.bat",
                      "install_shortcut.vbs", "Readme.txt", "StartLive.bat", "启动真机.bat")
 APP_FILES = ("run_station.py", "station_desktop.py", "requirements.txt")
 CLIENT_DEFAULTS = b"HOST=127.0.0.1\nPORT=9400\nPATH=/\n"

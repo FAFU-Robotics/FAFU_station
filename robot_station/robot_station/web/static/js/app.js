@@ -1,4 +1,4 @@
-/* FAFU 机械臂站控 · 浏览器端：控制 JSON WebSocket + 实时关节状态
+/* FAFU_station · 重构预览版 · 浏览器端：控制 JSON WebSocket + 实时关节状态
  * 客户 PC 本机直连机械臂。
  */
 (() => {
@@ -275,7 +275,7 @@
       if (a.dataset.workPage === page) a.setAttribute("aria-current", "page");
       else a.removeAttribute("aria-current");
     });
-    document.title = "FAFU 机械臂站控 · " + PAGE_TITLE[page];
+    document.title = "FAFU_station · 重构预览版 · " + PAGE_TITLE[page];
     syncStage();
     window.dispatchEvent(new CustomEvent("station:page", {detail:page}));
   }

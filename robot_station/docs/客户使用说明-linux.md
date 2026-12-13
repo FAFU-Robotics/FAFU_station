@@ -1,17 +1,19 @@
 <!-- station-customer-readme-linux -->
-# FAFU 机械臂站控 · 客户使用说明（Ubuntu）
+# FAFU_station · 重构预览版 · 客户使用说明（Ubuntu）
+
+本预览版用于离线仿真，采用独立的程序和数据目录。稳定版的录制与作业不会自动迁移。两个版本共用本机端口和运动进程锁，切换前请先退出原有服务。
 
 ## 打开 AppImage
 
-交付文件为 `FAFUArmStation-x86_64.AppImage`，面向 Ubuntu 22.04 / 24.04 的 x86_64 桌面环境。核对来源与版本后，在文件所在目录赋予执行权限，再双击打开。
+交付文件为 `FAFU_station-refactor-x86_64.AppImage`，面向 Ubuntu 22.04 / 24.04 的 x86_64 桌面环境。核对来源与版本后，在文件所在目录赋予执行权限，再双击打开。
 
 ```bash
-chmod +x FAFUArmStation-x86_64.AppImage
+chmod +x FAFU_station-refactor-x86_64.AppImage
 ```
 
-程序带有独立 Python 运行环境。若本机不能挂载 AppImage，可由维护人员检查 FUSE，或在该目录尝试 `./FAFUArmStation-x86_64.AppImage --appimage-extract-and-run`。窗口使用包内的 QtWebEngine。窗口资源缺失、扩展加载失败或架构不匹配时，保留错误信息并核对安装包。
+程序带有独立 Python 运行环境。若本机不能挂载 AppImage，可由维护人员检查 FUSE，或在该目录尝试 `./FAFU_station-refactor-x86_64.AppImage --appimage-extract-and-run`。窗口使用包内的 QtWebEngine。窗口资源缺失、扩展加载失败或架构不匹配时，保留错误信息并核对安装包。
 
-仅使用仿真时可运行 `./FAFUArmStation-x86_64.AppImage --sim-only`。不支持挂载时，在 `--sim-only` 之前加 `--appimage-extract-and-run`。已有不同配置的站控运行时，先核对现有任务和设备状态。
+仅使用仿真时可运行 `./FAFU_station-refactor-x86_64.AppImage --sim-only`。不支持挂载时，在 `--sim-only` 之前加 `--appimage-extract-and-run`。已有不同配置的站控运行时，先核对现有任务和设备状态。
 
 ## 先在仿真中核对
 
@@ -64,7 +66,7 @@ chmod +x FAFUArmStation-x86_64.AppImage
 
 - 「刷新设备」只枚举本机 USB 串口。端口可能为 `/dev/ttyUSB0`、`/dev/ttyACM0` 或配置过的 `/dev/fafu_debug_board`。请核对设备身份。
 - 启动检查可能提示串口权限不足。仅在核对具体调试板的序列号后，才考虑授权安装专用 udev 别名规则。安装不会自动将账号加入串口组，权限不足或多台设备身份相同时交由维护人员处理。若端口被占用，请由维护人员核实其他程序或 ModemManager。不要为连接机械臂而强制结束未知服务。
-- 录制、路点、程序、轨迹编辑历史及诊断都在 `$XDG_DATA_HOME/FAFUArmStation/recordings/` 下。未设置时使用 `~/.local/share/FAFUArmStation/recordings/`。
-- `fafu-station-app.log` 与 `fafu-station-host.log` 优先写入 `TEMP` 或 `TMP`，其次为 `XDG_CACHE_HOME`，默认 `~/.cache/`。
+- 录制、路点、程序、轨迹编辑历史及诊断都在 `$XDG_DATA_HOME/FAFU_station-refactor/recordings/` 下。未设置时使用 `~/.local/share/FAFU_station-refactor/recordings/`。
+- `FAFU_station-refactor-app.log` 与 `FAFU_station-refactor-host.log` 优先写入 `TEMP` 或 `TMP`，其次为 `XDG_CACHE_HOME`，默认 `~/.cache/`。
 - 更新前结束作业、核实设备并退出站控。备份整个 `recordings`，再换用经核对的新 AppImage。卸载应用不会自动清理用户目录。
 - 报告故障时保留软件版本、设备和端口、发生时间、动作编号、失败步骤、逐轴状态、原录制及日志。

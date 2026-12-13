@@ -9,7 +9,7 @@
 - [ ] 以普通用户对成品运行下列命令。核对实际载入路径、API 版本、页面回显和退出码。若构建日志显示 root 跳过渲染，在此补测并记录。
 
 ```bash
-image=./FAFUArmStation-x86_64.AppImage
+image=./FAFU_station-refactor-x86_64.AppImage
 chmod +x "$image"
 "$image" --appimage-extract-and-run --check-python
 "$image" --appimage-extract-and-run --check-window
@@ -20,7 +20,7 @@ chmod +x "$image"
 在 x86_64 Ubuntu 22.04 和 24.04 桌面上使用同一个镜像，可采用 Desktop Live 介质。不依赖开发机的 Python 环境。先不接 USB 设备，选择独立测试账号。以下脚本从 `robot_station` 目录运行，参数改成实际镜像路径。
 
 ```bash
-bash packaging/linux/handtest_open_window.sh ./FAFUArmStation-x86_64.AppImage
+bash packaging/linux/handtest_open_window.sh ./FAFU_station-refactor-x86_64.AppImage
 ```
 
 - [ ] 核对与镜像相邻的清单。脚本先做离屏检查，再用临时目录和 `--sim-only` 打开独立窗口。记录当次日志路径。检查 QtWebEngine 页面、中文字体、缩放、3D 或软件简化绘制提示。脚本识别到页面加载后仍需人工操作。
@@ -34,5 +34,5 @@ bash packaging/linux/handtest_open_window.sh ./FAFUArmStation-x86_64.AppImage
 
 ## D. 换包和数据
 
-- [ ] 在独立测试账号核对正常数据目录 `$XDG_DATA_HOME/FAFUArmStation/recordings`，默认 `~/.local/share/FAFUArmStation/recordings`。脚本的临时目录不作为持久化测试。
+- [ ] 在独立测试账号核对正常数据目录 `$XDG_DATA_HOME/FAFU_station-refactor/recordings`，默认 `~/.local/share/FAFU_station-refactor/recordings`。脚本的临时目录不作为持久化测试。
 - [ ] 空闲退出并备份后更换镜像。核对用户录制、路点、程序、历史和模型设置哈希，移走旧镜像不会删除资料。旧服务和新包不匹配时应提示处理，不得自动终止占用进程。

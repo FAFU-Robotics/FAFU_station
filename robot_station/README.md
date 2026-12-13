@@ -1,4 +1,4 @@
-# FAFU 机械臂站控
+# FAFU_station · 重构预览版
 
 本机网页管理连接、手动控制、路点、示教轨迹及程序。网页通过本机运动进程访问机械臂。主界面的 3D 模型用于对照，不能代替实测反馈、工装检查或防碰撞验证。当前版本仅完成离线验证。
 
@@ -46,8 +46,8 @@ python -m robot_station.sdk_loader
 
 | 平台 | 构建与说明 | 目标产物 |
 | --- | --- | --- |
-| Windows x64 | [私有 Python 3.10 和单文件打包](packaging/windows/README.md) · [客户说明](docs/客户使用说明.md) | `dist/FAFUArmStation.exe` |
-| Ubuntu 22.04 x86_64 | [AppImage 构建](packaging/linux/README.md) · [客户说明](docs/客户使用说明-linux.md) | `dist/FAFUArmStation-x86_64.AppImage` |
+| Windows x64 | [私有 Python 3.10 和单文件打包](packaging/windows/README.md) · [客户说明](docs/客户使用说明.md) | `dist/FAFU_station-refactor.exe` |
+| Ubuntu 22.04 x86_64 | [AppImage 构建](packaging/linux/README.md) · [客户说明](docs/客户使用说明-linux.md) | `dist/FAFU_station-refactor-x86_64.AppImage` |
 
 ## 离线验收
 

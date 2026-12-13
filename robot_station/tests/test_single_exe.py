@@ -57,7 +57,7 @@ class FooterLayoutTests(unittest.TestCase):
             src = Path(tmp) / "tree"
             (src / "runtime" / "python310").mkdir(parents=True)
             (src / "runtime" / "python310" / "python.exe").write_bytes(b"")
-            (src / "FAFUArmStation.exe").write_bytes(b"thin")
+            (src / "FAFU_station-refactor.exe").write_bytes(b"thin")
             (src / "app").mkdir()
             (src / "app" / "station_desktop.py").write_text("#", encoding="utf-8")
             zpath = Path(tmp) / "payload.zip"
@@ -73,7 +73,7 @@ class FooterLayoutTests(unittest.TestCase):
             dest.mkdir()
             with zipfile.ZipFile(__import__("io").BytesIO(got)) as zf:
                 zf.extractall(dest)
-            self.assertTrue((dest / "FAFUArmStation.exe").is_file())
+            self.assertTrue((dest / "FAFU_station-refactor.exe").is_file())
             self.assertTrue((dest / "app" / "station_desktop.py").is_file())
 
 
@@ -175,7 +175,7 @@ class SavePackageTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.work = self.root / (".fafu-pack-" + "a"*32)
         self.work.mkdir()
-        self.image = "FAFUArmStation.exe"
+        self.image = "FAFU_station-refactor.exe"
         self.report = "BUILD_MANIFEST.json"
         self.lock = self.root / ".fafu-package.lock"
         self.pair(self.root, b"old")
@@ -298,7 +298,7 @@ internal static class InstallerProbe {
         self.install, self.staging = self.root / "install", self.root / "staging"
         self.native = self.install / "app/vendor/sdk/fafu_motor.cp310-win_amd64.pyd"
         for relative, body in {
-            "FAFUArmStation.exe": b"old-launcher", ".bundle_sha256": b"old-stamp",
+            "FAFU_station-refactor.exe": b"old-launcher", ".bundle_sha256": b"old-stamp",
             "app/station_desktop.py": b"old-desktop",
             "app/obsolete.py": b"old-code", "runtime/python310/python.exe": b"old-python",
             "app/vendor/sdk/fafu_motor.cp310-win_amd64.pyd": b"native-extension",
@@ -309,7 +309,7 @@ internal static class InstallerProbe {
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_bytes(body)
         for relative, body in {
-            "FAFUArmStation.exe": b"new-launcher", ".bundle_sha256": b"new-stamp",
+            "FAFU_station-refactor.exe": b"new-launcher", ".bundle_sha256": b"new-stamp",
             "app/station_desktop.py": b"new-desktop", "app/BUILD_ASSETS.json": b"{}",
             "app/new.py": b"new-code", "runtime/python310/python.exe": b"new-python",
         }.items():
@@ -399,7 +399,7 @@ internal static class InstallerProbe {
                     self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                     self.assertEqual(self.snapshot(), before)
                 path.unlink()
-        (self.install / "FAFUArmStation.exe").unlink()
+        (self.install / "FAFU_station-refactor.exe").unlink()
         before = self.snapshot()
         result = self.replace()
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

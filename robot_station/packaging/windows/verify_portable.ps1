@@ -3,7 +3,7 @@
 #
 # Usage:
 #   powershell -File packaging\windows\verify_portable.ps1
-#   powershell -File packaging\windows\verify_portable.ps1 -SourceDir D:\path\FAFUArmStation -Exe D:\path\FAFUArmStation.exe
+#   powershell -File packaging\windows\verify_portable.ps1 -SourceDir D:\path\FAFU_station-refactor -Exe D:\path\FAFU_station-refactor.exe
 #   powershell -File packaging\windows\verify_portable.ps1 -AllowNoSdk
 
 [CmdletBinding()]
@@ -18,10 +18,10 @@ $ErrorActionPreference = "Stop"
 $PackDir = $PSScriptRoot
 $Repo = (Resolve-Path (Join-Path $PackDir "..\..")).Path
 if (-not $SourceDir) {
-    $SourceDir = Join-Path $Repo "dist\FAFUArmStation"
+    $SourceDir = Join-Path $Repo "dist\FAFU_station-refactor"
 }
 if (-not $Exe) {
-    $Exe = Join-Path $Repo "dist\FAFUArmStation.exe"
+    $Exe = Join-Path $Repo "dist\FAFU_station-refactor.exe"
 }
 
 . (Join-Path $PSScriptRoot "package_hash.ps1")
@@ -88,7 +88,7 @@ $failures = New-Object System.Collections.Generic.List[string]
 if (Test-Path $SourceDir) {
     Write-Host "Checking portable tree $SourceDir"
     $python = Join-Path $SourceDir "runtime\python310\python.exe"
-    $thin = Join-Path $SourceDir "FAFUArmStation.exe"
+    $thin = Join-Path $SourceDir "FAFU_station-refactor.exe"
     $desktop = Join-Path $SourceDir "app\station_desktop.py"
     $sdkCtrl = Join-Path $SourceDir "app\vendor\fafu_arm_sdk\fafu_robot_python\fafu_robot_controller.py"
     $placeholder = Join-Path $SourceDir "app\vendor\PUT_SDK_HERE.txt"

@@ -17,7 +17,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-TITLE = "FAFU 机械臂站控"
+TITLE = "FAFU_station · 重构预览版"
 UDEV_NAME = "99-fafu-debug-board.rules"
 UDEV_DEST = Path("/etc/udev/rules.d") / UDEV_NAME
 
@@ -42,15 +42,15 @@ class LinuxPreflight:
 
 FUSE_HINT = (
     "若双击 AppImage 没有窗口：先 chmod +x，再试 sudo apt install libfuse2；"
-    "仍不行则：./FAFUArmStation-x86_64.AppImage --appimage-extract-and-run"
+    "仍不行则：./FAFU_station-refactor-x86_64.AppImage --appimage-extract-and-run"
 )
 
 
 def preflight_report_path() -> Path:
     xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
     if xdg:
-        return Path(xdg) / "fafu-station-preflight.json"
-    return Path.home() / ".cache" / "fafu-station-preflight.json"
+        return Path(xdg) / "FAFU_station-refactor-preflight.json"
+    return Path.home() / ".cache" / "FAFU_station-refactor-preflight.json"
 
 
 def write_preflight_report(result: LinuxPreflight, path: Path | None = None) -> Path:
@@ -250,7 +250,7 @@ def inspect() -> LinuxPreflight:
     if os.name != "nt":
         result.warnings.append(FUSE_HINT)
         result.fixes.append("sudo apt install libfuse2")
-        result.fixes.append("./FAFUArmStation-x86_64.AppImage --appimage-extract-and-run")
+        result.fixes.append("./FAFU_station-refactor-x86_64.AppImage --appimage-extract-and-run")
     ports = serial_candidates()
     result.serial_ports = [str(p) for p in ports]
     result.serial_writable = any(_port_writable(p) for p in ports)

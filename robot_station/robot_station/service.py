@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from robot_station import APP_TITLE
 from robot_station.adapters.camera import CameraBank, build_camera
 from robot_station.bridge import MotionClient
 from robot_station.config import ROOT, StationConfig, load_config
@@ -497,7 +498,7 @@ def main(argv: list[str] | None = None) -> int:
 
     apply_bundled_runtime()
     _setup_logging()
-    parser = argparse.ArgumentParser(description="FAFU 机械臂站控")
+    parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--config", type=Path, default=None)
     parser.add_argument("--expected-motion-config", help=argparse.SUPPRESS)
     parser.add_argument("--host", default=None)

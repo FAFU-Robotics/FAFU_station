@@ -11,8 +11,8 @@ export FAFU_ARM_SDK="$PWD/fafu_arm_sdk"
 cd robot_station
 mkdir -p dist
 work="$(mktemp -d "$PWD/dist/pack-XXXXXXXX")"
-export OUT_DIR="$work/FAFUArmStation.AppDir"
-export IMAGE_OUT="$work/FAFUArmStation-x86_64.AppImage"
+export OUT_DIR="$work/FAFU_station-refactor.AppDir"
+export IMAGE_OUT="$work/FAFU_station-refactor-x86_64.AppImage"
 bash packaging/linux/build_appimage.sh
 bash packaging/linux/verify_appimage.sh --appdir "$OUT_DIR" --image "$IMAGE_OUT"
 ```
@@ -42,4 +42,4 @@ bash packaging/linux/verify_appimage.sh --appdir "$OUT_DIR" --image "$IMAGE_OUT"
 
 选用 `--appimage-extract-and-run` 时把它放在上述参数之前。正常入口依次预检 SDK 和桌面环境，连接设备需明确选择。内置 [规则说明](99-fafu-debug-board.rules) 不授权串口。特定调试板别名只按核对过的设备身份生成，禁止把通用 USB 转串口芯片作为唯一匹配条件。
 
-用户数据在 `$XDG_DATA_HOME/FAFUArmStation/recordings`，默认 `~/.local/share/FAFUArmStation/recordings`。换包前完成作业、确认设备状态、断开并退出服务，备份数据。保留 [客户说明](../../docs/客户使用说明-linux.md) 与 [验收单](ACCEPTANCE.md)。
+用户数据在 `$XDG_DATA_HOME/FAFU_station-refactor/recordings`，默认 `~/.local/share/FAFU_station-refactor/recordings`。换包前完成作业、确认设备状态、断开并退出服务，备份数据。保留 [客户说明](../../docs/客户使用说明-linux.md) 与 [验收单](ACCEPTANCE.md)。

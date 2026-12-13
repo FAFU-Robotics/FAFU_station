@@ -198,11 +198,11 @@ class TrajFileTests(unittest.TestCase):
         old_local = os.environ.get("LOCALAPPDATA")
         os.environ["LOCALAPPDATA"] = r"C:\Users\Test\AppData\Local"
         try:
-            with patch("robot_station.portable.install_root", return_value=Path(r"C:\install\FAFUArmStation")):
+            with patch("robot_station.portable.install_root", return_value=Path(r"C:\install\FAFU_station-refactor")):
                 path = recordings_dir()
             self.assertEqual(
                 path,
-                Path(r"C:\Users\Test\AppData\Local") / "FAFUArmStation" / "recordings",
+                Path(r"C:\Users\Test\AppData\Local") / "FAFU_station-refactor" / "recordings",
             )
             self.assertNotEqual(path, source_recordings_dir())
         finally:

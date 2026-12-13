@@ -1,4 +1,4 @@
-# Ubuntu 22.04 builder for FAFUArmStation.AppImage
+# Ubuntu 22.04 builder for FAFU_station-refactor.AppImage
 # Optional local path. Primary Windows-team pack path is GitHub Actions
 # (.github/workflows/packaging-smoke.yml job linux-appimage).
 # Build from the FAFU_station repo root (sibling fafu_arm_sdk + robot_station):

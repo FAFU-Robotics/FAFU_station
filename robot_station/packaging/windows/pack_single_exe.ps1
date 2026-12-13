@@ -1,12 +1,12 @@
-# Wrap dist\FAFUArmStation\ into one sendable exe:
-#   dist\FAFUArmStation.exe  = SingleFileLauncher stub + zip + 48-byte footer
+# Wrap dist\FAFU_station-refactor\ into one sendable exe:
+#   dist\FAFU_station-refactor.exe  = SingleFileLauncher stub + zip + 48-byte footer
 #
 # The customer double-clicks that file. It unpacks to
-# %LOCALAPPDATA%\FAFUArmStation and starts the thin launcher there.
+# %LOCALAPPDATA%\FAFU_station-refactor and starts the thin launcher there.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File packaging\windows\pack_single_exe.ps1
-#   powershell -File packaging\windows\pack_single_exe.ps1 -SourceDir D:\path\FAFUArmStation
+#   powershell -File packaging\windows\pack_single_exe.ps1 -SourceDir D:\path\FAFU_station-refactor
 #   powershell -File packaging\windows\pack_single_exe.ps1 -AllowNoSdk
 
 [CmdletBinding()]
@@ -23,10 +23,10 @@ $ErrorActionPreference = "Stop"
 $PackDir = $PSScriptRoot
 $Repo = (Resolve-Path (Join-Path $PackDir "..\..")).Path
 if (-not $SourceDir) {
-    $SourceDir = Join-Path $Repo "dist\FAFUArmStation"
+    $SourceDir = Join-Path $Repo "dist\FAFU_station-refactor"
 }
 if (-not $OutExe) {
-    $OutExe = Join-Path $Repo "dist\FAFUArmStation.exe"
+    $OutExe = Join-Path $Repo "dist\FAFU_station-refactor.exe"
 }
 
 function Get-Csc {
@@ -55,7 +55,7 @@ if (-not (Test-Path -LiteralPath $SourceDir -PathType Container)) {
     throw "Portable folder missing: $SourceDir  (run build_portable.ps1 first)"
 }
 $python = Join-Path $SourceDir "runtime\python310\python.exe"
-$thin = Join-Path $SourceDir "FAFUArmStation.exe"
+$thin = Join-Path $SourceDir "FAFU_station-refactor.exe"
 $desktop = Join-Path $SourceDir "app\station_desktop.py"
 if (-not (Test-Path $python)) { throw "missing $python" }
 if (-not (Test-Path $thin)) { throw "missing thin launcher $thin" }
@@ -87,7 +87,7 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 $manifestPath = Join-Path $dest "BUILD_MANIFEST.json"
 $work = Join-Path $dest (".fafu-pack-" + [guid]::NewGuid().ToString("N"))
 $payload = Join-Path $work "single-exe-payload.zip"
-$stub = Join-Path $work "FAFUArmStation-stub.exe"
+$stub = Join-Path $work "FAFU_station-refactor-stub.exe"
 $candidate = Join-Path $work $name
 $report = Join-Path $work "BUILD_MANIFEST.json"
 if ($stub -eq $candidate) { throw "Output name reserved for the launcher stub." }
@@ -114,7 +114,7 @@ try {
     $csc = Get-Csc
     $netDir = Get-NetDir
     $cs = Join-Path $PackDir "SingleFileLauncher.cs"
-    $ico = Join-Path $PackDir "FAFUArmStation.ico"
+    $ico = Join-Path $PackDir "FAFU_station-refactor.ico"
     $cscArgs = @(
         "/nologo", "/target:winexe", "/platform:anycpu", "/utf8output",
         "/out:$stub",

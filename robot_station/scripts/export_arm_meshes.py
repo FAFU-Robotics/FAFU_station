@@ -33,7 +33,7 @@ def _urdf_path(mesh_dir: Path) -> Path | None:
         cand = (mesh_dir / rel).resolve()
         if cand.is_file():
             return cand
-    root = ROOT / "dist" / "FAFUArmStation" / "app" / "vendor" / "fafu_arm_sdk"
+    root = ROOT / "dist" / "FAFU_station-refactor" / "app" / "vendor" / "fafu_arm_sdk"
     cand = root / "fafu_robot_python" / "fafu_robot_description" / "urdf" / "fafu_baseV1.urdf"
     return cand if cand.is_file() else None
 
@@ -57,7 +57,7 @@ def _sdk_mesh_dir() -> Path | None:
         Path(r"D:\fafu_arm_sdk\fafu_robot_python\fafu_robot_description\meshes"),
         env / "fafu_robot_python" / "fafu_robot_description" / "meshes",
         ROOT / "vendor" / "fafu_arm_sdk" / "fafu_robot_python" / "fafu_robot_description" / "meshes",
-        ROOT / "dist" / "FAFUArmStation" / "app" / "vendor" / "fafu_arm_sdk"
+        ROOT / "dist" / "FAFU_station-refactor" / "app" / "vendor" / "fafu_arm_sdk"
         / "fafu_robot_python" / "fafu_robot_description" / "meshes",
     ]
     for path in candidates:

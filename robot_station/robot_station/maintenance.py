@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from robot_station import APP_ID
 from robot_station.lock import ExclusiveLock
 
 logger = logging.getLogger("station.maintenance")
@@ -17,7 +18,7 @@ logger = logging.getLogger("station.maintenance")
 
 def _registry() -> Path:
     suffix = str(os.getuid()) if hasattr(os, "getuid") else "user"
-    path = Path(tempfile.gettempdir()) / ("FAFUArmStation-" + suffix)
+    path = Path(tempfile.gettempdir()) / (APP_ID + "-" + suffix)
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
     info = path.stat()
     if path.is_symlink() or (os.name != "nt" and (info.st_uid != os.getuid() or info.st_mode & 0o077)):

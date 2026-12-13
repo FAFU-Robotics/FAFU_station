@@ -39,6 +39,6 @@ if errorlevel 1 (
 )
 
 echo.
-echo Send: %STATION%\dist\FAFUArmStation-x86_64.AppImage
+echo Send: %STATION%\dist\FAFU_station-refactor-x86_64.AppImage
 echo Manifest: %STATION%\dist\BUILD_MANIFEST.json
 exit /b 0

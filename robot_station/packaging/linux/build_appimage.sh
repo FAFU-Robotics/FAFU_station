@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build dist/FAFUArmStation.AppDir and dist/FAFUArmStation-x86_64.AppImage
+# Build dist/FAFU_station-refactor.AppDir and dist/FAFU_station-refactor-x86_64.AppImage
 # Must run on Ubuntu 22.04 x86_64 (or the packaging/linux Docker image).
 set -euo pipefail
 
 PACK_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$PACK_DIR/../.." && pwd)"
-OUT_DIR="${OUT_DIR:-$REPO/dist/FAFUArmStation.AppDir}"
+OUT_DIR="${OUT_DIR:-$REPO/dist/FAFU_station-refactor.AppDir}"
 CACHE="${CACHE:-$PACK_DIR/cache}"
 PY_VER="${PY_VER:-3.10.15}"
 STANDALONE_TAG="${STANDALONE_TAG:-20241016}"
@@ -46,9 +46,9 @@ fetch_url() {
   mkdir -p "$(dirname "$dest")"
   if command -v curl >/dev/null 2>&1; then
     curl -fL --retry 5 --retry-delay 2 --connect-timeout 30 \
-      -A "FAFUArmStation-pack/1.0" -o "$dest" "$url"
+      -A "FAFU_station-refactor-pack/1.0" -o "$dest" "$url"
   else
-    wget -U "FAFUArmStation-pack/1.0" -O "$dest" "$url"
+    wget -U "FAFU_station-refactor-pack/1.0" -O "$dest" "$url"
   fi
   if [ ! -s "$dest" ]; then
     echo "download empty: $url" >&2
@@ -221,10 +221,10 @@ fi
 
 cp -f "$PACK_DIR/AppRun" "$OUT_DIR/AppRun"
 chmod +x "$OUT_DIR/AppRun"
-cp -f "$PACK_DIR/fafu-arm-station.desktop" "$OUT_DIR/fafu-arm-station.desktop"
+cp -f "$PACK_DIR/FAFU_station-refactor.desktop" "$OUT_DIR/FAFU_station-refactor.desktop"
 
-ICON_SRC="$REPO/packaging/windows/FAFUArmStation.ico"
-ICON_DST="$OUT_DIR/FAFUArmStation.png"
+ICON_SRC="$REPO/packaging/windows/FAFU_station-refactor.ico"
+ICON_DST="$OUT_DIR/FAFU_station-refactor.png"
 if command -v convert >/dev/null 2>&1 && [ -f "$ICON_SRC" ]; then
   convert "$ICON_SRC[0]" -resize 256x256 "$ICON_DST" || true
 fi
@@ -277,7 +277,7 @@ fi
 runtime="$(mktemp)"
 trap 'rm -f -- "$runtime"' EXIT
 head -c "$offset" "$APPIMAGETOOL" > "$runtime"
-IMAGE_OUT="${IMAGE_OUT:-$REPO/dist/FAFUArmStation-x86_64.AppImage}"
+IMAGE_OUT="${IMAGE_OUT:-$REPO/dist/FAFU_station-refactor-x86_64.AppImage}"
 mkdir -p "$(dirname "$IMAGE_OUT")"
 "$PY" -I -B -X utf8 "$STAGE" verify "${verify_args[@]}"
 ARCH=x86_64 "$APPIMAGETOOL" --runtime-file "$runtime" \

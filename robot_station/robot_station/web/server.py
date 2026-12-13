@@ -31,6 +31,7 @@ except ImportError:
 
     _WS_LEGACY = True
 
+from robot_station import APP_TITLE, __version__
 from robot_station.config import StationConfig
 from robot_station.connection import (
     CONTROL_PROTOCOL, PROTOCOL_ERROR, CommandQueue, compatible_control, decode_command, emergency_message,
@@ -226,7 +227,8 @@ def serve_http(station: Station, cfg: StationConfig, stop_event: threading.Event
                 200,
                 {
                     "ok": True,
-                    "title": "FAFU 机械臂站控",
+                    "title": APP_TITLE,
+                    "version": __version__,
                     "robot_id": control.get("robot_id"),
                     "host_ip": station.host_ip,
                     "http_port": cfg.http_port,

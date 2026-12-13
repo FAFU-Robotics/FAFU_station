@@ -18,6 +18,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from robot_station import APP_ID
 from robot_station.control_data import integer, number, six
 from robot_station.asset_io import file_version as _version, stable_reader
 from robot_station.trajectory_data import (
@@ -48,11 +49,11 @@ def user_recordings_dir() -> Path:
     """Customer install data. Outside the exe zip; updates keep this folder."""
     local = (os.environ.get("LOCALAPPDATA") or "").strip()
     if local:
-        return Path(local) / "FAFUArmStation" / "recordings"
+        return Path(local) / APP_ID / "recordings"
     xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
     if xdg:
-        return Path(xdg) / "FAFUArmStation" / "recordings"
-    return Path.home() / ".local" / "share" / "FAFUArmStation" / "recordings"
+        return Path(xdg) / APP_ID / "recordings"
+    return Path.home() / ".local" / "share" / APP_ID / "recordings"
 
 
 def recordings_dir() -> Path:

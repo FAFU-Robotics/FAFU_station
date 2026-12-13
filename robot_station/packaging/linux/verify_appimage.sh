@@ -3,8 +3,8 @@
 set -euo pipefail
 PACK_DIR="$(cd -- "$(dirname -- "$0")" && pwd)"
 DIST="$PACK_DIR/../../dist"
-APPDIR="$DIST/FAFUArmStation.AppDir"
-IMAGE="$DIST/FAFUArmStation-x86_64.AppImage"
+APPDIR="$DIST/FAFU_station-refactor.AppDir"
+IMAGE="$DIST/FAFU_station-refactor-x86_64.AppImage"
 ALLOW_NO_SDK=0
 DIR_ONLY=0
 while [ $# -gt 0 ]; do
@@ -24,7 +24,7 @@ export STATION_ALLOW_LIVE_ARM=0 STATION_PORTABLE=1 STATION_INSTALL_ROOT="$APPDIR
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 STATION_CAMERA_WATCH=0 STATION_ARM_WATCH=0
 die() { echo "FAIL: $*" >&2; exit 1; }
 [ -x "$APPDIR/AppRun" ] || die "AppRun missing"
-[ -f "$APPDIR/fafu-arm-station.desktop" ] || die "desktop missing"
+[ -f "$APPDIR/FAFU_station-refactor.desktop" ] || die "desktop missing"
 PY="$APPDIR/runtime/python310/bin/python3"
 [ -x "$PY" ] || die "bundled Python missing"
 export LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/runtime/python310/lib"

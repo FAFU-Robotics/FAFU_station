@@ -15,11 +15,12 @@ import time
 from urllib.parse import quote
 from pathlib import Path
 
+from robot_station import APP_TITLE
+
 HERE = Path(__file__).resolve().parent
 CONF = HERE / "station_client.conf"
 DEFAULT_PORT = 9400
 DEFAULT_PATH = "/"
-APP_TITLE = "FAFU 机械臂站控"
 WAIT_S = 25.0
 LOG_DIR = Path(
     os.environ.get("TEMP")
@@ -27,8 +28,8 @@ LOG_DIR = Path(
     or os.environ.get("XDG_CACHE_HOME")
     or (str(Path.home() / ".cache") if os.name != "nt" else str(HERE))
 )
-LOG = LOG_DIR / "fafu-station-app.log"
-HOST_LOG = LOG_DIR / "fafu-station-host.log"
+LOG = LOG_DIR / "FAFU_station-refactor-app.log"
+HOST_LOG = LOG_DIR / "FAFU_station-refactor-host.log"
 
 _PAGE_CSS = """
   html, body {{
@@ -53,15 +54,15 @@ _LOADING_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
-<title>FAFU 机械臂站控</title>
+<title>""" + html.escape(APP_TITLE) + """</title>
 <style>""" + _PAGE_CSS + """</style>
 </head>
 <body>
   <div class="box">
-    <h1>正在启动机械臂站控</h1>
+    <h1>正在启动 FAFU_station 重构预览版</h1>
     <p>目标：<code>{url}</code></p>
     <p>正在核对本机服务。请在控制页确认连接目标及使能状态。</p>
-    <p>日志：%TEMP%\\fafu-station-app.log</p>
+    <p>日志：%TEMP%\\FAFU_station-refactor-app.log</p>
     <!-- host={host} port={port} -->
   </div>
 </body>
@@ -72,14 +73,14 @@ _OFFLINE_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"/>
-<title>FAFU 机械臂站控</title>
+<title>""" + html.escape(APP_TITLE) + """</title>
 <style>""" + _PAGE_CSS + """</style>
 </head>
 <body>
   <div class="box">
     <h1>本机站控未启动</h1>
     <p>目标：<code>{url}</code></p>
-    <p>日志：%TEMP%\\fafu-station-app.log</p>
+    <p>日志：%TEMP%\\FAFU_station-refactor-app.log</p>
     <button onclick="retry()">重新连接</button>
     <!-- host={host} -->
   </div>
@@ -459,8 +460,8 @@ class _Api:
 def _app_profile_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "FAFUArmStationWeb"
-    return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "fafu-station-app"
+        return Path(base) / "FAFU_station-refactorWeb"
+    return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "FAFU_station-refactor-app"
 
 
 def _windows_browser_exes() -> list[Path]:
@@ -487,7 +488,7 @@ def _app_shell_argv(url: str) -> list[str] | None:
         "--no-first-run",
         "--no-default-browser-check",
         "--new-window",
-        "--class=fafu-station",
+        "--class=FAFU_station-refactor",
     ]
     if os.name == "nt":
         for exe in _windows_browser_exes():

@@ -1,7 +1,7 @@
 // Private-runtime launcher. Process-local environment only.
 // Runs in place next to this exe. Does not copy the tree, write PATH,
 // or touch the customer's Python. Optional Install.bat still copies
-// to %LOCALAPPDATA%\FAFUArmStation for users who want to delete the zip.
+// to %LOCALAPPDATA%\FAFU_station-refactor for users who want to delete the zip.
 using System;
 using System.Diagnostics;
 using System.IO;
@@ -12,12 +12,12 @@ using Microsoft.Win32;
 
 internal static class PortableLauncher
 {
-    const string Title = "FAFU 机械臂站控";
+    const string Title = "FAFU_station · 重构预览版";
 
     [STAThread]
     static int Main()
     {
-        string logPath = Path.Combine(Path.GetTempPath(), "fafu-station-app.log");
+        string logPath = Path.Combine(Path.GetTempPath(), "FAFU_station-refactor-app.log");
         try
         {
             string root = AppDomain.CurrentDomain.BaseDirectory.TrimEnd(
@@ -32,7 +32,7 @@ internal static class PortableLauncher
             {
                 MessageBox.Show(
                     "便携包不完整：找不到私有 Python 或 app\\station_desktop.py。\n"
-                    + "请把整个 FAFUArmStation 文件夹放在一起，不要只拷 exe。\n"
+                    + "请把整个 FAFU_station-refactor 文件夹放在一起，不要只拷 exe。\n"
                     + "日志: " + logPath,
                     Title);
                 return 1;

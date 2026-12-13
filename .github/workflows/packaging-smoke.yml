@@ -61,8 +61,8 @@ jobs:
       - name: Build and verify the private runtime and FAFUEXE1 payload
         shell: pwsh
         run: |
-          $src = Join-Path $env:RUNNER_TEMP "FAFUArmStation"
-          $out = Join-Path $env:RUNNER_TEMP "FAFUArmStation.exe"
+          $src = Join-Path $env:RUNNER_TEMP "FAFU_station-refactor"
+          $out = Join-Path $env:RUNNER_TEMP "FAFU_station-refactor.exe"
           powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build_portable.ps1 -OutDir $src
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $out)) { throw "Portable build failed" }
           python -I -B -X utf8 packaging/verify_release.py --platform windows --directory "$env:RUNNER_TEMP"
@@ -144,14 +144,14 @@ jobs:
           retention-days: 7
       - name: Check Linux package
         run: |
-          cp robot_station/dist/FAFUArmStation.AppDir/app/BUILD_ASSETS.json robot_station/dist/
+          cp robot_station/dist/FAFU_station-refactor.AppDir/app/BUILD_ASSETS.json robot_station/dist/
           python3 -I -B robot_station/packaging/verify_release.py --platform linux --directory robot_station/dist
       - name: Upload AppImage
         uses: actions/upload-artifact@v4
         with:
-          name: FAFUArmStation-x86_64-AppImage
+          name: FAFU_station-refactor-x86_64-AppImage
           path: |
-            robot_station/dist/FAFUArmStation-x86_64.AppImage
+            robot_station/dist/FAFU_station-refactor-x86_64.AppImage
             robot_station/dist/BUILD_ASSETS.json
             robot_station/dist/BUILD_MANIFEST.json
           if-no-files-found: error

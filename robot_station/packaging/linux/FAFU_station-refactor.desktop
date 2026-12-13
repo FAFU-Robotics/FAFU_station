@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FAFU_station · 重构预览版
+Comment=FAFU_station 机械臂控制与仿真
+Exec=AppRun
+Icon=FAFU_station-refactor
+Terminal=false
+Categories=Science;Engineering;
+StartupWMClass=FAFU_station-refactor
+StartupNotify=true
+X-AppImage-Name=FAFU_station-refactor
