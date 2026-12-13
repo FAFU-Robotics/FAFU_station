@@ -104,8 +104,12 @@ async function main() {
       }
     };
     const run=async(name,fn)=>{await fn();console.log("ok - "+name);};
-    await cdp("Emulation.setDeviceMetricsOverride",{width:1440,height:1080,deviceScaleFactor:1,mobile:false});
     const realStation = process.env.FAFU_REAL_STATION_URL;
+    // 无头浏览器用 CPU 绘制 CAD。运动测试保留模型和布局，减少光栅化像素，避免阻塞反馈。
+    // 截图、布局检查和独立页面测试仍使用原分辨率。
+    const motionTest=realStation && !process.env.FAFU_UI_SCREENSHOTS &&
+      !process.env.FAFU_UI_AUDIT && !process.env.FAFU_CARTESIAN_LAYOUT_ONLY;
+    await cdp("Emulation.setDeviceMetricsOverride",{width:1440,height:1080,deviceScaleFactor:motionTest?0.5:1,mobile:false});
     await cdp("Page.navigate",{url:realStation ? realStation+"/#/work/waypoints" : "http://127.0.0.1:"+server.address().port+"/"});
     const screenshot=async name=>{
       if(!process.env.FAFU_UI_SCREENSHOTS)return;

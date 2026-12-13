@@ -40,8 +40,10 @@ module.exports=async function({evaluate,wait,run,delay,cdp,screenshot}){
 
   await run("Cartesian follow starts only after an edit and coalesces pending IK requests",async()=>{
     const before=await followCount();
-    await wait('!document.getElementById("armFollow").disabled');
-    await manualOnce(wait,()=>{manualSpeed(10);document.getElementById("armFollow").click();});
+    await manualOnce(wait,()=>{
+      manualSpeed(10);
+      document.getElementById("armFollow").click();
+    },arm=>arm.moving===false && !document.getElementById("armFollow").disabled);
     assert.equal(await evaluate('document.getElementById("armFollow").checked'),true);
     await delay(150);
     assert.equal(await followCount(),before,"enabling follow alone must not send an old draft");
@@ -66,7 +68,12 @@ module.exports=async function({evaluate,wait,run,delay,cdp,screenshot}){
     });
     await wait('manualCommands.filter(command=>command.t==="cart_go" && command.stream).length==='+String(before+3));
     await wait('StationUI.snapshot().arm.moving');
-    await evaluate('window.followStopStamp=StationUI.snapshot().t_mono;document.getElementById("armFollow").click()');
+    await evaluate(`(()=>{
+      const follow=document.getElementById("armFollow");
+      if(!follow.checked)throw Error("停止前笛卡尔跟随已关闭 "+JSON.stringify(controlLosses));
+      window.followStopStamp=StationUI.snapshot().t_mono;
+      follow.click();
+    })()`);
     await wait('!StationUI.snapshot().arm.moving && StationUI.snapshot().t_mono>followStopStamp');
     const stopped=await evaluate('StationUI.snapshot().arm.feedback_deg');
     await delay(250);

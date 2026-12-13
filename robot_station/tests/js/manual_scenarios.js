@@ -37,20 +37,30 @@ module.exports = async function({evaluate, wait, run, delay, cdp, screenshot}) {
   await run("invalid feedback blocks sending and display coordinates never substitute for measured pose",async()=>{
     await evaluate('window.auditGoal=StationUI.snapshot().arm.feedback_deg.slice();auditGoal[0]+=12;manualGoal(auditGoal);manualCommands.length=0;StationUI.snapshot().arm.feedback_valid=false;document.getElementById("btnSendArm").click()');
     assert.deepEqual(await evaluate("manualCommands"),[],"反馈失效且显示角仍存在时必须拒绝");
-    await wait('StationUI.deviceState().manual && !document.getElementById("btnSendArm").disabled');
-    await evaluate('StationUI.snapshot().arm.q_deg=auditGoal.slice();manualGoal(auditGoal);document.getElementById("btnSendArm").click()');
+    await manualOnce(wait,()=>{
+      StationUI.snapshot().arm.q_deg=auditGoal.slice();
+      manualGoal(auditGoal);
+      document.getElementById("btnSendArm").click();
+    },arm=>arm.feedback_valid && !document.getElementById("btnSendArm").disabled);
     assert.equal(await evaluate('manualCommands.filter(command=>command.t==="arm").length'),1,"显示角重合不能替代真实反馈");
     await wait('!StationUI.snapshot().arm.moving && Math.abs(StationUI.snapshot().arm.feedback_deg[0]-auditGoal[0])<0.2');
   });
 
   await run("joint follow keeps the live TCP readout updating",async()=>{
-    await wait('StationUI.snapshot().arm.joint_action?.status==="confirmed" && !document.getElementById("armFollow").disabled');
-    await evaluate('window.liveYaw=StationUI.snapshot().arm.feedback_deg[0]+5;document.getElementById("armFollow").click();manualGoal([liveYaw,40,40,0,0,0])');
+    await manualOnce(wait,()=>{
+      window.liveYaw=StationUI.snapshot().arm.feedback_deg[0]+5;
+      document.getElementById("armFollow").click();
+      manualGoal([liveYaw,40,40,0,0,0]);
+    },arm=>arm.joint_action?.status==="confirmed" && !document.getElementById("armFollow").disabled);
     assert.equal(await evaluate('document.getElementById("armFollow").checked'),true);
     await wait('Math.abs(StationUI.snapshot().arm.feedback_deg[0]-liveYaw)<0.2');
     await delay(350);
     assert.ok(Math.abs(Number(await evaluate('document.getElementById("tcpYaw").textContent'))-await evaluate('liveYaw'))<0.3,"RPY readout must update during joint follow");
-    await evaluate('document.getElementById("armFollow").click()');
+    await evaluate(`(()=>{
+      const follow=document.getElementById("armFollow");
+      if(!follow.checked)throw Error("读取 TCP 期间关节跟随已关闭 "+JSON.stringify(controlLosses));
+      follow.click();
+    })()`);
     await wait('!StationUI.snapshot().arm.moving');
   });
 
