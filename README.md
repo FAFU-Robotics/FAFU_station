@@ -4,6 +4,18 @@
 
 当前检出包含控制链重构，尚未通过真机台架验收，也没有发布配套安装包。[v1.7.2](https://github.com/FAFU-Robotics/FAFU_station/releases/tag/v1.7.2) 是历史发布版。网页、运动进程、Python SDK 与原生扩展需要配套更新。
 
+## 下载审计分支与配套 SDK
+
+在新目录中执行以下命令，一次下载站控和匹配的 SDK 源码。GitHub 的 **Download ZIP** 不包含子模块内容。
+
+```powershell
+git clone --branch codex/arm-control-audit --recurse-submodules https://github.com/FAFU-Robotics/FAFU_station.git
+Set-Location FAFU_station
+git submodule status --recursive
+```
+
+审计分支从[个人 SDK 副本](https://github.com/DaHanWangChao666/fafu_arm_sdk/tree/codex/arm-control-audit)检出站控记录的固定提交。站控 `main` 继续引用[官方 SDK](https://github.com/FAFU-Robotics/fafu_arm_sdk)。如果已有其他分支的工作目录，建议在另一位置单独克隆，避免沿用旧的子模块地址或覆盖本地修改。
+
 ## 离线开始
 
 在仓库根目录操作。Windows x64 使用 CPython 3.10 或 3.12。Linux x86_64 的打包环境是 Ubuntu 22.04 和 CPython 3.10。源码环境建议使用独立虚拟环境。
@@ -20,7 +32,7 @@ python run_station.py --arm sim --camera mock
 
 ## 配套 SDK
 
-新克隆时使用 `git clone --recurse-submodules`。已有干净检出可用 `git submodule update --init --recursive` 初始化主仓库记录的提交。已在子模块里开发时，先核对分支、未提交的修改和目标提交。不要用跟随上游分支的更新代替项目记录的版本。本地尚未发布的提交需要取得对应的两个仓库才能复现。
+已克隆审计分支但尚未初始化 SDK 时，在仓库根目录执行 `git submodule update --init --recursive`。已在子模块里开发时，先核对分支、未提交的修改和目标提交。不要用跟随上游分支的更新代替项目记录的版本。
 
 源码默认加载同一检出中的子模块。Windows 需要重建时，在仓库根目录运行 `robot_station\scripts\rebuild_fafu_motor.bat`，使用 VS 2022 C++ 工具和 CMake。可用 `STATION_PYTHON` 指定解释器。Linux 见 [SDK 构建说明](fafu_arm_sdk/fafu_robot_cpp/linux/README.md)。
 
