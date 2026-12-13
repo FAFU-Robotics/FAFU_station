@@ -1,5 +1,6 @@
 "use strict";
 const assert=require("node:assert/strict");
+const {manualOnce}=require("./simulation_session.js");
 
 module.exports=async function({evaluate,wait,run,delay,cdp,screenshot}){
   const count=()=>evaluate('manualCommands.filter(command=>command.t==="cart_go").length');
@@ -40,7 +41,7 @@ module.exports=async function({evaluate,wait,run,delay,cdp,screenshot}){
   await run("Cartesian follow starts only after an edit and coalesces pending IK requests",async()=>{
     const before=await followCount();
     await wait('!document.getElementById("armFollow").disabled');
-    await evaluate('manualSpeed(10);document.getElementById("armFollow").click()');
+    await manualOnce(wait,()=>{manualSpeed(10);document.getElementById("armFollow").click();});
     assert.equal(await evaluate('document.getElementById("armFollow").checked'),true);
     await delay(150);
     assert.equal(await followCount(),before,"enabling follow alone must not send an old draft");
@@ -59,7 +60,11 @@ module.exports=async function({evaluate,wait,run,delay,cdp,screenshot}){
     await wait('manualCommands.filter(command=>command.t==="cart_go" && command.stream).length==='+String(before+2));
     assert.ok(Math.abs(await evaluate('manualCommands.filter(command=>command.t==="cart_go" && command.stream).at(-1).xyz[0]-finalFollowX'))<1e-6);
     await wait('!StationUI.snapshot().arm.moving && Math.abs(StationUI.snapshot().arm.ee_m[0]-finalFollowX)<0.004');
-    await evaluate('cartTarget(0,cartCurrent()[0]-0.03)');
+    await manualOnce(wait,()=>{
+      if(!document.getElementById("armFollow").checked)throw Error("下一次编辑前笛卡尔跟随已关闭");
+      cartTarget(0,cartCurrent()[0]-0.03);
+    });
+    await wait('manualCommands.filter(command=>command.t==="cart_go" && command.stream).length==='+String(before+3));
     await wait('StationUI.snapshot().arm.moving');
     await evaluate('window.followStopStamp=StationUI.snapshot().t_mono;document.getElementById("armFollow").click()');
     await wait('!StationUI.snapshot().arm.moving && StationUI.snapshot().t_mono>followStopStamp');

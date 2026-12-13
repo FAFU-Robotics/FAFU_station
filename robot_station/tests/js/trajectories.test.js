@@ -177,7 +177,8 @@ async function main() {
       try{return await until(async()=>{try{return await evaluate(expression);}catch(error){if(/context was destroyed|Cannot find context|Inspected target navigated/.test(error.message))return false;throw error;}});}
       catch(error){
         const context=await evaluate('({ready:document.readyState,fixtureLoaded:!!window.testStation,device:window.StationUI?.deviceState?.(),arm:window.StationUI?.snapshot?.()?.arm,notice:document.getElementById("commandNotice")?.textContent,modelEvents:window.uiModelEvents,modelHint:document.getElementById("gravUrdfHint")?.textContent,errors:window.uiTestErrors,endpoint:window.uiEndpointEvents,record:window.uiRecordingEvent,recDisabled:document.getElementById("btnRecStart")?.disabled,targets:Array.from(document.querySelectorAll("[data-jn]")).map(x=>x.value),sendDisabled:document.getElementById("btnSendArm")?.disabled,draft:document.getElementById("trajDraftState")?.textContent,trajAck:document.getElementById("trajAck")?.textContent,undoDisabled:document.getElementById("btnTrajUndo")?.disabled,sent:window.testStation?.sent?.slice(-5)})');
-        throw new Error(error.message+"; condition="+expression+"; context="+JSON.stringify(context));
+        const control=await evaluate('({losses:window.controlLosses,teach:window.uiTeach,enabled:document.getElementById("simTeachEnabled")?.checked})');
+        throw new Error(error.message+"; condition="+expression+"; control="+JSON.stringify(control)+"; context="+JSON.stringify(context));
       }
     };
     const run=async(name,fn)=>{await fn();console.log("ok - "+name);};
@@ -315,7 +316,8 @@ async function main() {
       await evaluate('{const target=document.querySelectorAll("[data-jn]")[0];target.value=50;target.dispatchEvent(new Event("input",{bubbles:true}));}');
       await delay(100);
       assert.ok(Math.abs((await evaluate('StationUI.snapshot().arm.q_deg[0]'))-beforeDrag)<1e-4,"未启用仿真拖动时姿态应保持；允许 JSON 与 float32 遥测的舍入差异");
-      await evaluate('document.getElementById("simTeachEnabled").click()');
+      const {manualOnce}=require("./simulation_session.js");
+      await manualOnce(wait,()=>document.getElementById("simTeachEnabled").click());
       await wait('!document.querySelectorAll("[data-jn]")[0].disabled');
       await evaluate(`(()=>{
         const send=WebSocket.prototype.send;
@@ -331,7 +333,14 @@ async function main() {
       })()`);
       await delay(130);
       assert.deepEqual(await evaluate("uiTeach"),[],"只聚焦关节输入框不能重发旧示教目标");
-      await evaluate('{const target=document.querySelectorAll("[data-jn]")[0];target.value=15;target.dispatchEvent(new Event("input",{bubbles:true}));}');
+      await manualOnce(wait,()=>{
+        const target=document.querySelector("[data-jn]");
+        if(target.disabled || !document.getElementById("simTeachEnabled").checked)
+          throw Error("输入前仿真拖动已关闭");
+        target.value=15;
+        target.dispatchEvent(new Event("input",{bubbles:true}));
+      });
+      assert.deepEqual(await evaluate("uiTeach"),[15],"本次编辑必须发送一次新示教目标");
       await wait('Math.abs(StationUI.snapshot().arm.q_deg[0]-15)<0.2');
       assert.equal(await evaluate('StationUI.snapshot().arm.ctrl_mode'),"Gravity");
       await delay(100);

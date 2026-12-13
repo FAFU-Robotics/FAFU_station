@@ -93,7 +93,15 @@ async function main() {
   await withBrowser(server, "waypoints", async ({cdp, evaluate}) => {
     const wait=async expression=>{
       try{return await until(()=>evaluate(expression));}
-      catch(error){throw new Error(error.message+": "+expression+"\n"+await evaluate('JSON.stringify({program:window.StationUI?.snapshot()?.program,arm:window.StationUI?.snapshot()?.arm,motion:document.getElementById("wpMotionState")?.textContent,ack:document.getElementById("armAck")?.textContent})'));}
+      catch(error){
+        const context=await evaluate(`({
+          losses:window.controlLosses, follow:document.getElementById("armFollow")?.checked,
+          commands:window.manualCommands?.slice(-5).map(c=>c.t),
+          program:window.StationUI?.snapshot()?.program, arm:window.StationUI?.snapshot()?.arm,
+          motion:document.getElementById("wpMotionState")?.textContent, ack:document.getElementById("armAck")?.textContent
+        })`);
+        throw new Error(error.message+": "+expression+"\n"+JSON.stringify(context));
+      }
     };
     const run=async(name,fn)=>{await fn();console.log("ok - "+name);};
     await cdp("Emulation.setDeviceMetricsOverride",{width:1440,height:1080,deviceScaleFactor:1,mobile:false});
