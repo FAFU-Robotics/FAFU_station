@@ -1,75 +1,38 @@
-# Linux AppImage 验收清单
+# Linux AppImage 验收单
 
-客户交付物是 **`dist/FAFUArmStation-x86_64.AppImage`**（一个文件）。本清单用于 Ubuntu 22.04 打包后，以及一台**未安装 Python** 的 Ubuntu 22.04 / 24.04 上手测。
+每份候选包保留主仓库和 SDK 提交、差异、依赖版本、系统和桌面、镜像 SHA-256、实载 SDK 和日志。逐项注明通过、失败、跳过原因或未执行。**GHA 绿 ≠ 客户验收过**。WSL 和容器可核对构建与离线流程，实体桌面和设备需分别验证。
 
-自动化测试只覆盖脚本与源码断言；**本文件记录端到端手测**。Windows 开发机不能代替干净 Ubuntu。**GHA 绿 ≠ 客户验收过。**
+## A. 构建及离线检查
 
-## 谁测什么
+- [ ] 按 [构建说明](README.md) 从空目录构建并核对 `BUILD_MANIFEST.json`。应有 `FAFUAPP1`、`window_engine=qtwebengine`、`sdk_present=true`，核对镜像字节数、镜像、AppRun、渲染进程和资源清单摘要。
+- [ ] `verify_appimage.sh` 对 AppDir 和成品重新解出的目录都通过。包内只有当前 CPython 3.10 Linux 扩展，配置、控制器和串口库来自同一 SDK。变更配置、扩展或载荷的测试副本应失败。
+- [ ] 以普通用户对成品运行下列命令。核对实际载入路径、API 版本、页面回显和退出码。若构建日志显示 root 跳过渲染，在此补测并记录。
 
-| 角色 | 环境 | 允许宣称完成 |
-|---|---|---|
-| Windows 开发 | 本机 unittest + 可选 Docker | 代码与脚本契约（`tests/test_linux_*.py`） |
-| GHA | `linux-appimage`（ubuntu-22.04）打出 AppImage + `BUILD_MANIFEST.json` | 构建产物存在且 `verify_appimage.sh` 退出 0 |
-| x86 Ubuntu 22.04 / 24.04 干净机 | 双击 AppImage | 窗口 / 仿真臂 / 24.04 同一份包开窗（本节 B） |
-| Jetson 或工控机 | 源码 `启动真机.sh` + USB | 真机 100 Hz（本节 C）。**不要在 Jetson 上打 x86_64 客户包** |
+```bash
+image=./FAFUArmStation-x86_64.AppImage
+chmod +x "$image"
+"$image" --appimage-extract-and-run --check-python
+"$image" --appimage-extract-and-run --check-window
+```
 
-不要在 Windows 或 WSL 上冒充「客户双击验收」（USB 与 WebKit 都不可信）。
+## B. 实体桌面与仿真臂
 
-## A. 构建（必须先完成）
-
-任选一条路：
-
-- GitHub Actions：`packaging-smoke.yml` → **Run workflow** → 下载 `FAFUArmStation-x86_64-AppImage`
-- 已装 Docker 的 Windows：`packaging\linux\build_appimage.bat`（无 Docker 会失败并提示改用 GHA / 实体 Ubuntu）
-- 实体 Ubuntu 22.04 x86_64：`bash packaging/linux/build_appimage.sh`
-
-须能找到官方 `fafu_arm_sdk`。无 SDK **不得**当交付成功。
-
-通过标准：
-
-- [ ] 生成 `dist/FAFUArmStation.AppDir/`（含 `runtime/python310/bin/python3`、`app/vendor/fafu_arm_sdk/fafu_robot_python/fafu_robot_controller.py`）
-- [ ] 生成 **`dist/FAFUArmStation-x86_64.AppImage`**
-- [ ] 生成 **`dist/BUILD_MANIFEST.json`**（`magic=FAFUAPP1`，`image_sha256` 与文件一致，`sdk_present=true`，`webkit_present=true`）
-- [ ] 目录内无 `PUT_SDK_HERE.txt`
-- [ ] 存在 `fafu_motor.cpython-310-*-linux-gnu.so`
-- [ ] AppDir 内存在 `libwebkit2gtk-4.0.so*` 与 `libjavascriptcoregtk-4.0.so*`
-- [ ] `app/VERSION` 有版本号
-- [ ] `verify_appimage.sh` 退出码 0（含 `import fafu_motor` 与 `WebKit2` GI）
-
-A 通过只说明包能打出来。还不能对客户说「验收过」。
-
-## B. 干净 Ubuntu 上打开窗口（不要求真机）
-
-把 **A 产出的那一个 AppImage** 拷到目标机。没有第二台 Linux 电脑时：U 盘做 Ubuntu 22.04 Desktop Live（试用、不安装），重启进入后拷入 AppImage。不要用 WSL 冒充本节。旧的约 100MB 包不要发；必须是 `webkit_present=true` 的新包。
-
-在桌面终端执行（脚本会拒绝 WSL）：
+在 x86_64 Ubuntu 22.04 和 24.04 桌面上使用同一个镜像，可采用 Desktop Live 介质。不依赖开发机的 Python 环境。先不接 USB 设备，选择独立测试账号。以下脚本从 `robot_station` 目录运行，参数改成实际镜像路径。
 
 ```bash
 bash packaging/linux/handtest_open_window.sh ./FAFUArmStation-x86_64.AppImage
 ```
 
-- [ ] `chmod +x FAFUArmStation-x86_64.AppImage` 后双击
-- [ ] 若缺 FUSE：安装 `libfuse2`，或 `--appimage-extract-and-run`
-- [ ] 立刻出现独立控制窗口（GTK，不是系统浏览器）
-- [ ] **不得**再提示安装 WebKitGTK / `gir1.2-webkit2-4.0`（若出现，视为包不合格，不要发给客户）
-- [ ] 本机浏览器可打开 `http://127.0.0.1:9400/`
-- [ ] 右侧可切到 **仿真臂**，拖滑条 +「发送位置」3D 会动
-- [ ] Ubuntu 24.04 用**同一份** 22.04 打的 AppImage 也能开窗
+- [ ] 核对与镜像相邻的清单。脚本先做离屏检查，再用临时目录和 `--sim-only` 打开独立窗口。记录当次日志路径。检查 QtWebEngine 页面、中文字体、缩放、3D 或软件简化绘制提示。脚本识别到页面加载后仍需人工操作。
+- [ ] 仅连接本机仿真。检查初始使能、手动发送、失焦、反馈、录制、作业和多窗口控制权。验证忙碌时空闲退出被拒绝，关窗后服务仍可用，重开能复用同一后端。结束任务并断开后用同一镜像请求 `--stop-idle`，检查端口和资源释放。
+- [ ] 另测正常挂载双击与解出运行。记录 FUSE、显示系统、加速与字体情况，确认使用包内 Qt 进程。没有图形会话、仅回显或只跑一台系统时，分别列出未测项。
 
-## C. 真机 USB（需要调试板）
+## C. 设备单独验收
 
-优先在 x86 工控机或 **Jetson 源码模式**（`启动真机.sh`）上做，不要把 Jetson 当 AppImage 打包机。
+- [ ] 仅在取得现场授权和台架条件后，按具体设备记录 USB 身份、串口、驱动、固件和权限。检验多设备、无唯一序列号、端口被占用和重连场景。不能给无关串口授权。Jetson 的源码运行结果单列。
+- [ ] 分开记录连接、逐轴状态、M7 确认、掉线响应、实际停止、持物、独立硬件急停与恢复。保存时序和设备证据。未测项保持未验收。
 
-- [ ] 插上调试板。若无权限：预检提示安装 udev（pkexec）后 `/dev/fafu_debug_board` 出现
-- [ ] Connect 并使能；`move_j` 可动
-- [ ] 无串口时仍可进仿真
-- [ ] 若 ModemManager 抢口：按提示 stop 后能连
-- [ ] 关窗口不结束已连接真机 9470；再开窗口复用
-- [ ] 100 Hz 保持（无 `SCHED_FIFO` 权限时仍须可运行，只是普通调度）
+## D. 换包和数据
 
-## D. 轨迹与更新
-
-- [ ] 录制后文件在 `~/.local/share/FAFUArmStation/recordings/`
-- [ ] 换新 AppImage 后该目录仍在
-
-未做：在 Windows 开发机上冒充 Linux 真机验收。
+- [ ] 在独立测试账号核对正常数据目录 `$XDG_DATA_HOME/FAFUArmStation/recordings`，默认 `~/.local/share/FAFUArmStation/recordings`。脚本的临时目录不作为持久化测试。
+- [ ] 空闲退出并备份后更换镜像。核对用户录制、路点、程序、历史和模型设置哈希，移走旧镜像不会删除资料。旧服务和新包不匹配时应提示处理，不得自动终止占用进程。

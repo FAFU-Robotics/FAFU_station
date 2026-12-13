@@ -1,76 +1,56 @@
 #!/usr/bin/env bash
-# Type 2 AppImage entry: private CPython + GTK window. Process-local env only.
+# Linux 便携包入口。只对当前进程树设置私有运行环境。
 set -euo pipefail
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-export APPDIR="${APPDIR:-$HERE}"
-export STATION_PORTABLE=1
-export STATION_INSTALL_ROOT="$APPDIR"
-export STATION_ALLOW_LIVE_ARM=1
-export STATION_ARM_WATCH=1
-export STATION_CAMERA_WATCH=1
-export PYTHONNOUSERSITE=1
-export PIP_USER=0
-unset PYTHONSTARTUP || true
-unset PYTHONHOME || true
-unset PYTHONUSERBASE || true
-
+APPDIR="$(cd -- "$(dirname -- "$0")" && pwd -P)"
+export APPDIR STATION_PORTABLE=1 STATION_INSTALL_ROOT="$APPDIR"
+export STATION_ALLOW_LIVE_ARM=0 STATION_ARM_WATCH=0 STATION_CAMERA_WATCH=0
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PIP_USER=0
+unset PYTHONSTARTUP PYTHONHOME PYTHONUSERBASE FAFU_ARM_SDK
 APP="$APPDIR/app"
-export PYTHONPATH="$APP"
-if [ -d "$APP/urdf" ]; then
-  export STATION_URDF_DIR="$APP/urdf"
-fi
 SDK="$APP/vendor/fafu_arm_sdk"
-if [ -d "$SDK/fafu_robot_python" ]; then
-  export FAFU_ARM_SDK="$SDK"
-fi
-
 PYDIR="$APPDIR/runtime/python310"
 PY="$PYDIR/bin/python3"
 if [ ! -x "$PY" ]; then
-  PY="$PYDIR/bin/python"
-fi
-if [ ! -x "$PY" ]; then
-  echo "便携包不完整：找不到 runtime/python310/bin/python3" >&2
+  echo "便携包不完整，找不到 runtime/python310/bin/python3" >&2
   exit 1
 fi
-
-export PATH="$PYDIR/bin:${PATH:-}"
-
-LIB_DIRS=()
-for d in \
-  "$APPDIR/usr/lib" \
-  "$APPDIR/usr/lib/x86_64-linux-gnu" \
-  "$APPDIR/usr/lib64" \
-  "$PYDIR/lib" \
-  "$SDK/fafu_robot_python"
-do
-  if [ -d "$d" ]; then
-    LIB_DIRS+=("$d")
-  fi
-done
-if [ "${#LIB_DIRS[@]}" -gt 0 ]; then
-  joined="$(IFS=:; echo "${LIB_DIRS[*]}")"
-  export LD_LIBRARY_PATH="$joined${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ -d "$SDK/fafu_robot_python" ]; then
+  export FAFU_ARM_SDK="$SDK"
 fi
-
-# Bundled GTK from Ubuntu 22.04 must not mix with the host GTK (24.04 ABI).
-export GDK_BACKEND="${GDK_BACKEND:-x11}"
-if [ -d "$APPDIR/usr/lib/girepository-1.0" ]; then
-  export GI_TYPELIB_PATH="$APPDIR/usr/lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
-fi
-if [ -d "$APPDIR/usr/lib/x86_64-linux-gnu/girepository-1.0" ]; then
-  export GI_TYPELIB_PATH="$APPDIR/usr/lib/x86_64-linux-gnu/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
-fi
-if [ -f "$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" ]; then
-  export GDK_PIXBUF_MODULE_FILE="$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache"
-fi
-if [ -d "$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders" ]; then
-  export GDK_PIXBUF_MODULE_FILE="${GDK_PIXBUF_MODULE_FILE:-$APPDIR/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache}"
-fi
-
+export STATION_URDF_DIR="$APP/urdf" PYTHONPATH="$APP" PATH="$PYDIR/bin:$PATH"
+export LD_LIBRARY_PATH="$APPDIR/usr/lib:$PYDIR/lib"
+export QT_API=pyside6
+QT="$PYDIR/lib/python3.10/site-packages/PySide6/Qt"
+export QT_PLUGIN_PATH="$QT/plugins" QT_QPA_PLATFORM_PLUGIN_PATH="$QT/plugins/platforms"
+export QTWEBENGINEPROCESS_PATH="$QT/libexec/QtWebEngineProcess"
+export QTWEBENGINE_RESOURCES_PATH="$QT/resources"
+export QTWEBENGINE_LOCALES_PATH="$QT/translations/qtwebengine_locales"
 cd "$APP"
-if [ "${STATION_SKIP_PREFLIGHT:-}" != "1" ]; then
-  "$PY" -m robot_station.linux_preflight --interactive || exit $?
+
+case "${1:-}" in
+  --check-qt) exec "$PY" -B -X utf8 -m robot_station.linux_window ;;
+  --check-window)
+    unset DISPLAY WAYLAND_DISPLAY
+    export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software QT_OPENGL=software
+    exec timeout -k 5s 45s "$PY" -B -X utf8 -m robot_station.linux_window --render ;;
+  --sim-only)
+    shift
+    exec "$PY" -B -X utf8 -m robot_station.linux_window --desktop --sim-only "$@" ;;
+  --stop-idle)
+    shift
+    exec "$PY" -B -X utf8 "$APP/run_station.py" --stop-idle "$@" ;;
+esac
+
+if "$PY" -B -X utf8 -m robot_station.sdk_loader; then
+  if [ "${1:-}" = "--check-python" ]; then echo "$PY"; exit 0; fi
+  export STATION_ALLOW_LIVE_ARM=1 STATION_ARM_WATCH=1 STATION_CAMERA_WATCH=1
+else
+  if [ "${1:-}" = "--check-python" ]; then exit 1; fi
+  echo "SDK 预检未通过，已取消真机启动。仅仿真请使用 --sim-only。" >&2
+  exit 1
 fi
-exec "$PY" -u "$APP/station_desktop.py" "$@"
+if [ "${STATION_SKIP_PREFLIGHT:-}" != "1" ]; then
+  "$PY" -B -X utf8 -m robot_station.linux_preflight --interactive || exit $?
+fi
+exec "$PY" -B -X utf8 -m robot_station.linux_window --desktop "$@"

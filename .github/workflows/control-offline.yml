@@ -1,0 +1,57 @@
+name: control-offline
+
+on:
+  push:
+    paths:
+      - "robot_station/**"
+      - "fafu_arm_sdk"
+      - ".gitmodules"
+      - ".github/workflows/control-offline.yml"
+  pull_request:
+    paths:
+      - "robot_station/**"
+      - "fafu_arm_sdk"
+      - ".gitmodules"
+      - ".github/workflows/control-offline.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-22.04]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      STATION_ALLOW_LIVE_ARM: "0"
+      STATION_ARM_WATCH: "0"
+      STATION_CAMERA_WATCH: "0"
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install offline test dependencies
+        run: python -m pip install "pybind11>=2.12,<4" "numpy>=1.26,<3" "PyYAML>=6" "websockets>=12"
+      - name: Build Windows SDK and in-memory transport
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./fafu_arm_sdk/fafu_robot_cpp/build.ps1 -Configuration Release -Python python -OfflineTests
+      - name: Build Linux SDK and in-memory transport
+        if: runner.os == 'Linux'
+        run: bash fafu_arm_sdk/fafu_robot_cpp/linux/build.sh --python "$(command -v python)" --jobs 2 --no-examples --offline-tests
+      - name: Run offline regression
+        run: python -B -X utf8 robot_station/scripts/check_offline.py

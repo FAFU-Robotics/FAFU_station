@@ -1,109 +1,45 @@
 # Ubuntu AppImage 打包
 
-给客户**一个 AppImage**：双击后打开独立控制窗口。运行时是私有 Python 3.10，只给本软件用。
+在 Ubuntu 22.04 x86_64 构建，分别在 22.04 和 24.04 桌面验收。仅支持此处的 x86_64 包。Jetson / aarch64 需要独立工具链、原生扩展和桌面验证，不能复用这个镜像。
 
-**不会：** 安装系统 Python、写 PATH、改客户的 pip。  
-**客户不必：** 解压文件夹、寻找 `.sh`。  
-**必须在 Ubuntu 22.04 x86_64 上构建**，以便 22.04 / 24.04 都能跑。不要在 Windows Python 上打 AppImage，也不要用 WSL 冒充客户双击验收。
+## 本地构建
 
-禁止用 PyInstaller onefile 当运行时。默认不打 pinocchio。无 SDK 的 Linux `.so` 时**不得**打出发给客户的 AppImage。
-
-## 三条打包路（Windows 开发约束）
-
-| 路径 | 谁用 | 说明 |
-|---|---|---|
-| **GitHub Actions `linux-appimage`** | Windows 团队**主路径** | 仓库根 `.github/workflows/packaging-smoke.yml`，`ubuntu-22.04` **真构建**。`workflow_dispatch` 点一下出 artifact。无 `fafu_arm_sdk` 则 job **失败**。 |
-| **本机 Docker** | 已装 Docker Desktop 时的可选入口 | 双击 [`build_appimage.bat`](build_appimage.bat)。没有 docker 会打印「请用 GitHub Actions 或实体 Ubuntu 22.04」并非 0 退出。不要在 Windows 上直接跑 `.sh`。 |
-| **实体 Ubuntu 22.04 x86_64** | 有 Linux 打包机时 | `bash packaging/linux/build_appimage.sh`。不要用 Jetson（aarch64）打客户包。 |
-
-不要把「CI 打出 artifact」写成客户验收已通过。干净机手测见 [`ACCEPTANCE.md`](ACCEPTANCE.md)。
-
-### GitHub Actions
-
-1. 打开仓库 **Actions → packaging-smoke → Run workflow**（`workflow_dispatch`）。
-2. 等 `linux-appimage` 结束。
-3. 下载 artifact `FAFUArmStation-x86_64-AppImage`（含 `FAFUArmStation-x86_64.AppImage` 与 `BUILD_MANIFEST.json`）。
-
-`linux-smoke` 只跑 unittest，不是客户包。
-
-### 本机 Docker（可选）
-
-仓库根须能看到 `robot_station/` 与 `fafu_arm_sdk/`。
-
-```bat
-packaging\linux\build_appimage.bat
-```
-
-或：
-
-```bat
-docker build -f robot_station/packaging/linux/Dockerfile -t fafu-appimage .
-docker run --rm -e APPIMAGE_EXTRACT_AND_RUN=1 -v %CD%:/src fafu-appimage
-```
-
-失败日志：`robot_station\dist\appimage-build.log`。
-
-### 实体 Ubuntu 22.04
+从主仓库根目录开始。核对 SDK 子模块提交和工作区，使用普通用户。[Dockerfile](Dockerfile)、日常构建与标签构建共用[构建工具清单](build-packages.txt)和[桌面库清单](runtime-packages.txt)。首次下载 Python、构建工具和依赖需要联网或预置缓存。以下命令为每次构建分配独立的输出目录。
 
 ```bash
+export FAFU_ARM_SDK="$PWD/fafu_arm_sdk"
 cd robot_station
-export FAFU_ARM_SDK=/path/to/fafu_arm_sdk
+mkdir -p dist
+work="$(mktemp -d "$PWD/dist/pack-XXXXXXXX")"
+export OUT_DIR="$work/FAFUArmStation.AppDir"
+export IMAGE_OUT="$work/FAFUArmStation-x86_64.AppImage"
 bash packaging/linux/build_appimage.sh
+bash packaging/linux/verify_appimage.sh --appdir "$OUT_DIR" --image "$IMAGE_OUT"
 ```
 
-| 路径 | 作用 |
+- 同时设置 `OUT_DIR` 和 `IMAGE_OUT`。默认均在 `robot_station/dist` 下。`--skip-image` 只校验 AppDir。无 SDK 的开发测试用 `--allow-no-sdk --skip-image`，不能封装成真机交付包。
+- 构建会校验嵌入式 Python 3.10.15 与 appimagetool 的摘要，使用工具内同一份 Type 2 运行时。Linux 扩展用随包 Python、匹配的 pybind11 和当前 SDK 源码构建。核实 `fafu_motor`、串口库、控制器、运行时与配置均来自包内。相机依赖缺失要单独记录。
+- [stage_assets.py](../stage_assets.py) 只纳入声明的运行文件和随包模型。封装后核对旁边的 `BUILD_MANIFEST.json`、镜像大小和摘要，再重新解出实际镜像，复验 `app/BUILD_ASSETS.json`、SDK 和桌面依赖。两份清单中保存实载 SDK 的接口版本和文件摘要。使用 `readelf -d` 分别核对 `fafu_motor*.so` 与 `libserial_cmake.so` 对 `libstdc++.so.6` 的直接依赖。保留本次依赖版本与日志，未固定的依赖可能随构建日期变化。
+
+## 其他构建入口
+
+- GitHub Actions 的 [packaging-smoke](../../../.github/workflows/packaging-smoke.yml) 支持 `workflow_dispatch`。按选定提交检出子模块，查看 `linux-appimage` 作业的镜像、清单和构建日志。构建和发布分开管理。
+- 可在仓库根目录执行 `docker build -f robot_station/packaging/linux/Dockerfile -t fafu-appimage .`，再在专用构建副本中执行 `docker run --rm -v "$PWD:/src" fafu-appimage`。容器中的 root 会跳过页面渲染，需以普通用户补测。
+
+## 窗口与服务
+
+[AppRun](AppRun) 只给自身进程树配置 Python、Qt 和库路径。源码桌面可使用 GTK。便携包固定 PySide6 / QtWebEngine 及配套进程、资源和插件。这样可以在实际打包路径验证渲染进程，避免依赖系统 WebKit 辅助程序路径重定位。WebKit 的 `WEBKIT_EXEC_PATH` 仅在开发模式下生效，见 [WebKitGTK 2.50.4 路径解析](https://raw.githubusercontent.com/WebKit/WebKit/webkitgtk-2.50.4/Source/WebKit/Shared/glib/ProcessExecutablePathGLib.cpp)。
+
+关闭窗口后，网页和运动服务可能继续持有程序资源。站控通过进程间管道管理包的使用期，最后一个使用者退出后才释放。目标是在挂载和解出运行两种情况下都能重开窗口。参见 [站控实现](../../robot_station/portable.py) 和 [Type 2 运行时挂载生命周期](https://raw.githubusercontent.com/AppImage/type2-runtime/caf24f9/src/runtime/runtime.c)。
+
+| AppRun 参数 | 检查内容 |
 |---|---|
-| **`dist/FAFUArmStation-x86_64.AppImage`** | **发给客户的唯一文件** |
-| `dist/BUILD_MANIFEST.json` | `FAFUAPP1`：版本、SHA-256、是否含 SDK / `fafu_motor`、glibc、`uname -m` |
-| `dist/FAFUArmStation.AppDir/` | 构建中间物 |
-| `runtime/python310/` | 私有 CPython 3.10 |
-| `app/` | 站控源码 |
-| `app/vendor/fafu_arm_sdk/` | 含 Linux `fafu_motor.so` |
+| `--check-python` | 包内 SDK 身份、扩展和配置预检，不打开设备 |
+| `--check-qt` | 私有 Qt 资源和后端 |
+| `--check-window` | 离屏载入测试页并验证 Python 回显，不启动站控 |
+| `--sim-only` | 使用仿真臂和模拟相机打开独立窗口，关闭硬件许可 |
+| `--stop-idle` | 请求已运行的站控空闲退出，拒绝时核实当前任务与设备状态 |
 
-只生成 AppDir、不打 squashfs：
+选用 `--appimage-extract-and-run` 时把它放在上述参数之前。正常入口依次预检 SDK 和桌面环境，连接设备需明确选择。内置 [规则说明](99-fafu-debug-board.rules) 不授权串口。特定调试板别名只按核对过的设备身份生成，禁止把通用 USB 转串口芯片作为唯一匹配条件。
 
-```bash
-bash packaging/linux/build_appimage.sh --skip-image --allow-no-sdk
-```
-
-（`--allow-no-sdk` 只用于调试仿真包，不能发给客户。）
-
-打包脚本固定 `APPIMAGE_EXTRACT_AND_RUN=1`，**不依赖宿主机 FUSE**。`linuxdeploy` 失败则整次构建失败，不会再 wrap 一个缺 GTK 的 squashfs。工具 URL 已 pin，不用 `continuous` 标签。
-
-打包后会跑 [`verify_appimage.sh`](verify_appimage.sh)（有 SDK 时必须 `import fafu_motor`，并核对 manifest 哈希）。这是构建校验，**不能**代替干净 Ubuntu 手测。
-
-## 交给客户
-
-只发送 **`FAFUArmStation-x86_64.AppImage`**。客户：
-
-1. `chmod +x FAFUArmStation-x86_64.AppImage`
-2. 插上机械臂 USB
-3. 双击该文件
-
-若提示缺 FUSE：`sudo apt install libfuse2`，或：
-
-```bash
-./FAFUArmStation-x86_64.AppImage --appimage-extract-and-run
-```
-
-第一次可能弹出 udev / 串口说明（需要管理员密码安装规则）。轨迹写在 `~/.local/share/FAFUArmStation/recordings/`。
-
-更新：用新的 AppImage 覆盖旧文件。示教轨迹在用户目录，会保留。
-
-卸载：删除 AppImage。可选删除 `~/.local/share/FAFUArmStation` 与 `~/.cache/fafu-station-app`。
-
-## 谁测什么
-
-| 角色 | 环境 | 允许宣称完成 |
-|---|---|---|
-| Windows 开发 | 本机 unittest + 可选 Docker | 代码与脚本契约 |
-| GHA | ubuntu-22.04 打出 AppImage | 构建产物存在且 verify 通过 |
-| x86 Ubuntu 22.04/24.04 干净机 | `handtest_open_window.sh` 后双击 / 仿真臂 | 窗口 / 仿真臂 / 24.04 兼容 |
-| Jetson 或工控机 | 源码 `启动真机.sh` + USB | 真机 100 Hz，**不是**客户包 |
-
-**GHA 绿 ≠ 客户验收过。** ACCEPTANCE B/C/D 仍须手测。不要在 Windows / WSL 上冒充客户双击验收。
-
-## 隔离边界
-
-- **关在 AppImage 里：** Python 3.10、站控、SDK `.so`、尽量完整的 GTK3 + WebKitGTK 4.0（从 22.04 收集）
-- **无法隔离：** USB 内核驱动、首次 udev 规则（需 pkexec）、缺 FUSE 时的 libfuse2
+用户数据在 `$XDG_DATA_HOME/FAFUArmStation/recordings`，默认 `~/.local/share/FAFUArmStation/recordings`。换包前完成作业、确认设备状态、断开并退出服务，备份数据。保留 [客户说明](../../docs/客户使用说明-linux.md) 与 [验收单](ACCEPTANCE.md)。

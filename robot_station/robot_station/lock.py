@@ -96,7 +96,7 @@ def lock_held(path: Path) -> bool:
             _unlock(fh)
             return False
     except OSError:
-        return False
+        return True  # 无法取得文件状态时不可推断锁已释放。
 
 
 def lock_holder_pid(path: Path) -> int | None:
@@ -120,14 +120,19 @@ class ExclusiveLock:
 
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        if self._fh is not None:
+            raise RuntimeError("不能重复获取同一个锁")
         self._fh = open(self.path, "a+b")
         if not _try_exclusive(self._fh):
+            self._fh.close()
+            self._fh = None
             who = lock_holder_pid(self.path)
             extra = f"，持有进程 pid={who}" if who else ""
             raise RuntimeError(f"锁已被占用：{self.path}{extra}（已有一份站控在跑？不要再开一份。）")
         _HELD_PATHS.add(_lock_key(self.path))
         try:
             self._fh.seek(0)
+            self._fh.truncate(0)
             self._fh.write(f"{os.getpid()}\n".encode("ascii"))
             self._fh.flush()
         except OSError:
@@ -159,13 +164,23 @@ def list_ipv4_addrs() -> list[str]:
     return list_lan_ips()
 
 
-def port_open(port: int, host: str = "127.0.0.1") -> bool:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(0.15)
+def port_open(port: int, host: str = "127.0.0.1", *, http=False, timeout=0.15) -> bool:
+    """只判断端口占用。网页端发只读请求，避免每次保活都制造空的握手错误。"""
     try:
-        return sock.connect_ex((host, int(port))) == 0
-    finally:
-        sock.close()
+        sock = socket.create_connection((host, int(port)), timeout=timeout)
+    except OSError:
+        return False
+    with sock:
+        if http:
+            try:
+                authority = f"[{host}]" if ":" in host else host
+                sock.sendall(f"GET /api/ping HTTP/1.1\r\nHost: {authority}:{int(port)}\r\n"
+                             "Connection: close\r\n\r\n".encode("ascii"))
+                sock.recv(1024)
+            except (OSError, UnicodeError):
+                # 已经有监听者。未响应或外部进程占用也不能判定端口可供启动。
+                pass
+        return True
 
 
 def wait_lock_free(path: Path, timeout_s: float = 3.0) -> bool:

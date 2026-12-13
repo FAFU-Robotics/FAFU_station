@@ -1,20 +1,18 @@
 "use strict";
 // Real DOM, WebGL and native dialogs; all robot commands terminate in this fixture.
-const assert=require("node:assert/strict"),fs=require("node:fs"),http=require("node:http"),os=require("node:os"),path=require("node:path");
-const {spawn,execFileSync}=require("node:child_process");
+const assert=require("node:assert/strict"),fs=require("node:fs"),http=require("node:http"),path=require("node:path");
+const withBrowser = require("./browser_session.js");
 const root=path.resolve(__dirname,"../../robot_station/web/static");
-const browser=[process.env.CHROME_BIN,"C:/Program Files/Google/Chrome/Application/chrome.exe","C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe","/usr/bin/chromium","/usr/bin/google-chrome"].find(p=>p&&fs.existsSync(p));
-if(!browser){console.log("SKIP: Chrome/Chromium not installed (or set CHROME_BIN)");process.exit(0);}
 const fixture=`
   const copy=x=>JSON.parse(JSON.stringify(x));
   const samples=Array.from({length:801},(_,i)=>({t:i/100,pos:[Math.sin(i/150)*0.5,0.7+Math.sin(i/180)*0.3,0.7+Math.cos(i/150)*0.2,Math.sin(i/100)*0.2,0,0],gpos:0.8,vel:[0,0,0,0,0,0]}));
   const persisted=JSON.parse(sessionStorage.getItem("trajectory-fixture")||"null");
   const endpointPose=()=>samples.at(-1).pos.map(q=>q*180/Math.PI);
-  window.testStation={files:persisted?.files||[{name:"抓取与放置.jsonl",frames:801,s:8,teach:"drag",mtime:1793260800},{name:"料盘返回.jsonl",frames:801,s:8,teach:"soft"}],histories:persisted?.histories||{},editorVersion:sessionStorage.getItem("old-editor")?1:3,sent:[],errors:[],arm:{online:true,enabled:true,q_deg:endpointPose(),gripper_deg:0.8*180/Math.PI,recording:false,replay_active:false},fail:false,hold:false,waiting:[]};
-  window.emit=()=>window.dispatchEvent(new CustomEvent("station:snapshot",{detail:{arm:copy(testStation.arm),program:{status:"idle"},trajectory:{endpoint_hold_id:testStation.endpoint||""}}}));
+  window.testStation={files:persisted?.files||[{name:"抓取与放置.jsonl",frames:801,s:8,teach:"drag",mtime:1793260800},{name:"料盘返回.jsonl",frames:801,s:8,teach:"soft"}],histories:persisted?.histories||{},editorVersion:sessionStorage.getItem("old-editor")?1:4,sent:[],errors:[],arm:{online:true,enabled:true,q_deg:endpointPose(),moving:false,gripper_moving:false,gripper_deg:0.8*180/Math.PI,recording:false,replay_active:false},fail:false,hold:false,waiting:[]};
+  window.emit=()=>window.dispatchEvent(new CustomEvent("station:snapshot",{detail:{arm:{feedback_deg:copy(testStation.arm.q_deg),...copy(testStation.arm)},program:{status:"idle"},trajectory:{endpoint_hold_id:testStation.endpoint||""}}}));
   window.fetchOriginal=window.fetch;
   window.fetch=async (url,...args)=>url==="/api/traj"?{ok:true,json:async()=>({files:copy(testStation.files)})}:fetchOriginal(url,...args);
-  window.StationUI={connected:()=>true,page:()=>location.hash.slice(2),snapshot:()=>({arm:testStation.arm}),releaseManual:()=>{},notice:()=>{},sendImmediate(msg){
+  window.StationUI={connected:()=>true,page:()=>location.hash.slice(2),snapshot:()=>({arm:testStation.arm}),deviceState:()=>({canMove:!testStation.observer&&!testStation.expired,manual:!testStation.observer&&!testStation.expired,control:!testStation.observer,knownAxes:!testStation.expired,positionsFresh:!testStation.expired,gripReady:true,gripAngleFresh:true,fresh:true}),releaseManual:()=>{},notice:()=>{},sendImmediate(msg){
     testStation.sent.push(copy(msg));
     const reply=()=>{
       let data={},error="";
@@ -23,8 +21,9 @@ const fixture=`
       else if(msg.action==="traj_process"){
         let rows=copy(samples),duration=8,selection={start:0,end:8};
         const history=testStation.histories[file]||{operations:[],future:[]};
-        const operations=msg.operations??history.operations,future=msg.future??(msg.operations?[]:history.future);
+        const operations=copy(msg.operations??history.operations),future=msg.future??(msg.operations?[]:history.future);
         for(const op of operations){
+          if(op.type==="merge")op.merge_sha256="d".repeat(64);
           const before=duration;
           if(op.type==="trim"){rows=rows.filter(x=>x.t>=op.start&&x.t<=op.end);rows.forEach(x=>x.t-=op.start);duration=op.end-op.start;}
           if(op.type==="speed"){
@@ -35,17 +34,22 @@ const fixture=`
         }
         let name=file;
         if(msg.save){name=(msg.name||"编辑副本")+".jsonl";testStation.files.unshift({name,frames:rows.length,s:duration,teach:"soft"});testStation.histories[name]=copy({operations,future});}
-        data={name,frames:rows,count:rows.length,duration,max_speed_deg_s:25,preview_stride:1,operations,future,selection,editor_version:testStation.editorVersion,endpoint_hold:true};
+        data={name,channel:testStation.channel||"flat",file_sha256:"f".repeat(64),frames:rows,count:rows.length,duration,max_speed_deg_s:25,preview_stride:1,operations,future,selection,editor_version:testStation.editorVersion,endpoint_hold:true};
+      }else if(msg.action==="traj_migrate"){
+        if(!msg.confirm_joints_only || msg.source_sha256!=="f".repeat(64))error="缺少迁移依据";
+        else{testStation.channel="none";data={name:"迁移_仅关节.jsonl"};testStation.files.unshift({...data,frames:801,s:8,teach:"soft"});}
       }else if(msg.action==="traj_record"){
         const name=(msg.name||"新录制")+".jsonl";
-        testStation.arm={online:true,enabled:true,recording:true,traj_file:name,rec_s:1.25,rec_frames:125,q_deg:endpointPose(),gripper_deg:0.8*180/Math.PI};
+        testStation.arm={online:true,enabled:true,recording:true,traj_file:name,rec_s:1.25,rec_frames:125,q_deg:endpointPose(),moving:false,gripper_moving:false,gripper_deg:0.8*180/Math.PI};
         testStation.files.unshift({name,frames:125,s:1.25,teach:msg.teach});data={name};
       }else if(msg.action==="traj_record_stop"){
         testStation.arm.recording=false;data={name:testStation.arm.traj_file};
       }else if(msg.action==="traj_endpoint"){
-        testStation.endpoint=msg.hold_id;testStation.arm.moving=true;data={active:true};
+        testStation.endpoint=msg.hold_id;data={active:true,pending:true,press:"ready-"+msg.hold_id};
       }else if(msg.action==="traj_endpoint_touch"){
-        data={active:testStation.endpoint===msg.hold_id};
+        if(testStation.expireBeforeTouch)testStation.endpoint="";
+        data={active:testStation.endpoint===msg.hold_id&&msg.press==="ready-"+msg.hold_id};
+        testStation.arm.moving=data.active;
       }else if(msg.action==="traj_endpoint_stop"){
         if(testStation.endpoint===msg.hold_id){testStation.endpoint="";testStation.arm.moving=false;}data={active:false};
       }else if(msg.action==="traj_rename"){
@@ -55,7 +59,8 @@ const fixture=`
       else if(msg.action==="stop"){testStation.arm.replay_active=false;}
       sessionStorage.setItem("trajectory-fixture",JSON.stringify({files:testStation.files,histories:testStation.histories}));
       window.dispatchEvent(new CustomEvent("station:ack",{detail:{request_id:msg.request_id,ok:!error,data,error}}));
-      setTimeout(emit,10);
+      // 模拟完整状态断流时，旧请求尚未触发的计时器也不能偷发停止后的状态。
+      if(!testStation.delayStop)setTimeout(()=>{if(!testStation.delayStop)emit();},10);
     };
     if(testStation.hold)testStation.waiting.push(reply);else queueMicrotask(reply);
   }};
@@ -71,6 +76,16 @@ const metrics=`
   const nativeRenderer=THREE.WebGLRenderer;
   THREE.WebGLRenderer=function(options){
     const renderer=new nativeRenderer(options);renderStats.contexts++;
+    const gl=renderer.getContext();
+    if(gl.fenceSync){
+      const poll=gl.clientWaitSync.bind(gl);
+      gl.clientWaitSync=(f,flags,budget)=>{
+        if(budget!==0)throw Error("网页主线程不能阻塞等 GPU");
+        if(renderStats.busy){renderStats.polled++;return gl.TIMEOUT_EXPIRED;}
+        return poll(f,flags,budget);
+      };
+      renderStats.canFence=true;
+    }
     const render=renderer.render.bind(renderer);
     renderer.render=(scene,camera)=>{renderStats.renders++;renderStats.times.push(performance.now());renderStats.lastScene=scene;renderStats.lastCamera=camera;if(!renderStats.scenes.includes(scene))renderStats.scenes.push(scene);return render(scene,camera);};
     return renderer;
@@ -78,11 +93,74 @@ const metrics=`
   for(const [type,method,key] of [[THREE.BufferGeometry,"computeVertexNormals","normals"],[THREE.Quaternion,"setFromAxisAngle","joints"],[CanvasRenderingContext2D,"lineTo","segments"]]){
     const original=type.prototype[method];type.prototype[method]=function(...args){renderStats[key]++;return original.apply(this,args);};
   }
-  const nativeFetch=window.fetch;window.fetch=(url,...args)=>{if(String(url).endsWith(".bin"))renderStats.meshes++;return nativeFetch(url,...args);};
+  const updateWorld=THREE.Object3D.prototype.updateMatrixWorld;
+  renderStats.sceneUpdates=0;
+  THREE.Object3D.prototype.updateMatrixWorld=function(...args){
+    if(this.isGroup && this.parent?.isScene)renderStats.sceneUpdates++;
+    return updateWorld.apply(this,args);
+  };
+  window.pathError=()=>{
+    const scene=renderStats.lastScene;
+    const path=scene.children.find(o=>o.type==="Line").geometry.getAttribute("position");
+    const root=scene.children.find(o=>o.isGroup);
+    const robot=root.clone(false), joints=[];
+    let parent=root, group=robot;
+    for(let i=0;i<6;i++){
+      parent=parent.children.find(child=>child.isGroup);
+      const joint=parent.clone(false);group.add(joint);
+      group=joint;joints.push(joint);
+    }
+    const tool=parent.children.find(child=>child.children.some(c=>c.type==="AxesHelper")).clone(false);
+    group.add(tool);
+    const axes=(testStation.arm.model_sha256?testStation.arm.joint_chain.map(r=>r[1]):
+      [[0,0,1],[0,1,0],[0,-1,0],[0,-1,0],[0,0,-1],[1,0,0]]).map(a=>new THREE.Vector3(...a).normalize());
+    if(path.count!==samples.length)throw Error("预览轨迹缺帧");
+    const point=new THREE.Vector3(),expected=new THREE.Vector3();
+    let error=0;
+    samples.forEach((frame,i)=>{
+      joints.forEach((joint,j)=>joint.quaternion.setFromAxisAngle(axes[j],frame.pos[j]));
+      robot.updateMatrixWorld(true);
+      error=Math.max(error,point.fromBufferAttribute(path,i).distanceTo(tool.getWorldPosition(expected)));
+    });
+    return error;
+  };
+  const nativeFetch=window.fetch;window.fetch=(url,...args)=>{
+    if(String(url).endsWith(".bin"))renderStats.meshes++;
+    if(String(url).endsWith("link3.bin")&&sessionStorage.getItem("break-part")){
+      return Promise.resolve(new Response(new Uint8Array(48)));
+    }
+    return nativeFetch(url,...args);
+  };
+  // 夹爪会拆分成三件。逐三角面（含绕序、重复数与浮点位模式）核对拆分后的所有网格。
+  window.verifyGeometry=async scene=>{
+    const faces=new Map();
+    function collect(array,sign){
+      const bits=new Uint16Array(array.buffer,array.byteOffset,array.byteLength/2);
+      for(let i=0;i<bits.length;i+=18){
+        const face=String.fromCharCode(...bits.subarray(i,i+18));
+        const count=(faces.get(face)||0)+sign;
+        if(count===0)faces.delete(face);else faces.set(face,count);
+      }
+    }
+    for(const name of ["base_link","link1","link2","link3","link4","link5","link6"]){
+      const file=await(await nativeFetch("/static/meshes/"+name+".bin")).arrayBuffer();
+      collect(new Float32Array(file,12),1);
+    }
+    let total=0,vertices=0;
+    scene.traverse(mesh=>{
+      if(!mesh.isMesh)return;
+      const g=mesh.geometry,expanded=g.index?g.toNonIndexed():g;
+      collect(expanded.attributes.position.array,-1);
+      vertices+=g.attributes.position.count;
+      total+=expanded.attributes.position.count;
+      if(expanded!==g)expanded.dispose();
+    });
+    return {unmatched:faces.size,vertices,total};
+  };
   window.meshIds=scene=>{const ids=[];scene.traverse(object=>{if(object.isMesh)ids.push(object.geometry.uuid);});return ids.sort();};
   window.firstJoint=scene=>scene.children.find(object=>object.isGroup).children.find(object=>object.isGroup).quaternion.toArray();
 `;
-const html=fs.readFileSync(path.join(root,"index.html"),"utf8").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,"").replace("</body>",'<script src="/static/js/theme.js"></script><script src="/fixture.js"></script><script src="/static/js/dialog.js"></script><script src="/static/vendor/three.min.js"></script><script src="/metrics.js"></script><script src="/static/js/arm3d.js"></script><script src="/static/js/trajectories.js"></script></body>');
+const html=fs.readFileSync(path.join(root,"index.html"),"utf8").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,"").replace("</body>",'<script src="/static/js/theme.js"></script><script src="/static/js/control-state.js"></script><script src="/fixture.js"></script><script src="/static/js/dialog.js"></script><script src="/static/vendor/three.min.js"></script><script src="/metrics.js"></script><script src="/static/js/arm3d.js"></script><script src="/static/js/trajectories.js"></script></body>');
 const server=http.createServer((req,res)=>{
   if(req.url==="/"){res.setHeader("Content-Type","text/html; charset=utf-8");res.end(html);return;}
   if(req.url==="/fixture.js"){res.setHeader("Content-Type","text/javascript; charset=utf-8");res.end(fixture);return;}
@@ -93,25 +171,12 @@ const server=http.createServer((req,res)=>{
 });
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){const end=Date.now()+15000;while(Date.now()<end){const result=await fn();if(result)return result;await delay(25);}throw new Error("Timed out waiting for browser state");}
-async function main(){
-  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  const profile=fs.mkdtempSync(path.join(os.tmpdir(),"fafu-trajectories-"));
-  const child=spawn(browser,["--headless=new","--no-first-run","--no-default-browser-check","--disable-background-networking","--disable-extensions","--use-angle=swiftshader","--enable-unsafe-swiftshader","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],{stdio:"ignore",windowsHide:true});
-  let socket, closeBrowser;
-  try{
-    const portFile=path.join(profile,"DevToolsActivePort");await until(()=>fs.existsSync(portFile));
-    const port=fs.readFileSync(portFile,"utf8").split("\n")[0];
-    const pages=await(await fetch("http://127.0.0.1:"+port+"/json/list")).json();
-    socket=new WebSocket(pages.find(p=>p.type==="page").webSocketDebuggerUrl);await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
-    let serial=0;const pending=new Map();
-    socket.onmessage=event=>{const msg=JSON.parse(event.data),task=pending.get(msg.id);if(task){pending.delete(msg.id);if(msg.error)task.reject(new Error(msg.error.message));else task.resolve(msg.result);}};
-    const cdp=(method,params={})=>new Promise((resolve,reject)=>{const id=++serial;pending.set(id,{resolve,reject});socket.send(JSON.stringify({id,method,params}));});
-    closeBrowser=()=>cdp("Browser.close");
-    const evaluate=async expression=>{const result=await cdp("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});if(result.exceptionDetails)throw new Error(result.exceptionDetails.exception?.description||result.exceptionDetails.text);return result.result.value;};
+async function main() {
+  await withBrowser(server, "trajectories", async ({cdp, evaluate}) => {
     const wait=async expression=>{
       try{return await until(async()=>{try{return await evaluate(expression);}catch(error){if(/context was destroyed|Cannot find context|Inspected target navigated/.test(error.message))return false;throw error;}});}
       catch(error){
-        const context=await evaluate('({arm:window.StationUI?.snapshot?.()?.arm,notice:document.getElementById("commandNotice")?.textContent,errors:window.uiTestErrors,targets:Array.from(document.querySelectorAll("[data-jn]")).map(x=>x.value),sendDisabled:document.getElementById("btnSendArm")?.disabled,draft:document.getElementById("trajDraftState")?.textContent,trajAck:document.getElementById("trajAck")?.textContent,undoDisabled:document.getElementById("btnTrajUndo")?.disabled,sent:window.testStation?.sent?.slice(-5)})');
+        const context=await evaluate('({device:window.StationUI?.deviceState?.(),arm:window.StationUI?.snapshot?.()?.arm,notice:document.getElementById("commandNotice")?.textContent,modelEvents:window.uiModelEvents,modelHint:document.getElementById("gravUrdfHint")?.textContent,errors:window.uiTestErrors,endpoint:window.uiEndpointEvents,record:window.uiRecordingEvent,recDisabled:document.getElementById("btnRecStart")?.disabled,targets:Array.from(document.querySelectorAll("[data-jn]")).map(x=>x.value),sendDisabled:document.getElementById("btnSendArm")?.disabled,draft:document.getElementById("trajDraftState")?.textContent,trajAck:document.getElementById("trajAck")?.textContent,undoDisabled:document.getElementById("btnTrajUndo")?.disabled,sent:window.testStation?.sent?.slice(-5)})');
         throw new Error(error.message+"; condition="+expression+"; context="+JSON.stringify(context));
       }
     };
@@ -130,6 +195,7 @@ async function main(){
       await cdp("Page.navigate",{url:process.env.FAFU_REAL_STATION_URL+"/#/work/trajectories"});
       await wait('window.StationUI?.connected() && document.getElementById("trajMeta").textContent.includes("201 帧")');
       await wait('document.querySelector("#traj3dHost canvas") && document.getElementById("traj3dOverlay").textContent.includes("CAD")');
+      await require("./simulation_session.js")({evaluate,wait});
       const initial=await evaluate('StationUI.snapshot().arm.q_deg');
       await evaluate('document.getElementById("btnTrajPreview").click()');await delay(200);
       await evaluate('document.getElementById("btnTrajPreview").click()');
@@ -139,6 +205,25 @@ async function main(){
       await wait('document.getElementById("trajDraftState").dataset.editCount==="1"');
       await evaluate('document.getElementById("trajSaveName").value="integration-edited";document.getElementById("btnTrajSave").click()');
       await wait('document.getElementById("trajSelectedTitle").textContent==="integration-edited"');
+      await wait('!document.getElementById("btnTrajExport").disabled');
+      // 用实际导出请求和 Blob 校验结果，避免自动化测试写入用户下载目录。
+      await evaluate(`(()=>{
+        const click=HTMLAnchorElement.prototype.click;
+        const fetchOriginal=window.fetch;
+        window.fetch=(url,...args)=>{
+          if(String(url).startsWith("/api/traj/download?"))window.exportVersion=new URL(url,location.origin).searchParams.get("sha256");
+          return fetchOriginal(url,...args);
+        };
+        HTMLAnchorElement.prototype.click=async function(){
+          HTMLAnchorElement.prototype.click=click;window.fetch=fetchOriginal;
+          const bytes=await (await fetchOriginal(this.href)).arrayBuffer();
+          const digest=await crypto.subtle.digest("SHA-256",bytes);
+          window.exportedFile=[this.download,Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,"0")).join("")];
+        };
+        document.getElementById("btnTrajExport").click();
+      })()`);
+      await wait('window.exportedFile && !document.getElementById("btnTrajApply").disabled');
+      assert.deepEqual(await evaluate('window.exportedFile'),["integration-edited.jsonl",await evaluate('window.exportVersion')]);
       await screenshot("trajectories-history");
       await evaluate('document.getElementById("trajIn").value="0.3";document.getElementById("trajOut").value="0.8";document.getElementById("trajIn").dispatchEvent(new Event("change"));document.getElementById("trajEditTool").value="smooth";document.getElementById("trajEditTool").dispatchEvent(new Event("change"));document.getElementById("btnTrajApply").click()');
       await wait('document.getElementById("trajDraftState").dataset.editCount==="2" && !document.getElementById("btnTrajSave").disabled');
@@ -147,31 +232,61 @@ async function main(){
       await evaluate('document.getElementById("trajSaveName").value="integration-scoped";document.getElementById("btnTrajSave").click()');
       await wait('document.getElementById("trajSelectedTitle").textContent==="integration-scoped" && !document.getElementById("btnTrajNew").disabled');
       await wait('!document.getElementById("btnTrajEndpoint").disabled');
-      const holdButton=await evaluate('(()=>{const b=document.getElementById("btnTrajEndpoint");b.scrollIntoView({block:"center"});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()');
+      await evaluate(`(()=>{
+        const b=document.getElementById("btnTrajEndpoint");
+        window.uiEndpointEvents=[];
+        const record=(type,target)=>uiEndpointEvents.push([Math.round(performance.now()),type,target,b.disabled,b.getAttribute("aria-pressed"),StationUI.deviceState().hudAge]);
+        for(const type of ["pointerdown","pointercancel","lostpointercapture","pointerup","blur"])
+          window.addEventListener(type,e=>record(type,e.target.id||e.target.parentElement?.id),true);
+        window.addEventListener("station:ack",e=>{if(e.detail.action?.startsWith("traj_endpoint"))
+          record(e.detail.action,e.detail.error||String(e.detail.data?.active));});
+        b.scrollIntoView({block:"center",behavior:"instant"});
+      })()`);
+      // 等待选中文件和滚动引起的重绘完成，在同一轮检查坐标、反馈与可用性。
+      const buttonCenter=async()=>{
+        await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))');
+        return wait(`(()=>{
+          const b=document.getElementById("btnTrajEndpoint"),r=b.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2;
+          if(!b.contains(document.elementFromPoint(x,y)))throw Error("末点按钮被遮挡");
+          const d=StationUI.deviceState();
+          return d.manual && d.hudAge<100 && !b.disabled && {x,y};
+        })()`);
+      };
+      const clickFresh = (id,fields={}) => wait(`(()=>{
+        const button=document.getElementById(${JSON.stringify(id)});
+        const d=StationUI.deviceState();
+        if(button.disabled||!d.manual||!(d.hudAge<100))return false;
+        for(const [name,value] of Object.entries(${JSON.stringify(fields)}))document.getElementById(name).value=value;
+        // 在同一个浏览器任务内判断和点击。只等待点击条件，点击后绝不补发。
+        window.uiRecordingEvent={button:button.id,device:d,mode:document.getElementById("trajInputMode").value};
+        button.click();
+        return true;
+      })()`);
+      const startRecording=(mode,name)=>clickFresh("btnRecStart",{trajInputMode:mode,trajRecordName:name});
+      let holdButton=await buttonCenter();
       await cdp("Input.dispatchMouseEvent",{type:"mousePressed",...holdButton,button:"left",clickCount:1});
       await wait('StationUI.snapshot().arm.moving');await delay(150);
       await cdp("Input.dispatchMouseEvent",{type:"mouseReleased",...holdButton,button:"left",clickCount:1});
       await wait('!StationUI.snapshot().arm.moving && document.getElementById("btnTrajEndpoint").getAttribute("aria-pressed")==="false"');
       const stopped=await evaluate('StationUI.snapshot().arm.q_deg');await delay(300);
       assert.ok((await evaluate('StationUI.snapshot().arm.q_deg')).every((q,i)=>Math.abs(q-stopped[i])<0.2),"松开移动按钮后仿真姿态应保持");
+      holdButton=await buttonCenter();
       await cdp("Input.dispatchMouseEvent",{type:"mousePressed",...holdButton,button:"left",clickCount:1});
       await wait('document.getElementById("trajEndpointLabel").textContent.includes("已到末点") && document.getElementById("btnTrajEndpoint").disabled');
       await cdp("Input.dispatchMouseEvent",{type:"mouseReleased",...holdButton,button:"left",clickCount:1});
       await evaluate('document.getElementById("btnTrajNew").click()');
       await wait('document.getElementById("trajSelectedTitle").textContent.includes("选择轨迹")');
-      await evaluate('document.getElementById("trajInputMode").value="soft";document.getElementById("trajRecordName").value="integration-recorded";document.getElementById("btnRecStart").click()');
+      await startRecording("soft","integration-recorded");
       await wait('StationUI.snapshot().arm.recording');await delay(200);
       await wait('!document.getElementById("btnRecStart").disabled');
       await evaluate('document.getElementById("btnRecStart").click()');
       await wait('document.getElementById("trajSelectedTitle").textContent==="integration-recorded"');
-      await wait('!document.getElementById("btnTrajContinue").disabled');
-      await evaluate('document.getElementById("btnTrajContinue").click()');
+      await clickFresh("btnTrajContinue");
       await wait('StationUI.snapshot().arm.recording');await delay(150);
       await wait('!document.getElementById("btnRecStart").disabled');
       await evaluate('document.getElementById("btnRecStart").click()');
       await wait('!StationUI.snapshot().arm.recording && document.getElementById("trajSelectedTitle").textContent.includes("续录")');
-      await wait('!document.getElementById("btnTrajExecute").disabled');
-      await evaluate('document.getElementById("btnTrajExecute").click()');
+      await clickFresh("btnTrajExecute");
       await wait('StationUI.snapshot().arm.replay_active');
       await evaluate('document.getElementById("btnTrajStop").click()');
       await wait('!StationUI.snapshot().arm.replay_active');
@@ -190,7 +305,7 @@ async function main(){
       await wait('!document.getElementById("btnTrajNew").disabled');
       await evaluate('document.getElementById("btnTrajNew").click()');
       await wait('document.getElementById("trajSelectedTitle").textContent.includes("选择轨迹")');
-      await evaluate('document.getElementById("trajInputMode").value="drag";document.getElementById("trajRecordName").value="integration-drag";document.getElementById("btnRecStart").click()');
+      await startRecording("drag","integration-drag");
       await wait('StationUI.snapshot().arm.recording && StationUI.snapshot().arm.ctrl_mode==="Gravity"');
       await evaluate('location.hash="#/arm/control"');
       await wait('document.querySelectorAll("[data-jn]")[0].disabled');
@@ -202,14 +317,82 @@ async function main(){
       assert.ok(Math.abs((await evaluate('StationUI.snapshot().arm.q_deg[0]'))-beforeDrag)<1e-4,"未启用仿真拖动时姿态应保持；允许 JSON 与 float32 遥测的舍入差异");
       await evaluate('document.getElementById("simTeachEnabled").click()');
       await wait('!document.querySelectorAll("[data-jn]")[0].disabled');
+      await evaluate(`(()=>{
+        const send=WebSocket.prototype.send;
+        window.uiTeach=[];
+        WebSocket.prototype.send=function(payload){
+          if(typeof payload==="string"){
+            const msg=JSON.parse(payload);
+            if(msg.t==="teach")uiTeach.push(msg.q[0]);
+          }
+          return send.call(this,payload);
+        };
+        document.querySelector("[data-jn]").focus();
+      })()`);
+      await delay(130);
+      assert.deepEqual(await evaluate("uiTeach"),[],"只聚焦关节输入框不能重发旧示教目标");
       await evaluate('{const target=document.querySelectorAll("[data-jn]")[0];target.value=15;target.dispatchEvent(new Event("input",{bubbles:true}));}');
       await wait('Math.abs(StationUI.snapshot().arm.q_deg[0]-15)<0.2');
       assert.equal(await evaluate('StationUI.snapshot().arm.ctrl_mode'),"Gravity");
+      await delay(100);
+      assert.deepEqual(await evaluate("uiTeach"),[15],"单次编辑只能发送新目标，不能由反馈或定时器重复触发");
       await screenshot("manual-teach-simulation");
+      await evaluate('window.dispatchEvent(new Event("blur"))');
+      await wait('!document.getElementById("simTeachEnabled").checked && document.querySelector("[data-jn]").disabled');
       await evaluate('location.hash="#/work/trajectories"');
       await wait('document.getElementById("btnRecStart").textContent.includes("停止并保存")');
       await evaluate('document.getElementById("btnRecStart").click()');
       await wait('!StationUI.snapshot().arm.recording && StationUI.snapshot().arm.ctrl_mode==="Position"');
+      const models=await evaluate('fetch("/api/urdf").then(r=>r.json())');
+      assert.deepEqual(models.files.map(m=>m.name),["fixture-A.urdf","fixture-B.urdf"]);
+      assert.equal(await evaluate('StationUI.snapshot().permissions.serial'),false);
+      await evaluate(`(()=>{
+        window.uiModelEvents=[];
+        // 让设备快照和模型目录的回读分开到达，旧目录不得继续宣称已确认。
+        const original=window.fetch;
+        window.fetch=async(...args)=>{
+          const response=await original(...args);
+          if(args[0]==="/api/urdf")await new Promise(resolve=>{window.uiModelRelease=()=>{
+            delete window.uiModelRelease;resolve();
+          };});
+          return response;
+        };
+        window.addEventListener("station:ack",({detail:msg})=>{
+          if(["grav_urdf","link"].includes(msg.op))uiModelEvents.push(
+            [msg.op,msg.request_id,msg.ok,msg.error,StationUI.deviceState().phase,StationUI.snapshot().arm.urdf]);
+        });
+      })()`);
+      const pickModel=async(name)=>{
+        await evaluate('location.hash="#/arm/control"');
+        await wait('!document.getElementById("gravUrdf").disabled');
+        await evaluate('(()=>{const sel=document.getElementById("gravUrdf");sel.value='+JSON.stringify(name)+';uiModelEvents.push(["change",sel.value,StationUI.deviceState().phase]);sel.dispatchEvent(new Event("change"));})()');
+      };
+      await pickModel("fixture-B.urdf");
+      await wait('StationUI.snapshot().arm.urdf==="fixture-B.urdf" && document.getElementById("gravUrdfHint").textContent.includes("设备使用的模型为 fixture-B.urdf")');
+      assert.equal(await evaluate('StationUI.snapshot().arm.model_sha256'),models.files[1].sha256);
+      await wait('!!window.uiModelRelease');
+      await evaluate('location.hash="#/home"');
+      assert.equal(await evaluate('document.getElementById("btnArmDisconnect").disabled'),true);
+      await evaluate('uiModelRelease()');
+      await wait('!document.getElementById("btnArmDisconnect").disabled');
+      await evaluate('document.getElementById("btnArmDisconnect").click()');
+      await wait('StationUI.deviceState().phase==="disconnected"');
+      await evaluate('location.hash="#/arm/control"');
+      await wait('document.getElementById("gravUrdfHint").textContent.includes("下次连接使用的模型为 fixture-B.urdf")');
+      await pickModel("fixture-A.urdf");
+      await wait('!!window.uiModelRelease');
+      assert.equal(await evaluate('document.getElementById("btnArmConnect").disabled && document.getElementById("gravUrdf").disabled'),true);
+      assert.equal(await evaluate('document.getElementById("gravUrdfHint").textContent.includes("下次连接使用的模型为")'),false);
+      await evaluate('uiModelRelease()');
+      await wait('document.getElementById("gravUrdfHint").textContent.includes("下次连接使用的模型为 fixture-A.urdf")');
+      assert.equal(await evaluate('StationUI.deviceState().online'),false);
+      await evaluate('location.hash="#/home";{const kind=document.getElementById("connectionKind");kind.value="simulation";kind.dispatchEvent(new Event("change"));}');
+      await wait('!document.getElementById("btnArmConnect").disabled && document.getElementById("connectionKind").value==="simulation"');
+      await evaluate('document.getElementById("btnArmConnect").click()');
+      await wait('StationUI.deviceState().online && StationUI.snapshot().arm.urdf==="fixture-A.urdf"');
+      assert.deepEqual(await evaluate('uiModelEvents.filter(r=>r[0]==="grav_urdf").map(r=>r[2])'),[true,true]);
+      assert.equal(await evaluate('StationUI.snapshot().arm.model_sha256'),models.files[0].sha256);
+      assert.equal(await evaluate('StationUI.deviceState().enabled'),false);
       assert.deepEqual(await evaluate('uiTestErrors'),[]);
       console.log("ok - station UI: edit/save, recording, continuation, execution, home/send speed, and explicit simulated drag");
       return;
@@ -233,6 +416,11 @@ async function main(){
       await wait('document.querySelector("#traj3dHost canvas") && document.getElementById("traj3dOverlay").textContent.includes("CAD") && renderStats.renders>0');
       assert.equal(await evaluate('document.querySelectorAll("#btnRecStop").length'),0);
       const count=await evaluate('testStation.sent.length');
+      const geometry=await evaluate("verifyGeometry(renderStats.lastScene)");
+      assert.equal(geometry.unmatched,0,"CAD 外形与原始网格不符");
+      assert.ok(geometry.vertices<geometry.total/3,"共用顶点，减少绘制时的缓冲区开销 "+JSON.stringify(geometry));
+      assert.ok(await evaluate('pathError()')<1e-6,"逐帧比对参考模型工具原点与路径");
+      assert.ok(await evaluate('renderStats.sceneUpdates')<100,"预览不应逐帧刷新整套 CAD 场景");
       await evaluate('click("#btnTrajPreview")');
       await wait('!document.getElementById("trajClock").textContent.startsWith("0.00")');
       await evaluate('click("#btnTrajPreview")');
@@ -272,11 +460,33 @@ async function main(){
       assert.deepEqual(await evaluate('firstJoint(previewScene)'),await evaluate('previewPose'));
       assert.deepEqual(await evaluate('renderStats.lastCamera.position.toArray()'),await evaluate('previewCamera'));
       assert.equal(await evaluate('document.querySelectorAll("#arm3dHost canvas,#traj3dHost canvas").length'),1);
+      await evaluate('window.pathMaterial=previewScene.children.find(o=>o.type==="Line").material;window.prevDraws=renderStats.renders;renderStats.busy=true');
+      const afterSwitch=await evaluate('testStation.arm.joint_chain=Array.from({length:6},()=>[[0.01,0,0],[0,0,1]]);Object.assign(testStation.arm,{urdf:"验证模型",model_sha256:"a".repeat(64),end_frame:"tool_link",tool_xyz:[0.18,0,0],tool_rpy:[0,0,0]});emit();document.querySelector("#traj3dHost canvas").style.visibility');
+      assert.equal(afterSwitch,"hidden","新模型不能配旧画面");
+      await evaluate('renderStats.busy=false');
+      await wait('renderStats.renders>prevDraws && document.querySelector("#traj3dHost canvas").style.visibility==="visible" && document.getElementById("traj3dOverlay").textContent.includes("验证模型")');
+      assert.ok(await evaluate('previewScene.children.find(o=>o.type==="Line").material===pathMaterial'),"更新路径无需重编译材质");
+      const geometry=await evaluate('(()=>{let p=previewScene.children.find(o=>o.isGroup);for(let i=0;i<6;i++)p=p.children.find(o=>o.isGroup);return [p.position.x,p.children.find(x=>x.children.some(c=>c.type==="AxesHelper")).position.x];})()');
+      assert.deepEqual(geometry,[0.01,0.18],"关节偏置与工具同时使用所选模型");
+      assert.ok(await evaluate('pathError()')<1e-6,"逐帧比对新模型工具原点与路径");
+      await evaluate('testStation.arm.model_sha256="";emit()');
       console.log("metrics - WebGL contexts: 1; CAD fetches: 7; CAD geometries shared across both views");
     });
     await run("high-rate feedback is coalesced and hidden windows suspend all pose work",async()=>{
       await evaluate('location.hash="#/arm/control"');
       await wait('document.querySelector("#arm3dHost canvas") && renderStats.lastScene!==previewScene');
+      if(await evaluate('renderStats.canFence')){
+        // 模拟上一帧长时间未完成。状态照收，只能画最终姿态，丢反馈当下必须遮掉旧画面。
+        const before=await evaluate('renderStats.busy=true;renderStats.polled=0;renderStats.renders');
+        await evaluate('for(let i=1;i<=20;i++)Arm3D.setPose([i,40,40,0,0,0],50)');
+        await delay(250);
+        assert.equal(await evaluate('renderStats.renders'),before,"上一帧尚未完成，不得积压绘制");
+        assert.ok(await evaluate('renderStats.polled>0'));
+        assert.equal(await evaluate('Arm3D.setPose(null,null);document.querySelector("#arm3dHost canvas").style.visibility'),"hidden");
+        await evaluate('Arm3D.setPose([37,40,40,0,0,0],50);renderStats.busy=false');
+        await wait('document.querySelector("#arm3dHost canvas").style.visibility==="visible" && Math.abs(firstJoint(renderStats.lastScene)[2]-Math.sin(37*Math.PI/360))<1e-6');
+        assert.equal(await evaluate('renderStats.renders'),before+1);
+      }
       await evaluate('window.feed={start:performance.now(),renders:renderStats.renders,n:0};window.feedTimer=setInterval(()=>Arm3D.setPose([++feed.n%60,40,40,0,0,0],50),2)');
       await delay(650);
       const rate=await evaluate('clearInterval(feedTimer);({elapsed:performance.now()-feed.start,renders:renderStats.renders-feed.renders})');
@@ -377,6 +587,15 @@ async function main(){
       await evaluate('click("#btnTrajUndo")');await wait('!document.getElementById("btnTrajApply").disabled');
       await evaluate('edit("#trajEditTool","merge")');
       assert.match(await evaluate('document.getElementById("btnTrajApply").textContent'),/末尾/);
+      await evaluate('click("#btnTrajApply")');
+      await wait('document.getElementById("trajDraftState").dataset.editCount==="1" && !document.getElementById("btnTrajUndo").disabled');
+      await evaluate('click("#btnTrajUndo")');
+      await wait('!document.getElementById("btnTrajRedo").disabled');
+      await evaluate('click("#btnTrajRedo")');
+      await wait('!document.getElementById("btnTrajUndo").disabled');
+      assert.equal(await evaluate('testStation.sent.filter(x=>x.action==="traj_process").at(-1).operations.at(-1).merge_sha256'),"d".repeat(64));
+      await evaluate('click("#btnTrajUndo")');
+      await wait('!document.getElementById("btnTrajApply").disabled');
       await evaluate('edit("#trajEditTool","idle");click("#btnTrajSelectAll")');
       await screenshot("trajectories-timeline");
     });
@@ -412,6 +631,18 @@ async function main(){
       await evaluate('click("#confirmCancel")');await wait('!document.getElementById("confirmDialog").open');
       assert.equal(await evaluate('testStation.files.some(x=>x.name==="重命名结果.jsonl")'),true);
     });
+    await run("legacy ambiguous gripper requires an explicit migration and keeps the original",async()=>{
+      await evaluate('testStation.channel="ambiguous";document.querySelectorAll("[data-file]")[1].click()');
+      await wait('!document.getElementById("btnTrajMigrate").hidden && !document.getElementById("btnTrajMigrate").disabled');
+      assert.equal(await evaluate('["btnTrajExecute","btnTrajContinue","btnTrajEndpoint","btnTrajSave","btnTrajCopy"].every(id=>document.getElementById(id).disabled)'),true);
+      await evaluate('click("#btnTrajMigrate")');await wait('document.getElementById("confirmDialog").open');
+      await evaluate('click("#confirmCancel")');await wait('!document.getElementById("btnTrajMigrate").disabled');
+      assert.equal(await evaluate('testStation.sent.some(m=>m.action==="traj_migrate")'),false);
+      await evaluate('click("#btnTrajMigrate")');await wait('document.getElementById("confirmDialog").open');
+      await evaluate('click("#confirmAccept")');await wait('document.getElementById("trajSelectedTitle").textContent==="迁移_仅关节"');
+      assert.equal(await evaluate('testStation.files.length>=3 && document.getElementById("trajChannel").textContent==="仅关节"'),true);
+      await evaluate('testStation.channel="flat"');
+    });
     await run("one record toggle, live library item, page changes and stop-save",async()=>{
       await evaluate('click("#btnTrajNew")');await wait('document.getElementById("trajSelectedTitle").textContent.includes("选择轨迹")');
       await evaluate('edit("#trajRecordName","现场录制");edit("#trajInputMode","soft");click("#btnRecStart")');
@@ -438,10 +669,43 @@ async function main(){
       const button=await evaluate('(()=>{const b=document.getElementById("btnTrajEndpoint");b.scrollIntoView({block:"center"});const r=b.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()');
       const press=()=>cdp("Input.dispatchMouseEvent",{type:"mousePressed",...button,button:"left",clickCount:1});
       const release=()=>cdp("Input.dispatchMouseEvent",{type:"mouseReleased",...button,button:"left",clickCount:1});
+      // 两份快照落在同一个重绘周期，撤销和恢复都必须同步生效。
+      assert.deepEqual(await evaluate(`(()=>{
+        const disabled=()=>document.getElementById("btnRecStart").disabled;
+        const changes=[];
+        for(const value of [true,false,true,false]){
+          testStation.expired=value;emit();changes.push(disabled());
+        }
+        return changes;
+      })()`),[true,false,true,false]);
+      // 按钮上次绘制时状态新鲜，按下时已经过期，不能发起准备请求。
+      await evaluate('testStation.expired=true');
+      await press();await release();
+      assert.equal(await evaluate('testStation.sent.length'),before,"过期点击不可创建按住凭据");
+      await evaluate('testStation.expired=false;emit()');
+      await wait('!document.getElementById("btnTrajEndpoint").disabled');
       await press();await wait('testStation.sent.some(x=>x.action==="traj_endpoint_touch")');
       const hold=await evaluate('testStation.endpoint');assert.ok(hold);
+      assert.equal(await evaluate('document.getElementById("btnRecStart").disabled'),true,"按住移动时不允许另起录制");
+      // 松开时即使轨迹库很大，也得先提交停止，再刷新列表。
+      await evaluate(`window.addEventListener("pointerup",()=>{
+        const search=document.getElementById("trajSearch");
+        Object.defineProperty(search,"value",{configurable:true,get(){
+          delete search.value;
+          window.stopBeforePaint=testStation.sent.at(-1)?.action;
+          return search.value;
+        }});
+      },{once:true,capture:true})`);
       await release();await wait('!testStation.endpoint');
       assert.equal(await evaluate('testStation.sent.filter(x=>x.action==="traj_endpoint_stop").at(-1).hold_id'),hold);
+      assert.equal(await evaluate("window.stopBeforePaint"),"traj_endpoint_stop");
+      await evaluate("testStation.expireBeforeTouch=true");
+      await press();await wait('document.getElementById("trajAck").textContent.includes("按住确认已失效")');
+      const expired=await evaluate('testStation.sent.length');
+      await evaluate("testStation.expireBeforeTouch=false;emit()");await delay(240);
+      assert.equal(await evaluate('testStation.sent.length'),expired,"准备过期后仍按着按钮也不能偷偷开始");
+      assert.equal(await evaluate('testStation.arm.moving'),false);
+      await release();
       await press();await wait('testStation.endpoint');
       await evaluate('window.dispatchEvent(new Event("blur"))');await wait('!testStation.endpoint');await release();
       await evaluate('testStation.hold=true');await press();await release();
@@ -450,11 +714,24 @@ async function main(){
       await evaluate('document.getElementById("btnTrajEndpoint").focus()');
       await cdp("Input.dispatchKeyEvent",{type:"keyDown",key:" ",code:"Space"});await wait('testStation.endpoint');
       await cdp("Input.dispatchKeyEvent",{type:"keyUp",key:" ",code:"Space"});await wait('!testStation.endpoint');
-      await press();await wait('testStation.endpoint');
+      await press();await wait('testStation.endpoint && testStation.arm.moving');
       await evaluate('testStation.arm.q_deg[0]+=10;emit()');
+      assert.ok(await evaluate('testStation.endpoint'),"途经末点但仍在运动时不能判为到位");
+      assert.equal(await evaluate('document.getElementById("btnTrajContinue").disabled'),true);
+      await evaluate('testStation.arm.moving=false;emit()');
       await wait('!testStation.endpoint && document.getElementById("btnTrajEndpoint").disabled');await release();
       assert.match(await evaluate('document.getElementById("trajEndpointLabel").textContent'),/已到末点/);
       assert.equal(await evaluate('document.getElementById("btnTrajContinue").disabled'),false);
+    });
+    await run("a stale click cannot request continuation or execution, even before repaint",async()=>{
+      for(const id of ["btnTrajContinue","btnTrajExecute"]){
+        await wait(`!document.getElementById(${JSON.stringify(id)}).disabled`);
+        const sent=await evaluate("testStation.sent.length");
+        await evaluate(`testStation.expired=true;click("#${id}")`);
+        assert.equal(await evaluate("testStation.sent.length"),sent,id+" 不能沿用已过期的权限");
+        await evaluate("testStation.expired=false;emit()");
+        assert.equal(await evaluate("testStation.sent.length"),sent,id+" 不能在反馈恢复后补发");
+      }
     });
     await run("continuation and hardware playback send only explicit commands",async()=>{
       await evaluate('click("#btnTrajContinue")');await wait('testStation.arm.recording');
@@ -462,7 +739,11 @@ async function main(){
       await evaluate('click("#btnRecStart")');await wait('!testStation.arm.recording && !document.getElementById("btnTrajExecute").disabled');
       await evaluate('click("#btnTrajExecute")');await wait('!document.getElementById("btnTrajStop").hidden');
       assert.equal(await evaluate('testStation.sent.at(-1).rate'),0.5);
-      await evaluate('click("#btnTrajStop")');await wait('!testStation.arm.replay_active');
+      await evaluate('testStation.delayStop=true;click("#btnTrajStop")');
+      await wait('!testStation.arm.replay_active');
+      assert.equal(await evaluate('document.getElementById("btnTrajNew").disabled'),true,"受理应答不能提前解锁");
+      await evaluate('testStation.delayStop=false;emit()');
+      await wait('!document.getElementById("btnTrajNew").disabled');
     });
     await run("dirty selection requires confirmation and mobile fits viewport",async()=>{
       await evaluate('edit("#trajIn",1);edit("#trajOut",2)');
@@ -480,7 +761,7 @@ async function main(){
       assert.match(await evaluate('document.getElementById("trajMeta").textContent'),/8.00 s/);
       assert.deepEqual(await evaluate('[Number(document.getElementById("trajIn").value),Number(document.getElementById("trajOut").value)]'),[1,2]);
       assert.equal(await evaluate('document.getElementById("trajDraftState").dataset.editCount'),"0");
-      await evaluate('testStation.editorVersion=3;click("#btnTrajRestoreSaved")');
+      await evaluate('testStation.editorVersion=4;click("#btnTrajRestoreSaved")');
       await wait('document.getElementById("trajDraftState").dataset.historyCount==="0"');
       await evaluate('sessionStorage.setItem("old-editor","1");window.trajectoryBeforeReload=true');
       await cdp("Page.reload");
@@ -490,18 +771,15 @@ async function main(){
       await evaluate('click("#btnTrajApply");click("#btnTrajSave")');
       assert.equal(await evaluate('testStation.sent.length'),before);
     });
-    assert.deepEqual(await evaluate('testStation.errors'),[]);console.log("trajectory browser tests passed");
-  }finally{
-    if(closeBrowser)await Promise.race([closeBrowser().catch(()=>{}),delay(2000)]);
-    if(socket)socket.close();
-    if(process.platform==="win32"&&child.exitCode===null){
-      try{execFileSync("taskkill",["/PID",String(child.pid),"/T","/F"],{windowsHide:true,stdio:"ignore",timeout:5000});}
-      catch{child.kill();}
-    }else child.kill();
-    server.close();
-    await new Promise(resolve=>{if(child.exitCode!==null)resolve();else child.once("exit",resolve);});
-    assert.ok(path.resolve(profile).startsWith(path.resolve(os.tmpdir())+path.sep));assert.ok(path.basename(profile).startsWith("fafu-trajectories-"));
-    fs.rmSync(profile,{recursive:true,force:true,maxRetries:10,retryDelay:200});
-  }
+    assert.deepEqual(await evaluate('testStation.errors'),[]);
+    await run("partial CAD cannot masquerade as a complete arm",async()=>{
+      await evaluate('sessionStorage.setItem("break-part","1");window.beforeMissingMesh=true');
+      await cdp("Page.reload");
+      await wait('!window.beforeMissingMesh && window.renderStats?.renders>0');
+      assert.match(await evaluate('document.getElementById("traj3dOverlay").textContent'),/简化外形/);
+      assert.deepEqual(await evaluate('testStation.errors'),[]);
+    });
+    console.log("trajectory browser tests passed");
+  });
 }
-main().catch(error=>{console.error(error);process.exitCode=1;server.close();});
+main().catch(error=>{console.error(error);process.exitCode=1;});

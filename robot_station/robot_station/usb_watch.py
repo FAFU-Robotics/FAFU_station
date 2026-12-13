@@ -22,7 +22,6 @@ developer runs) behaves exactly as before.
 """
 from __future__ import annotations
 
-import importlib
 import logging
 import threading
 import time
@@ -38,14 +37,13 @@ DEFAULT_INTERVAL_S = 1.5
 DEFAULT_CAMERA_EVERY = 4
 DEFAULT_SETTLE_S = 0.4
 DEFAULT_SETTLE_ROUNDS = 2
-# 当 fafu_motor 还不在 sys.modules 里（站控启动时真机没连上、SDK 未曾加载）
-# 时，最多每隔这么久借站控自己的 SDK 解析去加载一次，好让监视看得见调试板。
-SDL_LOAD_RETRY_S = 60.0
+# 加载失败后节流。成功后也须核对指定路径，不能采用搜索路径里碰巧存在的扩展。
+SDK_LOAD_RETRY_S = 60.0
 
 Signature = tuple[tuple[str, ...], ...]
 
 _motor_load_lock = threading.Lock()
-_motor_load_last = 0.0
+_motor_retry_at: dict[str, float] = {}
 
 
 def _as_text(value: Any) -> str:
@@ -56,7 +54,7 @@ def _as_text(value: Any) -> str:
     return text.strip()
 
 
-def serial_ports() -> list[str]:
+def serial_ports(sdk_root: str = "") -> list[str]:
     """Ports the arm adapter itself would consider a debug board.
 
     Uses the SDK enum (``find_likely_debug_boards``, a USB-serial VID
@@ -72,7 +70,7 @@ def serial_ports() -> list[str]:
     Never opens a port, never raises.
     """
     try:
-        pm = _load_motor_module()
+        pm = _load_motor_module(sdk_root)
         if pm is None:
             return []
         try:
@@ -86,43 +84,23 @@ def serial_ports() -> list[str]:
         return []
 
 
-def _load_motor_module() -> Any | None:
-    """Return ``fafu_motor`` if it can be reached, else ``None``.
-
-    The watcher must never *open* a device, but it does need the module to
-    enumerate. Two ways in, in order:
-
-    1. ``sys.modules`` / a plain import — the normal case, because the arm
-       adapter calls ``import_fafu_sdk()`` before it tries to open the board,
-       so the module is already loaded even when the connection then fails.
-    2. A throttled fallback that borrows the station's own SDK resolution
-       (``fafu_arm.import_fafu_sdk``) at most once per ``SDL_LOAD_RETRY_S``.
-       Needed when the very first ``arm.start()`` never got as far as loading
-       the SDK, e.g. the SDK directory was found but something else failed.
-
-    Never adds a search path of its own and never raises.
-    """
-    global _motor_load_last
-    try:
-        return importlib.import_module("fafu_motor")
-    except Exception:
-        pass
-    now = time.monotonic()
-    if now - _motor_load_last < SDL_LOAD_RETRY_S:
-        return None
+def _load_motor_module(sdk_root: str = "") -> Any | None:
+    """只走已核验的 SDK 入口。监视器不修改路径，也不创建控制器。"""
     if not _motor_load_lock.acquire(blocking=False):
         return None
     try:
-        _motor_load_last = now
+        now = time.monotonic()
+        if now < _motor_retry_at.get(sdk_root, 0.0):
+            return None
         try:
-            from robot_station.adapters.fafu_arm import import_fafu_sdk, resolve_sdk_root
+            from robot_station.sdk_loader import load_sdk
 
-            import_fafu_sdk(resolve_sdk_root())
+            pm, _ = load_sdk(sdk_root)
+            _motor_retry_at.pop(sdk_root, None)
+            return pm
         except Exception:
+            _motor_retry_at[sdk_root] = now + SDK_LOAD_RETRY_S
             logger.debug("借站控路径加载 fafu_motor 失败", exc_info=True)
-        try:
-            return importlib.import_module("fafu_motor")
-        except Exception:
             return None
     finally:
         _motor_load_lock.release()
@@ -161,8 +139,8 @@ def _signature(groups: Iterable[Iterable[str]]) -> Signature:
     return tuple(tuple(sorted({_as_text(v) for v in group if _as_text(v)})) for group in groups)
 
 
-def serial_signature() -> Signature:
-    return _signature([serial_ports()])
+def serial_signature(sdk_root: str = "") -> Signature:
+    return _signature([serial_ports(sdk_root)])
 
 
 def camera_signature() -> Signature:
@@ -210,6 +188,10 @@ class UsbWatcher:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._scanning: threading.Thread | None = None
+        self._idle = threading.Event()
+        self._idle.set()
         self._last: Signature | None = None
         self._last_camera: tuple[str, ...] | None = None
         self.checks = 0
@@ -220,35 +202,69 @@ class UsbWatcher:
     # ---- lifecycle -----------------------------------------------------
 
     def start(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._last = None
-        self._last_camera = None
-        self._thread = threading.Thread(target=self._loop, name="usb-watch", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._thread is not None:
+                if self._stop.is_set():
+                    raise RuntimeError("上一个 USB 监视线程仍在退出")
+                if self._thread.is_alive():
+                    return
+            if self._scanning is not None:
+                raise RuntimeError("USB 设备仍在枚举")
+            self._stop.clear()
+            self._wake.clear()
+            self._last = None
+            self._last_camera = None
+            self._thread = threading.Thread(target=self._loop, name="usb-watch", daemon=True)
+            self._thread.start()
+
+    def request_stop(self) -> None:
+        with self._lock:
+            self._stop.set()
+            self._wake.set()
 
     def stop(self, timeout: float = 1.0) -> None:
-        self._stop.set()
-        th = self._thread
-        self._thread = None
-        if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=max(0.0, float(timeout)))
-
-    # ---- one round (also the unit-test entry point) ---------------------
+        end = time.monotonic() + max(0.0, float(timeout))
+        self.request_stop()
+        with self._lock:
+            th = self._thread
+            if threading.current_thread() in (th, self._scanning):
+                return
+        if th is not None and th.is_alive():
+            th.join(timeout=max(0.0, end - time.monotonic()))
+            if th.is_alive():
+                raise TimeoutError("USB 监视线程未退出，保留线程引用")
+        if not self._idle.wait(timeout=max(0.0, end - time.monotonic())):
+            raise TimeoutError("USB 设备枚举未结束")
+        with self._lock:
+            if self._thread is th:
+                self._thread = None
 
     def rescan(self) -> None:
-        """Take one signature reading without waiting for the interval.
-
-        Called after a manual arm-source switch so the watcher adopts the new
-        reality instead of immediately undoing it.
-        """
+        """有监视线程时只请求重扫，避免占住发起连接的普通指令锁。"""
+        with self._lock:
+            if self._stop.is_set():
+                return
+            if self._thread is not None and self._thread.is_alive():
+                self._wake.set()
+                return
         self._round()
 
     def _round(self) -> None:
         with self._lock:
+            if self._stop.is_set() or self._scanning is not None:
+                return
+            self._scanning = threading.current_thread()
+            self._idle.clear()
             tick = self.checks
             self.checks += 1
+        try:
+            self._probe(tick)
+        finally:
+            with self._lock:
+                self._scanning = None
+                self._idle.set()
+
+    def _probe(self, tick: int) -> None:
         try:
             serial = self._serial_fn()
         except Exception:
@@ -260,12 +276,14 @@ class UsbWatcher:
             self.changes += 1
             self.rescans += 1
             logger.info("USB 变化：%s → %s", _fmt(prev_serial), _fmt(serial))
-            if self.settle_rounds > 1:
-                time.sleep(self.settle_s)
+            for _ in range(1, self.settle_rounds):
+                if self._stop.wait(self.settle_s):
+                    return
                 try:
                     again = self._serial_fn()
                 except Exception:
-                    again = serial
+                    logger.debug("USB 变化复查失败，保留原基线", exc_info=True)
+                    return
                 if again != serial:
                     # Still moving (a board that resets on power-up enumerates
                     # twice). Adopt the newer reading and wait for the next tick.
@@ -277,7 +295,7 @@ class UsbWatcher:
         self._note_camera(tick)
 
     def _note_camera(self, tick: int) -> None:
-        if self.on_camera is None or self._camera_fn is None:
+        if self._stop.is_set() or self.on_camera is None or self._camera_fn is None:
             return
         if tick % self.camera_every != 0:
             return
@@ -309,6 +327,8 @@ class UsbWatcher:
         self._emit(self.on_arm, now, "机械臂")
 
     def _emit(self, fn: Callable[[bool], None], attached: bool, what: str) -> None:
+        if self._stop.is_set():
+            return
         logger.info("%s %s", what, "已接上" if attached else "已断开")
         try:
             fn(attached)
@@ -321,7 +341,8 @@ class UsbWatcher:
                 self._round()
             except Exception:
                 logger.warning("USB 监视轮次异常", exc_info=True)
-            self._stop.wait(self.interval_s)
+            self._wake.wait(self.interval_s)
+            self._wake.clear()
 
 
 def _fmt(sig: Signature) -> str:

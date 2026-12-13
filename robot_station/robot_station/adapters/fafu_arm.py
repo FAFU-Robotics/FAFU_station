@@ -1,98 +1,67 @@
-"""Official FAFU arm adapter.
-
-Construction always uses ``auto_enable=False``. ``allow_motion=False`` (live
-``arm: fafu``) is read-only: no enable / move_j / servo_j. ``arm: sim`` injects
-FakeFafuController with ``allow_motion=True`` and uses the same method names
-the real controller will later receive.
-
-Live motion requires both ``STATION_ALLOW_LIVE_ARM=1`` (serial) and
-``allow_motion=True`` (commands). Gravity / Gra+Fri match SDK
-``test_fafu_motion_interactive.teach_record``: ~100 Hz
-``gravity_compensation_step`` (pure ``clip(G(q)+optional friction)``, no
-K/B/I). A short software ``damping_kd`` (``τ -= kd·v``) kills entry
-velocity, then fades to 0 so the loop stays pure ``G(q)``. Official
-``apply_compensation_torque(damping_kd=)`` has no firmware effect.
-Pinocchio uses that SDK step after the fade; otherwise station ``G(q)`` + MIT.
-Impedance still uses ``start_gravity_compensation``. Fake keeps slider
-teach via ``teleport``.
-"""
+"""FAFU 六轴适配器。普通写入受会话约束，设备实测、动作请求与确认结果单独发布。"""
 from __future__ import annotations
 
+from robot_station.control_clock import now as control_now
+
+from contextlib import nullcontext
 import logging
 import math
-import os
-import shutil
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Iterable
 
-from robot_station.adapters.arm import ArmAdapter
+from robot_station.adapters.arm_base import ArmActivity, ArmAdapter
 from robot_station.adapters.fafu_dyn import (
-    DRAG_ENTER_S,
-    DRAG_SETTLE_S,
     FRICTION_FC,
     FRICTION_FV,
     FRICTION_VEL_EPS,
-    I_CLAMP_NM,
-    IMPEDANCE_B,
-    IMPEDANCE_I,
-    IMPEDANCE_K,
-    MOVE_VEL_THRESH,
-    REST_VEL_THRESH,
-    TEACH_RATE_HZ,
-    apply_vel_damping,
-    clip_tau,
-    compensation_torque,
-    lead_through_step,
-    startup_damping_kd,
+    TAU_LIMIT_NM as FAFU_TAU_LIMIT_NM,
 )
+from robot_station.adapters.torque_control import FLOAT_MODES, TorqueJob, TorqueSession, require_mit_backend
+from robot_station.control_data import boolean, bounds, checked_degrees, gripper_effort, integer, joint_limits, number, six, vector
 from robot_station.grav_urdf import (
-    list_gravity_urdfs,
+    UrdfDynamics,
+    ModelBinding,
     load_selected_dynamics,
     persist_selected_urdf,
-    resolve_gravity_urdf,
-    selected_urdf_name,
 )
 from robot_station.adapters.fafu_kin import (
     DEFAULT_GRIPPER_EFFORT,
     DEFAULT_GRIPPER_LIMITS,
     DEFAULT_LIMITS,
-    apply_delta_pose,
     as_rotation,
-    clip_cart_rpy_deg,
-    clip_cart_xyz,
-    clip_gripper_effort,
     forward_pose,
-    inverse_with_fallback,
+    matrix_to_rpy,
     load_cfg_limits,
     load_gripper_effort,
-    orientation_ack_tol_rad,
-    orientation_error_rad,
-    rpy_to_matrix,
-    step_cartesian,
-    xyz_err,
 )
 from robot_station.traj import (
-    TrajectoryWriter,
-    clip_replay_rate,
     delete_recording,
-    gripper_motion,
     rename_recording,
-    load_traj,
-    make_traj_path,
-    prepare_playback,
     resolve_traj_path,
-    sample_at,
 )
 from robot_station.world import ArmSnap
+from robot_station.sdk_loader import load_sdk, resolve_sdk_root, sdk_identity
+from robot_station.action_evidence import (
+    ARRIVAL_TIMEOUT_S, GripAction, GripRequest, JointAction, StableWindow, SubmissionMark, at_pose,
+)
+from robot_station.replay import Replay
+from robot_station.cartesian import CartesianPlanner
+from robot_station.path_geometry import JointGeometry
+from robot_station.recording import Recording
+from robot_station.trajectory_playback import (
+    LIVE_TELEOP_MAX_DEG_S, PathSpec, PreparedTrajectory, approach_speed, prepare_file,
+)
+from robot_station.control_session import Revoked, WriteAccess, guarded_command, state_flag, writer_problem
+from robot_station.feedback import (BRAKE, GRIP_TOL_DEG, JOINT_TOL_DEG, MIT, POSITION, STILL_DEG_S, STOP, MotorSample,
+                                    grip_endpoint, mode_failure, mode_rows, motor_sample, native_feedback)
 
 logger = logging.getLogger("station.arm.fafu")
 
-REQUIRED_CORE_ABI = 4
-FLOAT_MODES = frozenset({"Gravity", "Gra+Fri", "Impedance"})
 POSITION_MODES = frozenset({"Position", "Impedance"})
 
 # Official Fafu 6-DoF table used by fafu_arm_sdk gravity tests. Empty models make
@@ -105,28 +74,15 @@ FAFU_JOINT_MOTOR_MODELS = (
     "M4438_30",
     "M4438_30",
 )
-FAFU_TAU_LIMIT_NM = (15.0, 30.0, 30.0, 15.0, 5.0, 5.0)
 
 # Live teleop envelope. UI Speed is the command rate; ServoOpts are a hardware
 # cap. The old 10 rad/s / 0.20 rad-per-tick values let the arm sprint ~570–1100
 # deg/s on a slider jump or IK step — that is not "tracking", it is unsafe.
-LIVE_TELEOP_MIN_DEG_S = 5.0
-LIVE_TELEOP_MAX_DEG_S = 120.0
 LIVE_SERVO_RATE_HZ = 100.0
 HOME_MAX_DEG_S = 55.0
 HOME_ARRIVE_RAD = 0.04
 # After brake the last servo_j target is stale if the arm sagged or was moved.
 STALE_CMD_RAD = math.radians(8.0)
-REPLAY_APPROACH_RATIO = 0.35
-REPLAY_APPROACH_MIN_DEG_S = 8.0
-REPLAY_SETTLE_S = 0.25
-REPLAY_START_TOL_RAD = 0.07
-# Tool height at URDF zero is ≈ 0.17 m. Joint-lerp below this scrapes the table.
-HOME_Z_FLOOR_M = 0.14
-# Stay below this unless the start pose is already higher. The old 95° tuck +
-# J2→0 pose pointed the upper arm at the ceiling (tool z ≈ 0.60–0.74 m).
-HOME_Z_CEIL_M = 0.40
-HOME_J3_SEARCH_MAX_DEG = 130.0
 # Ignore leftover follow only when the slider has not actually moved.
 # 3° was large enough that a slow drag sat still for ~1 s, then jumped.
 STREAM_RESTART_DEG = 0.35
@@ -134,19 +90,9 @@ STREAM_RESTART_DEG = 0.35
 # leftover servo_j session alive forever after WASD / 跟随 stop. This
 # timeout is counted from the last *stream target*, not from touch.
 STREAM_IDLE_S = 0.35
-# Firmware brakes (no holding torque) if no servo_j arrives within
-# watchdog_ms. 150 ms was shorter than keyboard/IK hitches, so a stutter
-# at a raised J2 dropped the arm. Keep this well above one slow tick.
 SERVO_WATCHDOG_MS = 400
-# Position-mode reads can disagree for one sample. Confirm with a few
-# rereads, and do not motor_reset until those rereads still miss.
-MODE_CONFIRM_READS = 3
-MODE_CONFIRM_GAP_S = 0.05
-ENABLE_LOSS_HOLD_S = 0.5
-ENABLE_RETRY_GAP_S = 1.5
 ENABLE_UNCONFIRMED = "新连接尚未确认使能，请先使能"
 MOTION_NEEDS_ENABLE = "请先使能"
-CART_POSE_TOL_M = 0.004
 
 
 def _motor_mode_name(mode: int) -> str:
@@ -157,100 +103,15 @@ def _motor_mode_name(mode: int) -> str:
 
 def motor_position_to_deg(raw: float) -> float:
     """SDK MotorState.position is protocol-native turns, not radians."""
-    return float(raw) * 360.0
+    return number(number(raw, "电机角度") * 360.0, "电机角度")
 
 
-def rotation_to_rpy(ori: Any) -> list[float] | None:
-    """Return RPY radians from a 3-vector or 3x3 matrix (pinocchio matrixToRpy)."""
+def rotation_to_rpy(ori: Any) -> list[float]:
+    """接受三元素 RPY 或旋转矩阵，单位为弧度。"""
     try:
-        seq = list(ori)
-    except TypeError:
-        return None
-    if len(seq) == 3:
-        scalars = True
-        out: list[float] = []
-        for x in seq:
-            if isinstance(x, (list, tuple)):
-                scalars = False
-                break
-            if hasattr(x, "shape") and getattr(x, "ndim", 0) > 0:
-                scalars = False
-                break
-            try:
-                out.append(float(x))
-            except (TypeError, ValueError):
-                scalars = False
-                break
-        if scalars:
-            return out
-    if len(seq) != 3:
-        return None
-    rows: list[list[float]] = []
-    for row in seq:
-        try:
-            cells = list(row)
-        except TypeError:
-            return None
-        if len(cells) != 3:
-            return None
-        rows.append([float(x) for x in cells])
-    r02 = rows[2][0]
-    sy = math.hypot(rows[2][1], rows[2][2])
-    if sy > 1e-6:
-        roll = math.atan2(rows[2][1], rows[2][2])
-        pitch = math.atan2(-r02, sy)
-        yaw = math.atan2(rows[1][0], rows[0][0])
-    else:
-        roll = math.atan2(-rows[1][2], rows[1][1])
-        pitch = math.atan2(-r02, sy)
-        yaw = 0.0
-    return [roll, pitch, yaw]
-
-
-def resolve_sdk_root(explicit: str = "") -> Path:
-    from robot_station.portable import is_portable, sdk_path_allowed
-
-    raw = (explicit or os.environ.get("FAFU_ARM_SDK") or "").strip()
-    if raw:
-        path = Path(raw).expanduser().resolve()
-        if is_portable() and not sdk_path_allowed(path):
-            raw = ""
-        elif not path.is_dir():
-            raise FileNotFoundError(f"arm_sdk 目录不存在: {path}")
-        else:
-            return path
-    repo = Path(__file__).resolve().parents[2]
-    if is_portable():
-        candidates = (
-            repo / "vendor" / "fafu_arm_sdk",
-            repo / "vendor" / "fafu_arm_sdk-main",
-        )
-    else:
-        home = Path.home()
-        candidates = (
-            repo / "vendor" / "fafu_arm_sdk",
-            repo / "vendor" / "fafu_arm_sdk-main",
-            repo.parent / "fafu_arm_sdk",
-            repo.parent / "fafu_arm_sdk-main",
-            home / "fafu_arm_sdk",
-            home / "fafu_arm_sdk-main",
-            home / "zx" / "fafu_arm_sdk-main",
-        )
-    for path in candidates:
-        if path.is_dir() and (path / "fafu_robot_python").is_dir():
-            return path
-    raise FileNotFoundError(
-        "找不到 fafu_arm_sdk。把 SDK 放到仓库旁，或设置 arm_sdk / 环境变量 FAFU_ARM_SDK。"
-    )
-
-
-def _station_fafu_controller_path() -> Path:
-    return Path(__file__).resolve().parent.parent / "vendor_fafu" / "fafu_robot_controller.py"
-
-
-def _uses_controlled_motors(obj: Any) -> bool:
-    """True when the controller excludes an offline gripper from enable/servo."""
-    return callable(getattr(obj, "_controlled_motor_ids", None))
+        return vector(ori, 3, "末端姿态")
+    except ValueError:
+        return list(matrix_to_rpy(as_rotation(ori)))
 
 
 def gripper_torque_scale(robot: Any, motor_id: int) -> float | None:
@@ -268,156 +129,17 @@ def motor_fault_text(code: int) -> str:
     return str(describe(int(code))) if callable(describe) else f"故障 {code}"
 
 
-def _gripper_state_unusable(st: Any) -> bool:
-    """True when a cached gripper sample must not block J1–J6 motion."""
-    if st is None:
-        return True
-    if hasattr(st, "online") and not bool(getattr(st, "online")):
-        return True
-    if int(getattr(st, "fault", 0) or 0):
-        return True
-    return False
-
-
-def _force_silent_gripper_offline(robot: Any) -> None:
-    """Drop a silent or faulted gripper from enable / servo / polling.
-
-    Official ``is_enabled`` / ``enable`` / ``servo_start`` still treat a
-    configured M7 as required until ``_gripper_online`` is False. A gripper
-    that answers in FAULT/STOP still has a cache, so absence-only checks
-    leave it in the enable set; then ``servo_start`` calls vendor enable,
-    ``motor_reset`` stalls the 100 Hz writer, and J1–J6 never get servo_j.
-    Do not blocking-read M7 on the writer. Fake has no ``_ht``.
-    """
-    grip = getattr(robot, "_gripper_motor_id", None)
-    if grip is None or not bool(getattr(robot, "_has_gripper", False)):
-        return
-    ht = getattr(robot, "_ht", None)
-    if ht is None:
-        return
-    gid = int(grip)
-    extra = {int(x) for x in (getattr(robot, "_station_offline_ids", None) or [])}
-    extra.update(int(x) for x in (getattr(robot, "_missing_motors", None) or []))
-    cached = None
-    if hasattr(ht, "get_cached_state"):
-        try:
-            cached = ht.get_cached_state(gid)
-        except Exception:
-            cached = None
-    if gid not in extra and not _gripper_state_unusable(cached):
-        return
-    was_online = bool(getattr(robot, "_gripper_online", True))
-    try:
-        robot._gripper_online = False
-    except Exception:
-        pass
-    missing = [int(x) for x in (getattr(robot, "_missing_motors", None) or [])]
-    if gid not in missing:
-        missing.append(gid)
-        try:
-            robot._missing_motors = missing
-        except Exception:
-            pass
-    if not was_online:
-        return
-    logger.warning("夹爪 M%s 离线/故障，仅警告；关节 1–6 继续使能和控制", gid)
-    joints = [int(m) for m in list(getattr(robot, "_joint_motor_ids", []) or [])]
-    if joints:
-        _restart_live_polling(robot, joints)
-
-
-def _install_gripper_offline_gate(controller_cls: type) -> type:
-    """Keep official enable/servo_start, but never require a silent gripper."""
-    if getattr(controller_cls, "_station_gripper_gate", False):
-        return controller_cls
-    orig_enable = getattr(controller_cls, "enable", None)
-    orig_start = getattr(controller_cls, "servo_start", None)
-
-    def enable(self, *args: Any, **kwargs: Any) -> Any:
-        _force_silent_gripper_offline(self)
-        # A latched station enable already owns the motors. servo_start calls
-        # enable() with the SDK default, which motor_resets on a flaky read.
-        if getattr(self, "_station_user_enabled", False):
-            kwargs["allow_motor_reset"] = False
-        if callable(orig_enable):
-            return orig_enable(self, *args, **kwargs)
-        return None
-
-    def servo_start(self, opts: Any = None) -> None:
-        _force_silent_gripper_offline(self)
-        if callable(orig_start):
-            orig_start(self, opts)
-
-    if callable(orig_enable):
-        controller_cls.enable = enable
-    if callable(orig_start):
-        controller_cls.servo_start = servo_start
-    controller_cls._station_gripper_gate = True
-    return controller_cls
-
-
 def _load_fafu_controller() -> Any:
-    """Prefer the station overlay: gripper offline is a warning; joints 1–6 still run.
+    """保留固定设备配置，站控扩展提供分轴准入和撤销后的核实接口。"""
+    from robot_station.vendor_fafu.fafu_robot_controller import FafuRobotController
 
-    Official SDK ``enable`` / ``is_enabled`` / polling iterate every
-    ``cfg.motor_ids``. The overlay keeps that same code path but skips M7
-    after the startup ping. Do not wrap/replace ``enable`` on this class.
-    """
-    overlay = _station_fafu_controller_path()
-    if overlay.is_file():
-        # Import the real SDK under its own name. Station overrides subclass it
-        # and never replace sys.modules['fafu_robot_controller'] with a copy.
-        from robot_station.vendor_fafu.fafu_robot_controller import FafuRobotController
-
-        logger.info("已加载子模块 SDK 及站控离线电机适配层")
-        return _install_gripper_offline_gate(FafuRobotController)
-    from fafu_robot_controller import FafuRobotController  # type: ignore
-
-    _patch_controller_partial_axis(FafuRobotController)
-    return _install_gripper_offline_gate(FafuRobotController)
+    return FafuRobotController
 
 
-def import_fafu_sdk(sdk_root: Path | None = None) -> tuple[Any, Any]:
-    """Load fafu_motor + FafuRobotController for this interpreter. No serial I/O."""
-    root = sdk_root if sdk_root is not None else resolve_sdk_root()
-    py_dir = root / "fafu_robot_python"
-    if not py_dir.is_dir():
-        raise FileNotFoundError(f"SDK Python 目录不存在: {py_dir}")
-    inserted = str(py_dir)
-    if inserted not in sys.path:
-        sys.path.insert(0, inserted)
-    try:
-        import fafu_motor as pm  # type: ignore
-    except ImportError as exc:
-        tag = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        native = f"fafu_motor.{tag}-win_amd64.pyd" if os.name == "nt" else f"fafu_motor.{tag}-*-linux-gnu.so"
-        have = sorted(p.name for p in py_dir.glob("fafu_motor.*"))
-        rebuild = (
-            "或在 fafu_robot_cpp 里对当前解释器重编 .pyd。"
-            if os.name == "nt"
-            else "或在 fafu_robot_cpp/linux 用当前解释器跑 build.sh 生成 .so。"
-        )
-        raise RuntimeError(
-            f"当前 Python {sys.version.split()[0]} 载不入 fafu_motor "
-            f"（需要 {native}）。目录里现有: {have or '无'}。"
-            " Windows 支持 cp310 / cp312；请选择匹配的 Python，"
-            f"{rebuild}"
-            f" 原始错误: {exc}"
-        ) from exc
-    abi = int(getattr(pm, "CORE_ABI_VERSION", 0) or 0)
-    # GitHub 当前 SDK 已不再导出 CORE_ABI_VERSION；用 TORQUE_COEFF 判断是否与
-    # fafu_robot_controller.py 配套。旧站控时代的模块则仍认 ABI 4。
-    if not hasattr(pm, "HightorqueSerial"):
-        raise RuntimeError("fafu_motor 不是官方调试板模块（缺少 HightorqueSerial）")
-    if not hasattr(pm, "TORQUE_COEFF") and abi != REQUIRED_CORE_ABI:
-        rebuild = (
-            "请在 fafu_robot_cpp 对当前 Python 重编后覆盖 fafu_robot_python 里的 .pyd。"
-            if os.name == "nt"
-            else "请在 fafu_robot_cpp/linux 对当前 Python 跑 build.sh，覆盖 fafu_robot_python 里的 .so。"
-        )
-        raise RuntimeError(
-            f"fafu_motor 过旧（无 TORQUE_COEFF，ABI={abi}）。{rebuild}"
-        )
+def import_fafu_sdk(sdk_root: Path | str | None = None) -> tuple[Any, Any]:
+    """先核验同一来源的原生模块和 Python 层，再载入站控扩展。"""
+    pm, _ = load_sdk(sdk_root)
+    logger.info("已加载 SDK %s", sdk_identity(pm))
     return pm, _load_fafu_controller()
 
 
@@ -436,322 +158,17 @@ def resolve_live_serial_port(preferred: str | None, board_ports: Iterable[Any] |
     Empty / ``auto`` requires a unique enumerated board. Explicit endpoints
     (including udev symlinks) are passed unchanged; no fallback or serial I/O.
     """
-    ports: list[str] = []
-    seen: set[str] = set()
-    for board in board_ports or []:
-        name = _board_port_name(board)
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        ports.append(name)
-    pref = (preferred or "").strip()
-    is_auto = (not pref) or pref.lower() == "auto"
-
-    def _first() -> str:
-        if not ports:
-            raise RuntimeError(NO_DEBUG_BOARD)
-        if len(ports) > 1:
-            raise RuntimeError("发现多个候选控制板，请明确选择串口")
-        return ports[0]
-
-    if is_auto:
-        return _first()
-    # Explicit endpoints may use UART chips absent from the candidate list.
-    # Open that endpoint or fail; never substitute another arm.
     from robot_station.connection import serial_endpoint
-    return serial_endpoint(pref)
 
-
-def _unique_motor_ids(ids: list[int]) -> list[int]:
-    out: list[int] = []
-    seen: set[int] = set()
-    for mid in ids:
-        value = int(mid)
-        if value in seen:
-            continue
-        seen.add(value)
-        out.append(value)
-    return out
-
-
-def _cfg_motor_ids(robot: Any) -> list[int]:
-    cfg = getattr(robot, "_cfg", None)
-    return [int(m) for m in list(getattr(cfg, "motor_ids", []) or [])]
-
-
-def _absent_from_cached_states(robot: Any, motor_ids: list[int]) -> list[int]:
-    """IDs with no cached state, but only when at least one other motor answered.
-
-    An empty cache must not look like every motor is missing.
-    """
-    try:
-        raw = robot.get_motor_states(prefer_cache=True)
-    except Exception:
-        return []
-    states = raw if isinstance(raw, dict) else {}
-    present: list[int] = []
-    absent: list[int] = []
-    for mid in motor_ids:
-        st = states.get(int(mid))
-        if st is None or not bool(getattr(st, "online", True)):
-            absent.append(int(mid))
-        else:
-            present.append(int(mid))
-    if not present:
-        return []
-    return absent
-
-
-class _CfgMotorIds:
-    """Python view over SDK RobotConfig with a truncated ``motor_ids``.
-
-    Assigning ``cfg.motor_ids`` on the C++ ``RobotConfig`` may not stick;
-    ``FafuRobotController`` still iterates ``self._cfg.motor_ids`` in
-    Python (enable, servo_start max id, hold list). Shadow it here.
-    """
-
-    def __init__(self, inner: Any, motor_ids: list[int]) -> None:
-        object.__setattr__(self, "_inner", inner)
-        object.__setattr__(self, "motor_ids", list(motor_ids))
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(object.__getattribute__(self, "_inner"), name)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name in {"motor_ids", "_inner"}:
-            object.__setattr__(self, name, list(value) if name == "motor_ids" else value)
-            return
-        setattr(object.__getattribute__(self, "_inner"), name, value)
-
-
-def _set_cfg_motor_ids(robot: Any, ids: list[int]) -> None:
-    cfg = getattr(robot, "_cfg", None)
-    if cfg is None:
-        robot._cfg = SimpleNamespace(motor_ids=list(ids))
-        return
-    if isinstance(cfg, _CfgMotorIds):
-        cfg.motor_ids = list(ids)
-        return
-    # Always wrap. pybind RobotConfig.motor_ids assignment can look like it
-    # stuck in Python while enable/_switch_mode_all still iterate the C++ vector.
-    robot._cfg = _CfgMotorIds(cfg, ids)
-
-
-def _state_is_absent(st: Any) -> bool:
-    if st is None:
-        return True
-    if hasattr(st, "online") and not bool(getattr(st, "online")):
-        return True
-    return False
-
-
-def _probe_absent_motors(robot: Any, motor_ids: list[int]) -> list[int]:
-    """IDs that do not answer. Prefer cache; one short live read if needed.
-
-    A motor that answers in STOP/FAULT is still present (do not drop it here).
-    Completely silent IDs must not fail the rest of the arm.
-    """
-    ht = getattr(robot, "_ht", None)
-    skip = _skip_motor_ids(robot)
-    from_cache = _absent_from_cached_states(robot, motor_ids)
-    if ht is None or not hasattr(ht, "read_motor_state"):
-        return from_cache
-    absent: list[int] = []
-    present: list[int] = []
-    for mid in motor_ids:
-        if int(mid) in skip:
-            absent.append(int(mid))
-            continue
-        st = None
-        try:
-            if hasattr(ht, "get_cached_state"):
-                st = ht.get_cached_state(int(mid))
-        except Exception:
-            st = None
-        if _state_is_absent(st):
-            try:
-                st = ht.read_motor_state(int(mid), 0.12)
-            except Exception:
-                st = None
-        if _state_is_absent(st):
-            absent.append(int(mid))
-        else:
-            present.append(int(mid))
-    if not present:
-        return []
-    return absent
-
-
-def _skip_motor_ids(robot: Any, extra: list[int] | None = None) -> set[int]:
-    skip = {int(x) for x in (getattr(robot, "_missing_motors", None) or [])}
-    skip.update(int(x) for x in (getattr(robot, "_station_offline_ids", None) or []))
-    skip.update(int(x) for x in (extra or []))
-    return skip
-
-
-def _command_joint_ids(
-    robot: Any,
-    *,
-    gripper_id: int | None = None,
-    extra: list[int] | None = None,
-) -> list[int]:
-    """Joints that may be powered. The gripper is never required to enable the arm."""
-    drop_absent_motors(robot, gripper_id=gripper_id, extra=extra)
-    skip = _skip_motor_ids(robot, extra)
-    joints = [
-        int(m)
-        for m in list(
-            getattr(robot, "_joint_motor_ids", None)
-            or getattr(robot, "joint_motor_ids", [])
-            or []
-        )
-    ]
-    if gripper_id is not None and int(gripper_id) not in set(joints):
-        skip.add(int(gripper_id))
-    live = [m for m in joints if m not in skip]
-    if live:
-        return live
-    live = [m for m in _cfg_motor_ids(robot) if m not in skip]
-    if gripper_id is not None:
-        live = [m for m in live if m != int(gripper_id)]
-    return live
-
-
-def _vendor_partial_axis_text(msg: str) -> bool:
-    low = (msg or "").lower()
-    return "motor_reset" in low or "did not respond" in low or "enable failed" in low
-
-
-def _vendor_partial_axis_error(exc: BaseException) -> bool:
-    return _vendor_partial_axis_text(str(exc))
-
-
-def _bind_partial_axis_enable(robot: Any, gripper_id: int | None) -> None:
-    """Shadow instance enable/_enable_impl so SDK internals cannot motor_reset-all."""
-
-    def _run(*, allow_motor_reset: bool = True) -> None:
-        extra = list(getattr(robot, "_station_offline_ids", None) or [])
-        _enable_present_motors(
-            robot,
-            gripper_id=gripper_id,
-            extra=extra,
-            allow_motor_reset=allow_motor_reset,
-        )
-
-    try:
-        robot.enable = _run
-        robot._enable_impl = _run
-    except Exception:
-        logger.exception("无法把 enable 绑到在线轴")
-
-
-def _live_joints_have_rx(robot: Any) -> bool:
-    ht = getattr(robot, "_ht", None)
-    ids = [int(m) for m in list(getattr(robot, "_joint_motor_ids", []) or [])]
-    skip = _skip_motor_ids(robot)
-    ids = [m for m in ids if m not in skip]
-    if ht is None or not ids:
-        return False
-    for mid in ids:
-        try:
-            s = ht.get_cached_state(int(mid)) if hasattr(ht, "get_cached_state") else None
-        except Exception:
-            s = None
-        if s is not None:
-            return True
-    return False
-
-
-def _restart_live_polling(robot: Any, ids: list[int]) -> None:
-    ht = getattr(robot, "_ht", None)
-    if ht is None or not ids or not hasattr(ht, "start_state_polling"):
-        return
-    try:
-        cfg = getattr(robot, "_cfg", None)
-        hz = float(getattr(cfg, "control_rate_hz", 50.0) or 50.0)
-        ht.start_state_polling([int(m) for m in ids], max(10.0, hz))
-    except Exception:
-        logger.warning("按在线轴重开状态轮询失败", exc_info=True)
-
-
-def _prepare_live_servo_session(
-    robot: Any,
-    *,
-    gripper_id: int | None = None,
-    extra: list[int] | None = None,
-) -> list[int]:
-    """Shrink the SDK servo set to answering joints before servo_start.
-
-    Official servo_start uses max(cfg.motor_ids) as the CAN slot count.
-    A missing gripper (id 7) makes every 100 Hz frame a 7-slot payload
-    and can re-enter vendor enable(). Live joints only.
-    """
-    live = _command_joint_ids(robot, gripper_id=gripper_id, extra=extra)
-    if not live:
-        raise RuntimeError("没有在线关节电机，无法开始伺服")
-    if getattr(robot, "_ht", None) is not None:
-        robot._joint_motor_ids = list(live)
-        _set_cfg_motor_ids(robot, list(live))
-        _restart_live_polling(robot, live)
-    _lift_false_dead(robot)
-    try:
-        _enable_present_motors(
-            robot,
-            gripper_id=gripper_id,
-            extra=extra,
-        )
-    except RuntimeError as exc:
-        if "正忙" not in str(exc) and not _vendor_partial_axis_error(exc):
-            raise
-    return live
-
-
-def _position_servo_slot_max(live: list[int], gripper_id: int | None) -> int:
-    """Keep an explicit no-op slot for the gripper in 0x8090 frames.
-
-    Six 6-byte motor slots plus the 2-byte query are rounded to a 48-byte
-    CAN-FD payload.  A motor at ID 7 can interpret the bytes immediately after
-    the six joint slots as its own command, so its slot must contain the
-    protocol NAN/no-op value instead of CAN-FD padding.  The MIT stream still
-    stops at the last joint because seven 10-byte MIT slots do not fit.
-    """
-    ids = [int(mid) for mid in live]
-    if gripper_id is not None:
-        ids.append(int(gripper_id))
-    if not ids:
-        raise RuntimeError("没有电机槽位，无法开始伺服")
-    return int(max(ids))
-
-
-def _lift_false_dead(robot: Any) -> bool:
-    """Undo a DEAD latch caused by a silent gripper while joints still reply."""
-    value = str(
-        getattr(getattr(robot, "_state", None), "value", getattr(robot, "_state", "")) or ""
-    ).lower()
-    if "dead" not in value:
-        return False
-    if not _live_joints_have_rx(robot):
-        return False
-    recover = getattr(robot, "recover", None)
-    if callable(recover):
-        try:
-            recover(confirm=True)
-            return True
-        except Exception:
-            logger.warning("误判 DEAD，recover 失败", exc_info=True)
-    setter = getattr(robot, "_set_state", None)
-    state = getattr(robot, "_state", None)
-    idle = getattr(type(state), "IDLE", None) if state is not None else None
-    disabled = getattr(type(state), "DISABLED", None) if state is not None else None
-    nxt = idle or disabled
-    if callable(setter) and nxt is not None:
-        try:
-            robot._dead_reason = None
-            setter(nxt)
-            return True
-        except Exception:
-            return False
-    return False
+    pref = (preferred or "").strip()
+    if pref and pref.lower() != "auto":
+        return serial_endpoint(pref)
+    ports = {serial_endpoint(name) for board in board_ports or [] if (name := _board_port_name(board))}
+    if not ports:
+        raise RuntimeError(NO_DEBUG_BOARD)
+    if len(ports) > 1:
+        raise RuntimeError("发现多个候选控制板，请明确选择串口")
+    return next(iter(ports))
 
 
 def _live_rx_age_ms(robot: Any) -> float | None:
@@ -836,36 +253,6 @@ def _mark_bus_rx(robot: Any) -> None:
         pass
 
 
-def _prime_joint_states(
-    robot: Any,
-    ids: list[int],
-    *,
-    timeout_s: float = 0.35,
-    rounds: int = 3,
-) -> dict[int, Any]:
-    """Live-read joints after USB open so the table is not stuck on empty cache."""
-    ht = getattr(robot, "_ht", None)
-    got: dict[int, Any] = {}
-    if ht is None or not ids or not hasattr(ht, "read_motor_state"):
-        return got
-    for _ in range(max(1, int(rounds))):
-        for mid in ids:
-            key = int(mid)
-            if key in got:
-                continue
-            st = _read_motor_or_none(ht, key, timeout_s)
-            if st is not None:
-                got[key] = st
-        if got:
-            break
-        time.sleep(0.12)
-    if got:
-        _mark_bus_rx(robot)
-        _restart_live_polling(robot, [int(m) for m in ids])
-        logger.info("已探测到电机 %s，重开状态轮询", sorted(got))
-    return got
-
-
 def _hardware_link_up(robot: Any) -> bool:
     """True while the debug-board serial is up.
 
@@ -875,7 +262,7 @@ def _hardware_link_up(robot: Any) -> bool:
     if robot is None:
         return False
     name = _robot_state_name(robot)
-    if name == "disconnected":
+    if name in ("dead", "disconnected"):
         return False
     ht = getattr(robot, "_ht", None)
     if ht is None:
@@ -893,592 +280,9 @@ def _hardware_link_up(robot: Any) -> bool:
     if age is not None and age <= timeout:
         _mark_bus_rx(robot)
         return True
-    if name == "dead":
-        if _lift_false_dead(robot):
-            return True
-        if not _bus_had_rx(robot):
-            return True
-        return False
     if _bus_had_rx(robot) and age is not None and age > timeout:
         return False
     return True
-
-
-def _station_stream_link_ok(robot: Any, orig: Any = None) -> bool:
-    """Keep the link when joints still RX. USB unplug / bus silence is a real drop.
-
-    A silent gripper must not latch DEAD. Never-seen-RX after open must not
-    latch DEAD either — that is startup, not mid-stream power loss.
-    """
-    ht = getattr(robot, "_ht", None)
-    try:
-        if ht is None or not hasattr(ht, "is_async_rx") or not ht.is_async_rx():
-            return True
-    except Exception:
-        return False
-    timeout = float(getattr(robot, "_dead_rx_timeout_ms", 500.0) or 500.0)
-    age = _live_rx_age_ms(robot)
-    if age is not None and age <= timeout:
-        _mark_bus_rx(robot)
-        return True
-    if not _bus_had_rx(robot):
-        return True
-    enter = getattr(robot, "_enter_dead", None)
-    if callable(enter):
-        try:
-            shown = float(age) if age is not None else timeout
-            enter(
-                f"no CAN RX for {shown:.0f} ms (motor power / USB / bus lost mid-stream?)"
-            )
-        except Exception:
-            pass
-    return False
-
-
-def _bind_stream_link_ok(robot: Any) -> None:
-    orig = getattr(robot, "_stream_link_ok", None)
-    if not callable(orig) or getattr(robot, "_station_stream_link", False):
-        return
-
-    def _ok() -> bool:
-        return _station_stream_link_ok(robot, orig)
-
-    try:
-        robot._stream_link_ok = _ok
-        robot._station_stream_link = True
-    except Exception:
-        logger.exception("无法接管链路检测")
-
-
-def drop_absent_motors(robot: Any, *, gripper_id: int | None = None, extra: list[int] | None = None) -> list[int]:
-    """Drop unresponsive IDs from the SDK enable set so remaining axes can run.
-
-    Official ``enable()`` / ``is_enabled()`` iterate every ``cfg.motor_ids``.
-    Delivery kits often omit a gripper or a joint; those IDs must not fail
-    the whole arm. Do not edit the vendor SDK. C++ ``RobotConfig.motor_ids``
-    may ignore Python assignment, so callers must still skip missing IDs
-    instead of relying on this mutation alone.
-    """
-    configured = _cfg_motor_ids(robot)
-    if not configured:
-        joints = [int(m) for m in list(getattr(robot, "joint_motor_ids", []) or [])]
-        configured = list(joints)
-        if gripper_id is not None and int(gripper_id) not in configured:
-            configured.append(int(gripper_id))
-        if configured:
-            _set_cfg_motor_ids(robot, configured)
-    probe_ids = list(configured)
-    known = [int(m) for m in (getattr(robot, "_missing_motors", None) or [])]
-    extra_ids = [int(m) for m in (extra or [])]
-    if gripper_id is not None and int(gripper_id) not in probe_ids:
-        if int(gripper_id) not in set(known + extra_ids):
-            probe_ids.append(int(gripper_id))
-    from_states = _probe_absent_motors(robot, probe_ids)
-    absent = _unique_motor_ids(known + extra_ids + from_states)
-    robot._missing_motors = list(absent)
-    if not absent:
-        return []
-    live = [m for m in configured if m not in set(absent)]
-    if not live:
-        logger.warning("配置的电机均无应答：%s", absent)
-        return absent
-    if live != configured:
-        _set_cfg_motor_ids(robot, live)
-        logger.warning("交付缺轴 %s，仅使能在线电机 %s", absent, live)
-    # Keep SDK ``_has_gripper`` True so servo_start still *excludes* M7 from
-    # the per-tick hold list. Clearing it while M7 remains in motor_ids
-    # makes every servo_j try to hold the missing gripper.
-    joint_ids = [int(m) for m in list(getattr(robot, "_joint_motor_ids", None) or getattr(robot, "joint_motor_ids", []) or [])]
-    live_joints = [m for m in joint_ids if m not in set(absent)]
-    # Live servo_start reads every joint_motor_ids starting pose. Fake has no
-    # ``_ht`` and keeps a 6-vector plant; only shrink the live SDK joint list.
-    if live_joints and live_joints != joint_ids and getattr(robot, "_ht", None) is not None:
-        robot._joint_motor_ids = live_joints
-    return absent
-
-
-def switch_motors_to_position(
-    robot: Any,
-    motor_ids: list[int],
-    *,
-    allow_motor_reset: bool = True,
-) -> None:
-    """Put only ``motor_ids`` into position mode. Never touches omitted axes.
-
-    Success and failure come from one read of every joint. A single sample
-    that is not position mode is reread before ``motor_reset``.
-    """
-    ids = [int(m) for m in motor_ids]
-    ht = getattr(robot, "_ht", None)
-    if ht is None or not ids:
-        return
-    mode_pos = int(getattr(robot, "MODE_POSITION", 0x0A) or 0x0A)
-
-    def read_mode(mid: int) -> int | None:
-        try:
-            state = ht.read_motor_state(int(mid), 0.2)
-        except Exception:
-            return None
-        if state is None:
-            return None
-        return int(getattr(state, "mode", 0) or 0)
-
-    def snapshot() -> dict[int, int | None]:
-        return {int(mid): read_mode(int(mid)) for mid in ids}
-
-    def confirm(focus: list[int]) -> tuple[list[int], dict[int, int | None]]:
-        """Reread until ``focus`` is in position mode, or the sample budget ends.
-
-        The returned miss list is exactly the joints that missed on the last
-        snapshot, so it cannot disagree with that snapshot.
-        """
-        last = snapshot()
-        missing = [int(mid) for mid in focus if last.get(int(mid)) != mode_pos]
-        for attempt in range(1, MODE_CONFIRM_READS):
-            if not missing:
-                break
-            time.sleep(MODE_CONFIRM_GAP_S)
-            last = snapshot()
-            missing = [int(mid) for mid in focus if last.get(int(mid)) != mode_pos]
-            if attempt + 1 == MODE_CONFIRM_READS:
-                break
-        return missing, last
-
-    def classify(last: dict[int, int | None]) -> tuple[list[int], list[int]]:
-        ok = [int(mid) for mid in ids if last.get(int(mid)) == mode_pos]
-        missed = [int(mid) for mid in ids if int(mid) not in ok]
-        return ok, missed
-
-    pending = [int(mid) for mid in ids if read_mode(int(mid)) != mode_pos]
-    if not pending:
-        return
-    for mid in pending:
-        try:
-            if hasattr(ht, "set_motor_mode"):
-                ht.set_motor_mode(int(mid), mode_pos)
-        except Exception:
-            pass
-    failed, last = confirm(pending)
-    if not failed:
-        return
-    if allow_motor_reset and hasattr(ht, "motor_reset"):
-        for mid in failed:
-            try:
-                ht.motor_reset(int(mid))
-            except Exception:
-                logger.warning("motor_reset(%s) 失败", mid)
-        time.sleep(1.0)
-        for mid in failed:
-            try:
-                if hasattr(ht, "set_motor_mode"):
-                    ht.set_motor_mode(int(mid), mode_pos)
-            except Exception:
-                pass
-        failed, last = confirm(failed)
-        if not failed:
-            return
-    ok, failed = classify(last)
-    if not ok:
-        raise RuntimeError(f"在线轴 {failed or ids} 未能切入位置环（已跳过离线电机）")
-    if failed:
-        logger.warning("部分关节未能切入位置环 %s，已使能 %s", failed, ok)
-
-
-def _instance_enabled_flag(robot: Any) -> bool:
-    """Read the Fake/instance ``is_enabled`` bool, bypassing any property."""
-    try:
-        return bool(vars(robot).get("is_enabled", False))
-    except Exception:
-        return False
-
-
-def _enable_present_motors(
-    robot: Any,
-    *,
-    gripper_id: int | None = None,
-    extra: list[int] | None = None,
-    allow_motor_reset: bool = True,
-) -> None:
-    """Enable responding joints only. Do not call vendor ``_enable_impl``."""
-    value = str(getattr(getattr(robot, "_state", None), "value", getattr(robot, "_state", "")) or "").lower()
-    if value == "disconnected":
-        raise RuntimeError("enable 失败: 连接已关闭 (state=DISCONNECTED)。")
-    if value == "dead":
-        _lift_false_dead(robot)
-        value = str(getattr(getattr(robot, "_state", None), "value", getattr(robot, "_state", "")) or "").lower()
-    if value == "dead":
-        raise RuntimeError("enable 被拒绝: 掉电/通信丢失锁定 (DEAD)。请先 recover(confirm=True)。")
-    if value in ("servoing", "moving", "grasping", "gravity_comp"):
-        raise RuntimeError(f"enable 被拒绝: 机械臂正忙 (state={value})。")
-    live = _command_joint_ids(robot, gripper_id=gripper_id, extra=extra)
-    if not live:
-        raise RuntimeError("没有在线关节电机，无法使能")
-    if getattr(robot, "_ht", None) is None:
-        require = getattr(robot, "_require_motion", None)
-        if callable(require):
-            require("enable")
-        _mark_controller_enabled(robot)
-        return
-    logger.info("只使能在线关节 %s（已跳过离线电机）", live)
-    switch_motors_to_position(robot, live, allow_motor_reset=allow_motor_reset)
-    _mark_controller_enabled(robot)
-
-
-def _mark_controller_enabled(robot: Any) -> None:
-    """Fake uses an instance bool; live SDK uses RobotState.IDLE + mode bits."""
-    try:
-        robot.is_enabled = True
-    except Exception:
-        try:
-            vars(robot)["is_enabled"] = True
-        except Exception:
-            pass
-    try:
-        robot._braked = False
-    except Exception:
-        pass
-    setter = getattr(robot, "_set_state", None)
-    state = getattr(robot, "_state", None)
-    idle = getattr(type(state), "IDLE", None) if state is not None else None
-    if callable(setter) and idle is not None:
-        try:
-            setter(idle)
-        except Exception:
-            logger.warning("在线轴已在位置环，但未能把 SDK 状态标成 IDLE")
-
-
-def switch_motors_mode(
-    robot: Any,
-    motor_ids: list[int],
-    mode: int,
-    *,
-    max_retry: int = 3,
-) -> bool:
-    """Switch only ``motor_ids``. Silent / omitted IDs are not a failure."""
-    ids = [int(m) for m in motor_ids]
-    ht = getattr(robot, "_ht", None)
-    if ht is None or not ids or not hasattr(ht, "set_motor_mode"):
-        return True
-    target = int(mode)
-    for attempt in range(1, max_retry + 1):
-        failed: list[int] = []
-        for mid in ids:
-            s = None
-            try:
-                s = ht.set_motor_mode(int(mid), target)
-            except Exception:
-                s = None
-            if s is None or int(getattr(s, "mode", 0) or 0) != target:
-                failed.append(int(mid))
-        if failed:
-            time.sleep(0.03)
-            really: list[int] = []
-            for mid in failed:
-                s = None
-                try:
-                    if hasattr(ht, "read_motor_state"):
-                        s = ht.read_motor_state(int(mid), 0.3)
-                except Exception:
-                    s = None
-                if s is None or int(getattr(s, "mode", 0) or 0) != target:
-                    really.append(mid)
-            failed = really
-        if not failed:
-            return True
-        if attempt < max_retry:
-            time.sleep(0.1)
-    return False
-
-
-def _read_motor_or_none(ht: Any, mid: int, timeout_s: float) -> Any:
-    try:
-        return ht.read_motor_state(int(mid), float(timeout_s))
-    except Exception:
-        return None
-
-
-def _stop_gripper_on_connect(robot: Any) -> None:
-    """Cancel a stale gripper target with PWM off before startup probing.
-
-    Do not use MODE_BRAKE here.  Some gripper firmware actively resists in
-    brake mode, which is still continuous force.  MODE_STOP is the only safe
-    startup state when the new arm's zero, direction, and range are unknown.
-    """
-    grip = getattr(robot, "_gripper_motor_id", None)
-    if grip is None or not bool(getattr(robot, "_has_gripper", False)):
-        return
-    ht = getattr(robot, "_ht", None)
-    stop = getattr(ht, "stop", None) if ht is not None else None
-    if not callable(stop):
-        return
-    try:
-        stop(int(grip))
-        logger.info("连接时夹爪 M%s 先切 STOP（PWM 关闭），等待显式开合指令", int(grip))
-    except Exception:
-        logger.warning("连接时夹爪 M%s 切 STOP 失败", int(grip), exc_info=True)
-
-
-def _soft_precheck_communication(robot: Any) -> None:
-    """Ping motors. Never raise: a silent joint must not fail Connect."""
-    _stop_gripper_on_connect(robot)
-    ht = getattr(robot, "_ht", None)
-    cfg = getattr(robot, "_cfg", None)
-    ids = list(getattr(cfg, "motor_ids", []) or [])
-    grip = getattr(robot, "_gripper_motor_id", None)
-    if ht is None or not ids or not hasattr(ht, "read_motor_state"):
-        drop_absent_motors(robot, gripper_id=grip if grip is not None else None)
-        return
-    skip = _skip_motor_ids(robot)
-    checked: list[int] = []
-    bad: list[int] = []
-    for mid in ids:
-        if int(mid) in skip:
-            bad.append(int(mid))
-            continue
-        checked.append(int(mid))
-        if _read_motor_or_none(ht, int(mid), 0.5) is None:
-            bad.append(int(mid))
-    probed_bad = [m for m in bad if m not in skip]
-    if checked and set(probed_bad) >= set(checked):
-        time.sleep(0.2)
-        still = [m for m in checked if _read_motor_or_none(ht, m, 1.0) is None]
-        if still and len(still) < len(checked):
-            bad = [m for m in skip] + still
-        else:
-            # All-silent at open is usually "bus not ready", not "arm gone".
-            bad = [m for m in skip]
-            logger.warning(
-                "电机启动探测全部超时 %s，仍保持调试板连接，不把整臂标成未连接",
-                checked,
-            )
-    robot._missing_motors = bad
-    if bad:
-        logger.warning(
-            "电机 %s 未在探测窗口内应答，仍保持调试板连接；缺轴在电机表标离线",
-            bad,
-        )
-    drop_absent_motors(robot, gripper_id=grip if grip is not None else None)
-
-
-def _station_is_enabled(robot: Any) -> bool:
-    skip = _skip_motor_ids(robot)
-    grip = getattr(robot, "_gripper_motor_id", None)
-    ids = [int(m) for m in list(getattr(robot, "_joint_motor_ids", []) or [])]
-    if grip is not None and int(grip) not in set(ids):
-        skip.add(int(grip))
-    ids = [m for m in ids if m not in skip]
-    if not ids:
-        return False
-    ht = getattr(robot, "_ht", None)
-    if ht is None:
-        return _instance_enabled_flag(robot)
-    mode_pos = int(getattr(robot, "MODE_POSITION", 0x0A) or 0x0A)
-    for mid in ids:
-        s = None
-        try:
-            if hasattr(ht, "get_cached_state"):
-                s = ht.get_cached_state(int(mid))
-        except Exception:
-            s = None
-        if s is None and hasattr(ht, "read_motor_state"):
-            try:
-                s = ht.read_motor_state(int(mid), 0.05)
-            except Exception:
-                s = None
-        if s is None or int(getattr(s, "mode", 0) or 0) != mode_pos:
-            return False
-    return True
-
-
-def _patch_controller_partial_axis(controller_cls: type) -> type:
-    """Replace vendor all-motor enable so a silent ID cannot fail the arm.
-
-    Subclass wrapping is not enough: ``FafuRobotController.enable`` looks up
-    ``_enable_impl`` on the instance, but construction / servo_start may still
-    hit the original class methods if wrapping is skipped. Patch the imported
-    class in-place (once).
-    """
-    if getattr(controller_cls, "_station_partial_axis", False):
-        return controller_cls
-    if _uses_controlled_motors(controller_cls):
-        return controller_cls
-    if not hasattr(controller_cls, "_enable_impl"):
-        return controller_cls
-
-    def _precheck(self) -> None:
-        _soft_precheck_communication(self)
-
-    def _enable_impl(self, *, allow_motor_reset: bool = True) -> None:
-        grip = getattr(self, "_gripper_motor_id", None)
-        extra = list(getattr(self, "_station_offline_ids", None) or [])
-        _enable_present_motors(
-            self,
-            gripper_id=grip if grip is not None else None,
-            extra=extra,
-            allow_motor_reset=allow_motor_reset,
-        )
-
-    def _switch_mode_all(self, mode: int, *, label: str = "", max_retry: int = 3) -> bool:
-        grip = getattr(self, "_gripper_motor_id", None)
-        extra = list(getattr(self, "_station_offline_ids", None) or [])
-        drop_absent_motors(self, gripper_id=grip if grip is not None else None, extra=extra)
-        skip = _skip_motor_ids(self, extra)
-        ids = [m for m in _cfg_motor_ids(self) if m not in skip]
-        if not ids:
-            ids = _command_joint_ids(self, gripper_id=grip, extra=extra)
-        if not ids:
-            return False
-        return switch_motors_mode(self, ids, int(mode), max_retry=max_retry)
-
-    def is_enabled(self) -> bool:
-        return _station_is_enabled(self)
-
-    def enable(self, *, allow_motor_reset: bool = True) -> None:
-        value = str(getattr(getattr(self, "_state", None), "value", getattr(self, "_state", "")) or "").lower()
-        if value == "disconnected":
-            raise RuntimeError("enable 失败: 连接已关闭 (state=DISCONNECTED)。")
-        if value == "dead":
-            _lift_false_dead(self)
-            value = str(getattr(getattr(self, "_state", None), "value", getattr(self, "_state", "")) or "").lower()
-        if value == "dead":
-            raise RuntimeError("enable 被拒绝: 掉电/通信丢失锁定 (DEAD)。请先 recover(confirm=True)。")
-        if value in ("servoing", "moving", "grasping", "gravity_comp"):
-            raise RuntimeError(f"enable 被拒绝: 机械臂正忙 (state={value})。")
-        _enable_impl(self, allow_motor_reset=allow_motor_reset)
-        setter = getattr(self, "_set_state", None)
-        state = getattr(self, "_state", None)
-        idle = getattr(type(state), "IDLE", None) if state is not None else None
-        if callable(setter) and idle is not None:
-            try:
-                setter(idle)
-            except Exception:
-                pass
-
-    _orig_stream_link_ok = getattr(controller_cls, "_stream_link_ok", None)
-    _orig_servo_start = getattr(controller_cls, "servo_start", None)
-
-    def _stream_link_ok(self) -> bool:
-        def _orig() -> bool:
-            if callable(_orig_stream_link_ok):
-                return bool(_orig_stream_link_ok(self))
-            return False
-
-        return _station_stream_link_ok(self, _orig)
-
-    def servo_start(self, opts: Any = None) -> None:
-        grip = getattr(self, "_gripper_motor_id", None)
-        extra = list(getattr(self, "_station_offline_ids", None) or [])
-        live = _prepare_live_servo_session(
-            self,
-            gripper_id=grip if grip is not None else None,
-            extra=extra,
-        )
-        if callable(_orig_servo_start):
-            _orig_servo_start(self, opts)
-        if live:
-            self._servo_max_motor_id = _position_servo_slot_max(live, grip)
-            self._servo_mit_max_motor_id = int(max(live))
-
-    controller_cls._precheck_communication = _precheck
-    controller_cls._enable_impl = _enable_impl
-    controller_cls._switch_mode_all = _switch_mode_all
-    controller_cls.enable = enable
-    controller_cls.is_enabled = property(is_enabled)
-    controller_cls._stream_link_ok = _stream_link_ok
-    if callable(_orig_servo_start):
-        controller_cls.servo_start = servo_start
-    controller_cls._station_partial_axis = True
-    logger.info("已接管 SDK 使能：离线电机不再阻止在线轴")
-    return controller_cls
-
-
-def _with_soft_precheck(controller_cls: type) -> type:
-    """Keep the debug-board link when some motors (often the gripper) are missing.
-
-    Official ``enable()`` / ``_enable_impl`` / ``is_enabled`` iterate every
-    ``cfg.motor_ids``. Delivery kits omit axes; those IDs must not ``motor_reset``
-    the rest of the arm. Always wrap — not only when ``_precheck_communication``
-    exists — because ``servo_start`` still calls ``enable()`` → ``_enable_impl``.
-    """
-
-    if _uses_controlled_motors(controller_cls):
-        # Overlay skips gripper, but its joint ping still raises. Always
-        # replace _precheck_communication; leave overlay enable in place.
-        class SoftPrecheckController(controller_cls):  # type: ignore[misc,valid-type]
-            def _precheck_communication(self) -> None:  # type: ignore[override]
-                _soft_precheck_communication(self)
-
-        return SoftPrecheckController
-
-    class SoftPrecheckController(controller_cls):  # type: ignore[misc,valid-type]
-        def _precheck_communication(self) -> None:  # type: ignore[override]
-            _soft_precheck_communication(self)
-
-        @property
-        def is_enabled(self) -> bool:  # type: ignore[override]
-            return _station_is_enabled(self)
-
-        @is_enabled.setter
-        def is_enabled(self, value: bool) -> None:
-            vars(self)["is_enabled"] = bool(value)
-
-        def _enable_impl(self, *, allow_motor_reset: bool = True) -> None:  # type: ignore[override]
-            grip = getattr(self, "_gripper_motor_id", None)
-            extra = list(getattr(self, "_station_offline_ids", None) or [])
-            _enable_present_motors(
-                self,
-                gripper_id=grip if grip is not None else None,
-                extra=extra,
-                allow_motor_reset=allow_motor_reset,
-            )
-
-        def enable(self, *, allow_motor_reset: bool = True) -> None:  # type: ignore[override]
-            grip = getattr(self, "_gripper_motor_id", None)
-            extra = list(getattr(self, "_station_offline_ids", None) or [])
-            _enable_present_motors(
-                self,
-                gripper_id=grip if grip is not None else None,
-                extra=extra,
-                allow_motor_reset=allow_motor_reset,
-            )
-
-        def _switch_mode_all(self, mode: int, *, label: str = "", max_retry: int = 3) -> bool:  # type: ignore[override]
-            grip = getattr(self, "_gripper_motor_id", None)
-            extra = list(getattr(self, "_station_offline_ids", None) or [])
-            drop_absent_motors(self, gripper_id=grip if grip is not None else None, extra=extra)
-            skip = _skip_motor_ids(self, extra)
-            ids = [m for m in _cfg_motor_ids(self) if m not in skip]
-            if not ids:
-                ids = _command_joint_ids(self, gripper_id=grip, extra=extra)
-            if not ids:
-                return False
-            return switch_motors_mode(self, ids, int(mode), max_retry=max_retry)
-
-        def _stream_link_ok(self) -> bool:  # type: ignore[override]
-            def _orig() -> bool:
-                parent = getattr(super(SoftPrecheckController, self), "_stream_link_ok", None)
-                if callable(parent):
-                    return bool(parent())
-                return False
-
-            return _station_stream_link_ok(self, _orig)
-
-        def servo_start(self, opts: Any = None) -> None:  # type: ignore[override]
-            grip = getattr(self, "_gripper_motor_id", None)
-            extra = list(getattr(self, "_station_offline_ids", None) or [])
-            live = _prepare_live_servo_session(
-                self,
-                gripper_id=grip if grip is not None else None,
-                extra=extra,
-            )
-            super().servo_start(opts)
-            if live:
-                self._servo_max_motor_id = _position_servo_slot_max(live, grip)
-                self._servo_mit_max_motor_id = int(max(live))
-
-    SoftPrecheckController.__name__ = str(getattr(controller_cls, "__name__", "Controller"))
-    SoftPrecheckController.__qualname__ = SoftPrecheckController.__name__
-    return SoftPrecheckController
 
 
 def default_cfg_path(sdk_root: Path | None = None) -> Path:
@@ -1486,98 +290,10 @@ def default_cfg_path(sdk_root: Path | None = None) -> Path:
     return root / "fafu_robot_python" / "robot.cfg"
 
 
-def _is_ascii_path(path: str | Path) -> bool:
-    try:
-        str(path).encode("ascii")
-    except UnicodeEncodeError:
-        return False
-    return True
-
-
-def _windows_short_path(path: str) -> str:
-    if os.name != "nt":
-        return path
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        get_short = ctypes.windll.kernel32.GetShortPathNameW
-        get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-        get_short.restype = wintypes.DWORD
-        n = int(get_short(path, None, 0) or 0)
-        if n <= 0:
-            return path
-        buf = ctypes.create_unicode_buffer(n)
-        if int(get_short(path, buf, n) or 0) <= 0:
-            return path
-        return buf.value or path
-    except Exception:
-        return path
-
-
-def _ascii_cache_dir() -> Path:
-    last_err: OSError | None = None
-    xdg = (os.environ.get("XDG_CACHE_HOME") or "").strip()
-    home_cache = ""
-    try:
-        home_cache = str(Path.home() / ".cache")
-    except OSError:
-        home_cache = ""
-    candidates = [
-        os.environ.get("LOCALAPPDATA") or "",
-        os.environ.get("TEMP") or "",
-        os.environ.get("TMP") or "",
-        xdg,
-        home_cache if os.name != "nt" else "",
-        r"C:\Windows\Temp" if os.name == "nt" else "",
-        r"C:\FAFUArmStation" if os.name == "nt" else "",
-        "/tmp" if os.name != "nt" else "",
-    ]
-    for raw in candidates:
-        if not (raw and _is_ascii_path(raw)):
-            continue
-        dest = Path(raw) / "FAFUArmStation" / "native"
-        try:
-            dest.mkdir(parents=True, exist_ok=True)
-            return dest
-        except OSError as exc:
-            last_err = exc
-    raise OSError("找不到可写的 ASCII 目录，无法给官方 fafu_motor 准备 robot.cfg") from last_err
-
-
 def native_openable_path(path: str | Path) -> str:
-    """Path that MSVC ``ifstream`` / ``fopen`` can open on Windows.
-
-    Official ``RobotConfig::load`` uses a narrow ``ifstream``. Python 3 passes
-    UTF-8, which does not match the ANSI code page, so a repo under
-    ``FAFU站控`` fails with 「无法打开配置文件」 even though the file exists.
-    8.3 short names are often missing; copy to an ASCII cache when needed.
-    """
+    """原生配置接口 v2 直接接受 UTF-8 路径，不同目录的同名文件不能互用。"""
     raw = str(path or "").strip()
-    if not raw or raw.startswith("sim:"):
-        return raw
-    src = Path(raw).expanduser()
-    try:
-        src = src.resolve()
-    except OSError:
-        src = src.absolute()
-    text = str(src)
-    if _is_ascii_path(text):
-        return text
-    short = _windows_short_path(text)
-    if short and _is_ascii_path(short) and Path(short).exists():
-        return short
-    if not src.is_file():
-        return text
-    dest = _ascii_cache_dir() / (src.name or "robot.cfg")
-    try:
-        need = (not dest.is_file()) or dest.stat().st_mtime < src.stat().st_mtime or dest.stat().st_size != src.stat().st_size
-    except OSError:
-        need = True
-    if need:
-        shutil.copy2(src, dest)
-    logger.info("官方 fafu_motor 无法打开非 ASCII 配置路径，已改用 %s", dest)
-    return str(dest)
+    return raw if not raw or raw.startswith("sim:") else str(Path(raw).expanduser().resolve())
 
 
 def default_urdf_path(sdk_root: Path | None = None) -> Path | None:
@@ -1667,25 +383,26 @@ class FafuArm(ArmAdapter):
         required: bool = True,
         controller_cls: Any | None = None,
     ) -> None:
-        self.n = int(n)
-        self.default_speed = float(default_speed)
-        self.has_gripper = bool(has_gripper)
-        self.allow_motion = bool(allow_motion)
-        self.gripper_id = int(gripper_id)
-        self.required = bool(required)
+        self.n = integer(n, "关节数", lo=6, hi=6)
+        self.default_speed = number(default_speed, "默认速度", lo=0.01, hi=180)
+        self.has_gripper = boolean(has_gripper, "has_gripper")
+        self.allow_motion = boolean(allow_motion, "allow_motion")
+        self.gripper_id = integer(gripper_id, "夹爪电机 ID", lo=7, hi=7)
+        self.required = boolean(required, "required")
         self._sdk_arg = sdk
         self._cfg_arg = (cfg_path or "").strip()
         self.port = (port or "").strip()
         self._controller_cls = controller_cls
         self.backend = "sim" if (controller_cls is not None and allow_motion) else "fafu"
         self._sdk_root: Path | None = None
+        self._sdk_info: dict = {}
         self._robot: Any = None
         self._lock = threading.Lock()
+        self._readers_idle = threading.Condition(self._lock)
+        self._readers = 0
         self._link_error = ""
         self._servoing = False
         self._ctrl_mode = "Position"
-        self._grip_open = True
-        self._gripper_deg = float(DEFAULT_GRIPPER_LIMITS[1])
         self._target_deg = [0.0] * self.n
         self._hold_latched = False
         self._brake_latched = False
@@ -1693,56 +410,57 @@ class FafuArm(ArmAdapter):
         self._power_off_latched = False
         self._connection_enable_pending = False
         self._user_enabled = False
-        self._enabled_lost_since: float | None = None
-        self._position_loss_noted = False
-        self._enable_retry_mono = 0.0
         self._power_off_requested = False
         self._dyn_ready = False
         self._writer_err = ""
-        self._grav_stop = threading.Event()
-        self._grav_th: threading.Thread | None = None
-        self._grav_err = ""
+        self._torque = TorqueSession()
         # Native servo_start/servo_j/servo_end must share one OS thread (SDK BusyError
         # otherwise). The 100 Hz MotionCore.servo() tick is that thread.
         self._servo_intent = False
         self._stream_q_rad: list[float] | None = None
         self._servo_cmd_rad: list[float] | None = None
-        self._teleop_deg_s = max(LIVE_TELEOP_MIN_DEG_S, float(self.default_speed) or 40.0)
+        self._teleop_deg_s = min(LIVE_TELEOP_MAX_DEG_S, self.default_speed)
         self._servo_dt = 1.0 / LIVE_SERVO_RATE_HZ
         self._freeze_needed = False
         self._servo_idle = threading.Event()
         self._servo_idle.set()
-        self._pending_grip: tuple[str, Any] | None = None
+        self._grip = GripAction()
         self._gripper_effort = DEFAULT_GRIPPER_EFFORT
-        self._writer_busy = False
+        self._servo_writer = threading.Lock()
         self._servo_opts: Any = None
-        self._servo_opts_ready = False
         self._parked = False
         self._home_path: list[list[float]] = []
-        self._rec: TrajectoryWriter | None = None
-        self._rec_teach = ""
-        self._rec_prev_q: list[float] | None = None
-        self._rec_prev_mono = 0.0
-        self._grip_cmd_deg = float(self._gripper_deg)
-        self._replay_frames: list[dict[str, Any]] = []
-        self._replay_t0: float | None = None
-        self._replay_rate = 1.0
-        self._replay_settle_left = 0.0
-        self._replay_drive_gripper = False
-        self._rec_entered_float = False
+        self._rec: Recording | None = None
+        self._rec_teach = self._rec_error = ""
+        self._rec_recovery = None
+        self._rec_channel = ""
+        self._interruption = {}
+        self._stop_window = StableWindow()
+        self._joint_serial = 0
+        self._joint_action = JointAction()
+        self._path_seconds = 0.0
+        self._joint_sent_at = None
+        self._replay_result = {}
+        self._access = WriteAccess()
+        self._brake_lock = threading.Lock()
+        self._close_lock = threading.RLock()
+        self._close_th = None
+        self._closing_error = ""
+        self._brake_serial_done = 0
+        self._brake_th: threading.Thread | None = None
+        self._stop_serial = 0
+        self._brake_error = ""
+        self._brake_state_lock = threading.RLock()
+        self._mode_results = {}
+        self._session_id = 0
+        self._replay: Replay | None = None
         self._traj_name = ""
-        self._grav_urdf_name = ""
-        self._grav_masses: tuple[float, ...] | None = None
-        self._grav_coms: tuple[tuple[float, float, float], ...] | None = None
-        self._grav_joints: tuple[tuple[tuple[float, float, float], tuple[float, float, float]], ...] | None = None
-        self._load_grav_urdf()
+        self._model_lock = threading.RLock()
         self._stream_rx_mono = 0.0
         self._q_fb_err = ""
         self._full_joint_ids: list[int] = list(range(1, self.n + 1))
         self._offline_ids: list[int] = []
-        self._reprobe_stop = threading.Event()
-        self._reprobe_th: threading.Thread | None = None
-        self.limits = [DEFAULT_LIMITS[i] if i < len(DEFAULT_LIMITS) else (-180.0, 180.0) for i in range(self.n)]
+        configured = DEFAULT_LIMITS
         self.gripper_limits = DEFAULT_GRIPPER_LIMITS
         cfg_file = self._cfg_arg or ""
         if not cfg_file:
@@ -1751,9 +469,15 @@ class FafuArm(ArmAdapter):
             except FileNotFoundError:
                 cfg_file = ""
         if cfg_file:
-            self.limits, self.gripper_limits = load_cfg_limits(cfg_file, self.n)
+            configured, self.gripper_limits = load_cfg_limits(cfg_file, self.n)
             self._gripper_effort = load_gripper_effort(cfg_file)
-        self._last = ArmSnap(
+        self._gripper_effort_limit = self._gripper_effort
+        self._configured_limits = joint_limits(configured)
+        self._binding = ModelBinding.initial(self._configured_limits)
+        self._last = self._offline_snapshot()
+
+    def _offline_snapshot(self):
+        return ArmSnap(
             online=False,
             backend=self.backend,
             enabled=False,
@@ -1761,91 +485,95 @@ class FafuArm(ArmAdapter):
             q_deg=[0.0] * self.n,
             target_deg=[0.0] * self.n,
             ok=[False] * self.n,
-            gripper_open=True,
+            gripper_open=None,
             has_gripper=self.has_gripper,
             moving=False,
             ctrl_mode=self._ctrl_mode,
             limits=[list(p) for p in self.limits],
             gripper_limits=list(self.gripper_limits),
-            gripper_deg=self._gripper_deg,
-            gripper_effort=self._gripper_effort,
+            gripper_deg=None,
+            gripper_effort=self._gripper_effort, gripper_effort_limit=self._gripper_effort_limit,
         )
 
     def _is_fake(self) -> bool:
-        robot = self._robot
-        return robot is not None and bool(getattr(robot, "sim_teach", False))
+        device = self._robot
+        return state_flag(device, "sim_teach") is True and not native_feedback(device)
 
     def _use_sdk_float(self) -> bool:
-        """Real gravity/impedance loops. Fake keeps slider teach."""
-        robot = self._robot
-        return (
-            self.allow_motion
-            and robot is not None
-            and not bool(getattr(robot, "sim_teach", False))
-            and callable(getattr(robot, "start_gravity_compensation", None))
-        )
+        """只有显式支持滑条示教的内存控制器可以不启动补偿线程。"""
+        return self.allow_motion and self._robot is not None and not self._is_fake()
 
-    def _station_grav_ok(self) -> bool:
-        """Station ``G(q)`` + MIT torque send, no pinocchio."""
-        robot = self._robot
-        if robot is None or not self.allow_motion or self.n != 6:
-            return False
-        if bool(getattr(robot, "sim_teach", False)):
-            return False
-        return callable(getattr(robot, "apply_compensation_torque", None))
+    def _float_modes_reason(self, samples) -> str:
+        device = self._robot
+        if device is None or not self.allow_motion:
+            return "设备未连接或只读"
+        if self._model_error or self._model is None:
+            return self._model_error or "没有有效的动力学模型"
+        at = control_now()
+        for mid in range(1, 7):
+            axis = samples[mid]
+            problem = axis.reason or axis.age_problem(at) or axis.limit_error
+            if problem or axis.fault:
+                return f"J{mid} {problem or f'故障 {axis.fault}'}"
+        if self._is_fake():
+            return "" if callable(getattr(device, "teleport", None)) else "缺少模拟示教接口"
+        if (not callable(getattr(device, "apply_compensation_torque", None))
+                or (self._dyn_ready and not callable(getattr(device, "compute_compensation_torque", None)))):
+            return "力矩环未加载"
+        try:
+            require_mit_backend(device)
+        except (ValueError, RuntimeError) as exc:
+            return str(exc)
+        return ""
 
-    def _float_modes_available(self) -> bool:
-        """Gravity / Gra+Fri / Impedance: sim teach, pinocchio SDK, or station G(q)."""
-        if self._use_sdk_float():
-            robot = self._robot
-            if robot is not None and not self._arm_joints_complete(robot):
-                return False
-            return bool(self._dyn_ready or self._station_grav_ok())
-        return bool(self._is_fake() or self.backend == "sim")
+    @property
+    def activity(self) -> ArmActivity:
+        return ArmActivity(attached=self._robot is not None, mode=self._ctrl_mode,
+                           stopping=self._interruption.get("status") == "stopping",
+                           recording=self._rec is not None,
+                           manual_stream=bool(self._servoing and not self._parked and not self.is_homing))
 
-    def _float_modes_reason(self) -> str:
-        if self._float_modes_available():
-            return ""
-        robot = self._robot
-        if robot is not None and self._use_sdk_float() and not self._arm_joints_complete(robot):
-            missing = self._missing_arm_joint_ids(robot)
-            return f"J1–J6 必须全部在线才能重力补偿（缺 {missing}）"
-        if self._use_sdk_float() or (self.allow_motion and self._robot is not None):
-            return "真机力矩环未加载"
-        return "需 pinocchio"
+    def float_writer_active(self) -> bool:
+        return self._float_writer_active()
 
     def _float_writer_active(self) -> bool:
-        th = self._grav_th
-        if th is not None and th.is_alive():
-            return True
-        robot = self._robot
-        if robot is None:
-            return False
-        flag = getattr(type(robot), "is_gravity_compensating", None)
-        if not isinstance(flag, property):
-            return False
-        try:
-            return bool(flag.__get__(robot, type(robot)))
-        except Exception:
-            return False
+        return self._torque.active
+
+    def _writer_conflict(self) -> str | None:
+        if self._robot is None or not self.allow_motion:
+            return None
+        return writer_problem(self._robot, servo_owned=self._servoing)
 
     def refuse_motion(self, *, allow_disabled: bool = False) -> str | None:
+        if self._brake_latched or self._access.latched:
+            return "急停锁存中"
+        if self._access.closing:
+            return "旧设备尚未完成释放"
         if self._robot is None:
             if self._link_error:
                 return f"机械臂未连接（{self._link_error}）"
             return "机械臂未连接"
         if not self.allow_motion:
             return "真臂当前只读（arm_allow_motion=false），不会下发运动或使能"
+        if self._interruption.get("status") == "unknown" and not allow_disabled:
+            return self._interruption.get("reason") or "停止未确认"
+        if self._writer_err and not allow_disabled:
+            return self._writer_err
         if self._connection_enable_pending and not allow_disabled:
             return ENABLE_UNCONFIRMED
         if self._power_off_latched and not allow_disabled:
             return "机械臂已去使能，请先使能"
-        return None
+        return None if allow_disabled else self._writer_conflict()
 
     def refuse_power_change(self) -> str | None:
         return self.refuse_motion(allow_disabled=True)
 
     def start(self) -> None:
+        # 打开过程中可能回调 stop 清理半初始化的 SDK，使用可重入的生命周期锁。
+        with self._close_lock:
+            self._open_controller()
+
+    def _open_controller(self) -> None:
         if self._robot is not None:
             return
         robot = None
@@ -1864,11 +592,18 @@ class FafuArm(ArmAdapter):
                     )
                 self._sdk_root = resolve_sdk_root(self._sdk_arg)
                 _pm, controller_cls = import_fafu_sdk(self._sdk_root)
+                self._sdk_info = sdk_identity(_pm)
                 cfg_path = self._cfg_arg or str(default_cfg_path(self._sdk_root))
                 sim = False
             if cfg_path and not str(cfg_path).startswith("sim:"):
-                self.limits, self.gripper_limits = load_cfg_limits(cfg_path, self.n)
-                self._gripper_effort = load_gripper_effort(cfg_path)
+                configured, self.gripper_limits = load_cfg_limits(cfg_path, self.n)
+                self._configured_limits = joint_limits(configured)
+                if self._model is not None:
+                    self._install_model(self._model)
+                else:
+                    self._binding = ModelBinding.initial(self._configured_limits)
+                self._gripper_effort_limit = load_gripper_effort(cfg_path)
+            self._gripper_effort = self._gripper_effort_limit
             native_cfg = native_openable_path(cfg_path) if not sim else cfg_path
             kwargs: dict[str, Any] = {
                 "cfg_path": native_cfg,
@@ -1889,58 +624,51 @@ class FafuArm(ArmAdapter):
                 native_cfg if native_cfg != cfg_path else cfg_path,
                 self.port or "cfg/auto",
             )
-            robot = _with_soft_precheck(controller_cls)(**kwargs)
-            _force_silent_gripper_offline(robot)
-            _install_gripper_offline_gate(type(robot))
-            joints = [int(m) for m in list(getattr(robot, "joint_motor_ids", []) or [])]
-            self._full_joint_ids = joints[: self.n] or list(range(1, self.n + 1))
-            primed: dict[int, Any] = {}
-            if not _cached_joint_present(robot):
-                primed = _prime_joint_states(
-                    robot, list(self._full_joint_ids), timeout_s=0.3, rounds=2
-                )
-            if primed:
-                logger.info("连接后补探测到电机 %s", sorted(primed))
-            missing = drop_absent_motors(
-                robot, gripper_id=self.gripper_id, extra=self._offline_ids
-            )
-            if self.has_gripper and not bool(getattr(robot, "_gripper_online", True)):
-                gid = int(self.gripper_id)
-                if gid not in missing:
-                    missing = list(missing) + [gid]
-                    try:
-                        robot._missing_motors = list(missing)
-                    except Exception:
-                        pass
+            # 控制器的 enable / servo / 模式切换绝不能被运行时替换。
+            robot = controller_cls(**kwargs)
+            sim = sim and not native_feedback(robot)
+            joints = list(robot.joint_motor_ids)
+            if joints != list(range(1, 7)):
+                raise ValueError(f"站控需要原始 J1–J6 顺序，实际 {joints}")
+            self._full_joint_ids = joints
+            first = self._samples(robot)
+            missing = [mid for mid, sample in first.items() if sample.reason or sample.fault]
             if missing:
-                logger.warning("已连接调试板，但电机 %s 未启动；在线轴仍可控制", missing)
-            # Overlay still has official enable(). Bind the station proxy so
-            # servo_start cannot motor_reset the whole arm for a dead gripper.
-            _bind_partial_axis_enable(robot, self.gripper_id)
-            _bind_stream_link_ok(robot)
-            # Always poll the configured joints so a late-waking axis can appear.
-            # Do not shrink the poll set to the first IDs that answered.
-            poll_ids = list(self._full_joint_ids)
-            if poll_ids and getattr(robot, "_ht", None) is not None:
-                _restart_live_polling(robot, poll_ids)
+                logger.warning("当前反馈不完整 %s，保留电机配置和轮询，阻止依赖缺失轴的动作", missing)
             self._apply_limits_from_robot(robot)
-            self._setup_dynamics(robot, sim=sim)
+            self._dyn_ready = self._setup_dynamics(robot, self._binding, sim=sim)
             with self._lock:
+                self._access.attach(robot)
+                if hasattr(type(robot), "_commit"):
+                    robot._write_access = self._access
                 self._robot = robot
+                self._servo_opts = None
+                self._session_id += 1
+                self._grip.reset()
+                self._joint_action = JointAction()
+                self._joint_sent_at = None
+                self._path_seconds = 0.
+                self._replay_result = {}
+                self._mode_results = {}
+                self._ctrl_mode = "Position"
+                self._target_deg = [0.] * self.n
+                self._last = self._offline_snapshot()
+                self._writer_err = self._torque.error = ""
+                self._stop_window.reset()
+                self._traj_name = self._rec_error = self._rec_teach = self._rec_channel = ""
+                if sim or self._interruption.get("status") not in ("unknown", "stopping"):
+                    self._interruption = {}
+                else:
+                    self._interruption.update(status="unknown", reason="前一连接停止未确认，请先核查设备状态")
                 self._link_error = ""
                 self._hold_latched = False
-                self._brake_latched = False
+                self._brake_latched = self._access.latched
                 self._brake_applied = False
                 self._power_off_latched = False
-                self._connection_enable_pending = False
+                self._connection_enable_pending = not sim
                 self._set_user_enabled(False)
-                self._enable_retry_mono = 0.0
                 self._power_off_requested = False
                 self._offline_ids = list(missing)
-            reprobe_ids = list(self._full_joint_ids)
-            if self.has_gripper and int(self.gripper_id) not in reprobe_ids:
-                reprobe_ids.append(int(self.gripper_id))
-            self._start_reprobe(robot, reprobe_ids)
             self._make_servo_opts()
             logger.info(
                 "FAFU 臂%s已开 state=%s joints=%s enabled=%s allow_motion=%s dyn=%s",
@@ -1952,14 +680,18 @@ class FafuArm(ArmAdapter):
                 self._dyn_ready,
             )
         except Exception as exc:
-            self._stop_reprobe()
-            with self._lock:
-                self._robot = None
-                self._link_error = str(exc)
+            self._link_error = str(exc)
             if robot is not None:
                 try:
-                    robot.close_connection(joint_release="preserve", gripper_release="stop")
-                except Exception:
+                    if robot is self._robot:
+                        self.stop()
+                    else:
+                        if robot.close_connection(joint_release="preserve", gripper_release="preserve") is False:
+                            raise RuntimeError("SDK 拒绝释放未初始化的连接")
+                except Exception as close_error:
+                    self._link_error += f"，释放失败 {close_error}"
+                    self._robot = robot
+                    self._access.retire()
                     logger.exception("释放未完成初始化的连接失败")
             logger.error("FAFU 臂连接失败（未使能、未下发运动）: %s", exc)
             if self.required:
@@ -1972,317 +704,258 @@ class FafuArm(ArmAdapter):
             self._set_user_enabled(False)
             self._power_off_requested = False
             self._servo_intent = False
-            self._pending_grip = None
+            self._grip.revoke()
 
     def _apply_limits_from_robot(self, robot: Any) -> None:
-        ids = list(getattr(robot, "joint_motor_ids", []))[: self.n]
-        if not ids or not hasattr(robot, "get_limit"):
+        if native_feedback(robot):
+            if list(robot.joint_motor_ids) != list(range(1, 7)) or self.n != 6:
+                raise ValueError("站控要求配置中的六轴顺序为 J1–J6")
+            if self.has_gripper and self.gripper_id != 7:
+                raise ValueError("当前站控模型的独立夹爪必须配置为 M7")
+            if self.has_gripper and robot.cfg.gripper_max_torque_raw != self._gripper_effort_limit:
+                raise ValueError("站控与 SDK 读取的 M7 力矩配置不一致")
+            for i in range(1, 8 if self.has_gripper else 7):
+                measured = bounds(robot.get_limit(i, is_radians=False), f"M{i} 软限位")
+                expected = self.gripper_limits if i == 7 else self._configured_limits[i-1]
+                if any(abs(a - b) > 1e-6 for a, b in zip(measured, expected)):
+                    raise ValueError(f"M{i} 站控与 SDK 限位不一致")
             return
-        for i, mid in enumerate(ids):
-            try:
-                lim = robot.get_limit(int(mid), is_radians=True)
-            except Exception:
-                continue
-            if not lim:
-                continue
-            self.limits[i] = (math.degrees(float(lim[0])), math.degrees(float(lim[1])))
+        if getattr(robot, "sim_teach", False):
+            # 关节模型只约束 J1–J6。M7 保留模拟控制器自己的标定端点。
+            if self.has_gripper:
+                self.gripper_limits = bounds(robot.get_limit(self.gripper_id, is_radians=False), "模拟夹爪范围")
+            return
+        raise ValueError("控制器缺少可核对的关节限位或模拟设备标记")
+
+    def _verify_motor_models(self, robot: Any) -> None:
+        if len(self._sdk_joint_ids(robot)) != 6 or self.n != 6:
+            raise ValueError("力矩输出需要完整六轴")
+        configured = robot.cfg.motor_types
+        expected = dict(enumerate(FAFU_JOINT_MOTOR_MODELS, 1))
         if self.has_gripper:
-            try:
-                lim = robot.get_limit(int(self.gripper_id), is_radians=True)
-            except Exception:
-                lim = None
-            if lim:
-                self.gripper_limits = (math.degrees(float(lim[0])), math.degrees(float(lim[1])))
+            expected[7] = "M4438_30"
+        for mid, model in expected.items():
+            if configured.get(mid) != model:
+                raise ValueError(f"M{mid} 型号 {configured.get(mid)!r} 与站控表 {model} 不一致")
 
-    def _prepare_torque_send(self, robot: Any) -> None:
-        """Nm→raw tables for MIT feed-forward. Does not load pinocchio."""
-        ids = self._sdk_joint_ids(robot)
-        if not ids or self.n != len(FAFU_JOINT_MOTOR_MODELS):
-            return
-        orig = list(self._full_joint_ids) or list(range(1, self.n + 1))
-        models_all = list(FAFU_JOINT_MOTOR_MODELS)
-        lim_all = list(FAFU_TAU_LIMIT_NM)
-        model_by = {int(orig[i]): models_all[i] for i in range(min(len(orig), len(models_all)))}
-        lim_by = {int(orig[i]): float(lim_all[i]) for i in range(min(len(orig), len(lim_all)))}
-        models = [model_by.get(int(mid), models_all[0]) for mid in ids]
-        limits = [lim_by.get(int(mid), 15.0) for mid in ids]
-        try:
-            current = getattr(robot, "_dyn_motor_models", None)
-            if not current or len(list(current)) != len(ids):
-                robot._dyn_motor_models = models
-        except Exception:
-            logger.warning("无法写入 motor_models，重力力矩可能未按电机系数换算")
-        setter = getattr(robot, "set_torque_scale", None)
-        if callable(setter):
-            try:
-                setter(1.0)
-            except Exception:
-                logger.warning("set_torque_scale 失败，沿用控制器默认增益")
-        try:
-            current_lim = getattr(robot, "_dyn_tau_limit", None)
-            if current_lim is None or len(list(current_lim)) != len(ids):
-                robot._dyn_tau_limit = limits
-        except Exception:
-            pass
+    @property
+    def _model(self):
+        return self._binding.model
 
-    def _load_grav_urdf(self, name: str | None = None) -> str | None:
-        try:
-            dyn = load_selected_dynamics(name)
-        except (FileNotFoundError, ValueError, OSError) as exc:
-            if name:
-                return str(exc)
-            self._grav_urdf_name = selected_urdf_name()
-            self._grav_masses = None
-            self._grav_coms = None
-            self._grav_joints = None
-            return None
-        if dyn is None:
-            self._grav_urdf_name = ""
-            self._grav_masses = None
-            self._grav_coms = None
-            self._grav_joints = None
-            return None
-        self._grav_urdf_name = dyn.name
-        self._grav_masses = dyn.masses
-        self._grav_coms = dyn.coms
-        self._grav_joints = dyn.joints
-        return None
+    @property
+    def _model_error(self):
+        return self._binding.error
 
-    def _gravity_urdf_path(self) -> Path | None:
-        if self._grav_urdf_name:
-            try:
-                return resolve_gravity_urdf(self._grav_urdf_name)
-            except FileNotFoundError:
-                pass
-        return default_urdf_path(self._sdk_root)
+    @property
+    def _grav_masses(self):
+        model = self._binding.model
+        return model.masses if model else None
 
-    def _urdf_snap(self) -> dict[str, Any]:
-        return {
-            "urdf": self._grav_urdf_name,
-            "urdf_files": list_gravity_urdfs(),
-        }
+    @property
+    def limits(self):
+        return self._binding.limits
 
-    def set_grav_urdf(self, name: str) -> str | None:
-        raw = (name or "").strip()
-        if not raw:
+    def _install_model(self, model: UrdfDynamics) -> None:
+        self._binding = ModelBinding.prepare(model, self._configured_limits)
+
+    @guarded_command(model_update=True)
+    def set_grav_urdf(self, name: str, *, expected_sha256=None) -> str | None:
+        if not name or not name.strip():
             return "请选择 URDF 文件"
+        if not self._model_lock.acquire(blocking=False):
+            return "正在切换模型"
         try:
-            path = resolve_gravity_urdf(raw)
-        except FileNotFoundError as exc:
+            return self._replace_model(name.strip(), expected_sha256)
+        finally:
+            self._model_lock.release()
+
+    def _replace_model(self, name: str, expected_sha256) -> str | None:
+        conflict = self._writer_conflict()
+        if conflict:
+            return conflict
+        if self._rec is not None or self.has_motion_target() or self._interruption.get("status") == "stopping":
+            return "请先结束录制、回放和手动操作，等待动作确认"
+        if self._parked and self._servo_intent:
+            err = self._end_stream()
+            if err:
+                return err
+        try:
+            model = load_selected_dynamics(name, expected_sha256=expected_sha256)
+        except (ValueError, OSError) as exc:
             return str(exc)
-        err = self._load_grav_urdf(path.name)
-        if err:
-            return err
-        persist_selected_urdf(path.name)
+        if model is None:
+            return "找不到所选模型"
         robot = self._robot
-        if robot is not None:
-            self._setup_dynamics(robot, sim=self._is_fake())
-        if self._use_sdk_float() and (
-            self._float_writer_active() or self._ctrl_mode in FLOAT_MODES
-        ):
-            friction = self._ctrl_mode != "Gravity"
-            impedance = self._ctrl_mode == "Impedance"
-            if not self._stop_gravity(join=True):
-                return "URDF 已记下，但当前重力环未退出；下次进入时生效"
-            return self._start_gravity_loop(friction=friction, impedance=impedance)
+        try:
+            candidate = ModelBinding.prepare(model, self._configured_limits)
+            if self._user_enabled and (native_feedback(robot) or self._is_fake()):
+                checked_degrees(self._measured_deg(), candidate.limits, "新模型下当前姿态")
+        except (ValueError, OSError) as exc:
+            return str(exc)
+        restart = self._use_sdk_float() and self._float_writer_active()
+        if restart:
+            err = self._ready_for_torque(robot, self._active_modes(robot))
+            if err:
+                return err
+        # 先让旧写者退出，再替换它能访问的数据，包括 SDK 内的模型与计算缓冲区。
+        if not self._stop_gravity(join=True) or not self._wait_servo_idle(1.0):
+            return "控制线程尚未退出，保留原模型"
+        if robot is not self._robot or self._brake_latched:
+            return "连接或急停状态变化，取消模型更新"
+        if restart and native_feedback(robot):
+            # 力矩线程停止不代表设备已退出 MIT。沿用正常的位置环交接路径。
+            error = self._reenter_position()
+            if error:
+                self._fail_writer(f"模型更新前位置模式未确认 {error}")
+                return self._writer_err or error
+        update = getattr(robot, "model_update", None)
+        try:
+            with update() if callable(update) else nullcontext():
+                ready = self._setup_dynamics(robot, candidate, sim=self._is_fake())
+                self._access.check(robot)
+                if robot is not self._robot or self._brake_latched:
+                    raise RuntimeError("连接或急停状态变化")
+                persist_selected_urdf(model.name, expected_sha256=model.sha256)
+            # 保存和 SDK 准备都成功之后再发布，轮询仍可读取上一份完整配置。
+            with self._lock:
+                self._binding = candidate
+                self._dyn_ready = ready
+        except Exception as exc:
+            if restart:
+                self._torque.error = f"模型更新失败，重力环已退出 {exc}"
+                self._fail_writer(self._torque.error)
+            return f"更新失败，未切换模型 {exc}"
+        if restart:
+            err = self._start_torque(self._ctrl_mode, restarting=not native_feedback(robot))
+            if err:
+                self._torque.error = f"已加载 {model.name}，补偿重启失败 {err}"
+                self._fail_writer(self._torque.error)
+                return self._torque.error
         return None
 
-    def _teach_friction_arg(self, robot: Any) -> Any:
-        """Same Fc/Fv as SDK ``test_fafu_motion_interactive`` teach."""
-        try:
-            import numpy as np
-
-            mod = sys.modules.get(type(robot).__module__)
-            cls = getattr(mod, "FrictionParams", None) if mod is not None else None
-            if cls is None:
-                return None
-            return cls(
-                fc=np.array(FRICTION_FC, dtype=float),
-                fv=np.array(FRICTION_FV, dtype=float),
-                vel_threshold=FRICTION_VEL_EPS,
-            )
-        except Exception:
+    def _teach_friction_arg(self, robot: Any):
+        if not native_feedback(robot):
             return None
+        import numpy as np
+        from fafu_robot_controller import FrictionParams
 
-    def _setup_dynamics(self, robot: Any, *, sim: bool) -> None:
-        self._dyn_ready = False
-        if not sim:
-            self._prepare_torque_send(robot)
-        setup = getattr(robot, "setup_dynamics", None)
-        if not callable(setup):
-            self._dyn_ready = bool(sim)
-            return
-        try:
-            kwargs: dict[str, Any] = {}
-            urdf = self._gravity_urdf_path()
-            if urdf is not None:
-                kwargs["urdf_path"] = str(urdf)
-            if not sim and self.n == len(FAFU_JOINT_MOTOR_MODELS):
-                kwargs["motor_models"] = list(FAFU_JOINT_MOTOR_MODELS)
-                kwargs["tau_limit"] = list(FAFU_TAU_LIMIT_NM)
-                kwargs["torque_scale"] = 1.0
-            friction = self._teach_friction_arg(robot)
-            if friction is not None:
-                kwargs["friction"] = friction
-            setup(**kwargs)
-            if friction is not None:
-                try:
-                    robot._friction_params = friction
-                except Exception:
-                    pass
-            self._dyn_ready = True
-        except Exception as exc:
-            self._dyn_ready = bool(sim)
-            logger.warning(
-                "setup_dynamics 失败（笛卡尔走站控 IK；重力改用站控 G(q)+MIT）: %s",
-                exc,
-            )
+        return FrictionParams(fc=np.array(FRICTION_FC), fv=np.array(FRICTION_FV),
+                              vel_threshold=FRICTION_VEL_EPS)
 
-    def _stop_reprobe(self) -> None:
-        stop = getattr(self, "_reprobe_stop", None)
-        if stop is not None:
-            stop.set()
-        th = getattr(self, "_reprobe_th", None)
-        self._reprobe_th = None
-        if th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=0.4)
+    def _setup_dynamics(self, robot: Any, binding: ModelBinding, *, sim: bool) -> bool:
+        if binding.error or binding.model is None:
+            raise ValueError(binding.error or "没有有效的 URDF")
+        model = binding.model
+        if native_feedback(robot):
+            self._verify_motor_models(robot)
+            common = dict(urdf_path=str(model.path), expected_sha256=model.sha256,
+                          motor_models=list(FAFU_JOINT_MOTOR_MODELS),
+                          tau_limit=list(FAFU_TAU_LIMIT_NM), torque_scale=1.)
+            if robot.pinocchio_available:
+                robot.setup_dynamics(**common, friction=self._teach_friction_arg(robot),
+                                     eef_frame=model.end_frame)
+            else:
+                robot.setup_station_model(**common)
+                logger.info("使用站控 URDF 运算 %s", model.name)
+            effective = joint_limits([(math.degrees(lo), math.degrees(hi)) for lo, hi in robot.joint_limits_rad])
+            if (robot.model_sha256 != model.sha256
+                    or any(abs(a-b) > 1e-7 for pair in zip(effective, binding.limits) for a, b in zip(*pair))):
+                raise ValueError("SDK 与站控的模型或有效限位不一致")
+            return bool(robot.pinocchio_available)
+        if sim:
+            robot.setup_dynamics(urdf_path=str(model.path), model=model, limits_deg=binding.limits,
+                                 gripper_effort_limit=self._gripper_effort_limit)
+            return True
+        raise RuntimeError("控制器缺少可核对的动力学配置接口")
 
-    def _start_reprobe(self, robot: Any, ids: list[int]) -> None:
-        """Keep pinging silent joints after Connect so a waking bus can fill the table."""
-        self._stop_reprobe()
-        if self._is_fake() or getattr(robot, "_ht", None) is None or not ids:
-            return
-        self._reprobe_stop = threading.Event()
-        stop = self._reprobe_stop
+    @staticmethod
+    def _thread_exited(thread, timeout):
+        if thread is not None and thread.is_alive():
+            if thread is threading.current_thread():
+                return False
+            thread.join(timeout=timeout)
+            return not thread.is_alive()
+        return True
 
-        def _loop() -> None:
-            while not stop.wait(0.75):
-                if self._robot is not robot:
-                    return
-                if not _hardware_link_up(robot):
-                    return
-                self._restore_gripper_online_if_answering(robot)
-                ht = getattr(robot, "_ht", None)
-                if ht is None or not hasattr(ht, "get_cached_state"):
-                    return
-                missing = []
-                for mid in ids:
-                    try:
-                        st = ht.get_cached_state(int(mid))
-                    except Exception:
-                        st = None
-                    if st is None:
-                        missing.append(int(mid))
-                if not missing:
-                    _mark_bus_rx(robot)
-                    continue
-                got = _prime_joint_states(robot, missing, timeout_s=0.35, rounds=1)
-                if not got:
-                    continue
-                still = [m for m in (getattr(robot, "_missing_motors", None) or []) if int(m) not in got]
-                try:
-                    robot._missing_motors = still
-                except Exception:
-                    pass
-                self._restore_gripper_online_if_answering(robot)
-                _restart_live_polling(robot, list(ids))
+    def _cancel_intents(self):
+        self._joint_action.end("关节写入已撤销，未确认到位")
+        self._grip.revoke()
+        self._home_path = []
+        self._abort_replay(hold=False)
+        self._servo_intent = False
+        self._power_off_requested = False
+        self._freeze_needed = False
+        self._parked = True
+        self._hold_latched = True
+        self._stream_q_rad = None
+        self._servo_cmd_rad = None
+        self._torque.stop.set()
+        self._set_user_enabled(False)
 
-        self._reprobe_th = threading.Thread(target=_loop, name="fafu-reprobe", daemon=True)
-        self._reprobe_th.start()
-
-    def _close_release_policy(self, robot: Any) -> str:
-        if self._power_off_latched:
-            return "stop"
-        if self._connection_enable_pending or not self.allow_motion or not self._flag_enabled(robot):
-            return "preserve"
-        return "hold"
+    def retire_writes(self):
+        self._access.retire()
+        self._cancel_intents()
 
     def stop(self) -> None:
-        self._stop_reprobe()
-        self._servo_intent = False
-        self._pending_grip = None
-        self._stop_recording()
-        self._rec_entered_float = False
-        self._abort_replay(hold=False)
-        self._stop_gravity(join=True)
-        self._wait_servo_idle(1.0)
-        self._end_servo()
-        with self._lock:
-            self._set_user_enabled(False)
+        """超时保留全部仍被使用的对象，允许操作者重试释放。"""
+        with self._close_lock:
             robot = self._robot
-            self._robot = None
-            self._offline_ids = []
-        if robot is None:
+            if robot is None:
+                return
+            self.retire_writes()
+            if not self._stop_gravity(join=True):
+                raise RuntimeError("重力线程尚未退出，连接仍保留")
+            if not self._thread_exited(self._rec_recovery, 1.5):
+                raise RuntimeError("录制收尾尚未退出，连接仍保留")
+            if not self._thread_exited(self._brake_th, 1.5):
+                raise RuntimeError("制动回读未结束，连接仍保留")
+            with self._readers_idle:
+                if not self._readers_idle.wait_for(lambda: self._readers == 0, timeout=1.5):
+                    raise RuntimeError("设备状态读取尚未结束，连接仍保留")
+            self._access.require_idle()
+            if self._writer_busy:
+                raise RuntimeError("伺服线程尚未退出，连接仍保留")
+            self._stop_recording()
+            # 连接退出只释放资源，不在未知负载下额外切换夹爪或关节模式。
+            with self._brake_lock:
+                if native_feedback(robot):
+                    robot.end_revoked_session()
+                if robot.close_connection(joint_release="preserve", gripper_release="preserve") is False:
+                    raise RuntimeError("SDK 拒绝关闭")
+                with self._lock:
+                    self._access.detach()
+                    self._robot = None
+                    self._last = self._offline_snapshot()
+                    self._offline_ids = []
+                    self._session_id += 1
+                    self._servoing = False
+                    self._servo_idle.set()
+                    self._closing_error = ""
+
+    def _drop_lost_live_link(self, robot, session) -> None:
+        if self._is_fake() or self._robot is None or self._access.closing:
             return
-        try:
-            # Joints must keep their pose while the host is replaced.  The
-            # gripper uses STOP/PWM-off: POSITION hold can drive a differently
-            # calibrated arm into an end stop, while BRAKE can still exert
-            # continuously on some gripper firmware.
-            robot.close_connection(joint_release=self._close_release_policy(robot), gripper_release="stop")
-        except TypeError:
-            try:
-                robot.close_connection()
-            except Exception:
-                logger.exception("关闭 FAFU 臂串口失败")
-        except Exception:
-            logger.exception("关闭 FAFU 臂串口失败")
+        self._link_error = self._link_error or "USB/总线已断开"
+        self._access.retire()
+        self._cancel_intents()
 
-    def _drop_lost_live_link(self) -> None:
-        """USB/bus gone: mark disconnected and free the serial for Connect.
+        def release():
+            # 重连或人工重试可能先完成。旧线程只能释放检测到掉线的那次连接。
+            with self._close_lock:
+                if self._robot is not robot or self._session_id != session:
+                    return
+                try:
+                    self.stop()
+                except Exception as exc:
+                    self._closing_error = f"断开未完成 {exc}"
+                    self._link_error += "，" + self._closing_error
+                    logger.exception("拔线后释放失败，连接仍保留")
 
-        Do not call stop() from poll() — that waits for the 100 Hz writer and
-        can stall the tick that invoked poll.
-        """
-        if self._is_fake():
-            return
-        robot = self._robot
-        if robot is None:
-            return
-        self._stop_reprobe()
-        logger.warning("真机 USB/总线已断开，标为未连接")
-        if not self._link_error:
-            self._link_error = "USB/总线已断开"
-        self._servo_intent = False
-        self._pending_grip = None
-        self._set_user_enabled(False)
-        self._servoing = False
-        self._writer_busy = False
-        try:
-            self._grav_stop.set()
-        except Exception:
-            pass
-        try:
-            self._servo_idle.set()
-        except Exception:
-            pass
-        with self._lock:
-            if self._robot is robot:
-                self._robot = None
-                self._offline_ids = []
-        try:
-            # Leave the disconnected gripper in STOP/PWM-off.  Both POSITION
-            # hold and vendor-specific BRAKE behavior can apply force.
-            robot.close_connection(joint_release=self._close_release_policy(robot), gripper_release="stop")
-        except TypeError:
-            try:
-                robot.close_connection()
-            except Exception:
-                logger.exception("拔线后关闭串口失败")
-        except Exception:
-            logger.exception("拔线后关闭串口失败")
-
-    def _use_live_servo_envelope(self) -> bool:
-        """Real USB arm, not FakeFafuController."""
-        return self.backend != "sim" and not self._is_fake()
-
-    def _speed_pct(self, speed_deg_s: float) -> int:
-        return max(1, min(100, int(round(float(speed_deg_s) / 180.0 * 100.0))))
+        self._close_th = threading.Thread(target=release, name="fafu-release", daemon=True)
+        self._close_th.start()
 
     def set_teleop_speed(self, speed_deg_s: float) -> None:
-        self._teleop_deg_s = max(
-            LIVE_TELEOP_MIN_DEG_S, min(LIVE_TELEOP_MAX_DEG_S, float(speed_deg_s))
-        )
+        self._teleop_deg_s = min(LIVE_TELEOP_MAX_DEG_S, number(speed_deg_s, "运动速度", lo=0.01, hi=180))
 
     def _live_servo_caps(self) -> tuple[float, float]:
         """Hardware envelope at the UI slider maximum, not the latency-sprint values."""
@@ -2293,38 +966,22 @@ class FafuArm(ArmAdapter):
 
     def _slew_live_cmd(self, goal: list[float], dt: float) -> list[float]:
         """Advance the sent pose toward ``goal`` at UI speed. Live only."""
-        dt = max(1e-4, min(0.05, float(dt)))
-        max_step = math.radians(self._teleop_deg_s) * dt
+        dt = min(0.05, number(dt, "周期", lo=0))
+        max_step = min(self._live_servo_caps()[1], math.radians(self._teleop_deg_s) * dt)
         cur = self._servo_cmd_rad
-        robot = self._robot
-        if cur is None and robot is not None:
-            try:
-                cur = self._read_joint_q_rad(robot)
-            except Exception:
-                cur = None
         if cur is None:
-            cur = list(goal)
-        while len(cur) < self.n:
-            cur.append(0.0)
-        out: list[float] = []
-        for i in range(self.n):
-            g = float(goal[i]) if i < len(goal) else 0.0
-            c = float(cur[i])
-            delta = g - c
-            if abs(delta) > max_step:
-                delta = math.copysign(max_step, delta)
-            out.append(c + delta)
-        self._servo_cmd_rad = self._q_rad(self._clip_deg([math.degrees(x) for x in out]))
-        return self._servo_cmd_rad
+            cur = self._read_joint_q_rad(self._robot)
+        # 所有轴使用同一个比例，保持已验证的关节插值段。
+        distance = self._max_abs_delta(cur, goal)
+        return six(goal) if distance <= max_step else self._interp_q(cur, goal, max_step / distance)
 
     def _near_q(self, a: list[float] | None, b: list[float] | None, tol: float = HOME_ARRIVE_RAD) -> bool:
-        if not a or not b:
+        if a is None or b is None:
             return False
-        n = min(self.n, len(a), len(b))
-        return all(abs(float(a[i]) - float(b[i])) <= tol for i in range(n))
+        return all(abs(x-y) <= tol for x, y in zip(six(a), six(b)))
 
     def _note_stream(self) -> None:
-        self._stream_rx_mono = time.monotonic()
+        self._stream_rx_mono = control_now()
 
     def _hold_stream_pose(self) -> None:
         """Keep 100 Hz servo_j at the last commanded pose. Do not servo_end.
@@ -2362,144 +1019,37 @@ class FafuArm(ArmAdapter):
         self._freeze_needed = False
         self._note_stream()
 
-    def _dedupe_waypoints(self, pts: list[list[float]]) -> list[list[float]]:
-        out: list[list[float]] = []
-        for pose in pts:
-            pose = self._clip_deg(pose)
-            if out and max(abs(pose[i] - out[-1][i]) for i in range(self.n)) < 6.0:
-                out[-1] = pose
-            else:
-                out.append(pose)
-        return out or [[0.0] * self.n]
+    def _geometry(self):
+        if self._robot is not None and (self._model is None or self._model_error):
+            raise ValueError(self._model_error or "运动前需要核验机械臂模型")
+        return JointGeometry(self.limits, self._model)
 
-    def _tool_z_m(self, q_deg: list[float]) -> float:
-        xyz, _rot, _rpy = forward_pose(self._q_rad(q_deg))
-        return float(xyz[2])
-
-    def _joint_lerp_z_range(self, a_deg: list[float], b_deg: list[float], steps: int = 14) -> tuple[float, float]:
-        a = self._clip_deg(a_deg)
-        b = self._clip_deg(b_deg)
-        zmin, zmax = 9.0, -9.0
-        n = max(1, int(steps))
-        for k in range(n + 1):
-            t = k / n
-            q = [a[i] + (b[i] - a[i]) * t for i in range(self.n)]
-            z = self._tool_z_m(q)
-            zmin = min(zmin, z)
-            zmax = max(zmax, z)
-        return zmin, zmax
-
-    def _lerp_clears_table(self, a_deg: list[float], b_deg: list[float]) -> bool:
-        zmin, _zmax = self._joint_lerp_z_range(a_deg, b_deg)
-        return zmin >= HOME_Z_FLOOR_M
-
-    def _min_j3_for_table_clear(self, q_deg: list[float], goal_deg: list[float]) -> float:
-        """Smallest J3 ≥ current that keeps the joint-space lerp above the table."""
-        q = self._clip_deg(q_deg)
-        lo = float(q[2])
-        hi_lim = self.limits[2][1] if len(self.limits) > 2 else HOME_J3_SEARCH_MAX_DEG
-        hi = min(float(hi_lim), max(lo, HOME_J3_SEARCH_MAX_DEG))
-        if self._lerp_clears_table(q, goal_deg):
-            return lo
-        best = hi
-        for _ in range(16):
-            mid = 0.5 * (lo + hi)
-            cand = list(q)
-            cand[2] = mid
-            cand[4] = 0.0
-            cand[5] = 0.0
-            if self._lerp_clears_table(cand, goal_deg):
-                best = mid
-                hi = mid
-            else:
-                lo = mid
-        return best
+    def _lerp_clears_table(self, a_deg, b_deg):
+        return self._geometry().clear(a_deg, b_deg)
 
     def _max_abs_delta(self, a: list[float], b: list[float]) -> float:
-        n = min(self.n, len(a), len(b))
-        if n <= 0:
-            return 0.0
-        return max(abs(float(a[i]) - float(b[i])) for i in range(n))
+        return max(abs(x-y) for x, y in zip(six(a), six(b)))
 
-    def _interp_q(self, a: list[float], b: list[float], t: float) -> list[float]:
-        t = max(0.0, min(1.0, float(t)))
-        out: list[float] = []
-        for i in range(self.n):
-            ai = float(a[i]) if i < len(a) else 0.0
-            bi = float(b[i]) if i < len(b) else 0.0
-            out.append(ai + (bi - ai) * t)
-        return out
+    def _interp_q(self, a, b, t):
+        u = number(t, "插值比例", lo=0, hi=1)
+        return [x + (y-x)*u for x, y in zip(six(a), six(b))]
 
-    def _shoulder_safe_waypoints(self, q_now_deg: list[float], q_goal_deg: list[float]) -> list[list[float]]:
-        """If lowering a raised J2, raise J3 only as far as the table check needs."""
-        now = self._clip_deg(q_now_deg)
-        goal = self._clip_deg(q_goal_deg)
-        pts: list[list[float]] = []
-        lowering = float(now[1]) > 55.0 and float(goal[1]) < min(float(now[1]) - 8.0, 52.0)
-        if lowering and not self._lerp_clears_table(now, goal):
-            via = list(now)
-            via[2] = self._min_j3_for_table_clear(now, goal)
-            via[4] = 0.0
-            via[5] = 0.0
-            pts.append(via)
-        pts.append(goal)
-        return self._dedupe_waypoints(pts)
+    def _shoulder_safe_waypoints(self, q_now_deg, q_goal_deg):
+        return self._geometry().via(q_now_deg, q_goal_deg)
 
-    def _replay_approach_waypoints(self, q_now_deg: list[float], q_goal_deg: list[float]) -> list[list[float]]:
-        """Move to the taught start. Only lift J3 if a straight lerp hits the table.
+    def _replay_approach_waypoints(self, q_now_deg, q_goal_deg):
+        return self._geometry().via(q_now_deg, q_goal_deg, purpose="approach")
 
-        Do not zero J5/J6 (the home/reset detour). That wrist snap plus an
-        early timestamp playback is what made replay-approach chatter.
-        """
-        now = self._clip_deg(q_now_deg)
-        goal = self._clip_deg(q_goal_deg)
-        pts: list[list[float]] = []
-        if not self._lerp_clears_table(now, goal):
-            via = list(now)
-            via[2] = self._min_j3_for_table_clear(now, goal)
-            pts.append(via)
-        pts.append(goal)
-        return self._dedupe_waypoints(pts)
-
-    @staticmethod
-    def _replay_approach_speed(speed_deg_s: float) -> float:
-        return max(REPLAY_APPROACH_MIN_DEG_S, float(speed_deg_s) * REPLAY_APPROACH_RATIO)
-
-    def _home_waypoints_deg(self, q_deg: list[float]) -> list[list[float]]:
-        """Pose-dependent retract to zero. Do not send all joints to 0 in one shot.
-
-        If a straight joint-space lerp already stays above the table, use it.
-        Otherwise raise J3 only as far as that lerp needs, then go to zero along
-        that line. The 100 Hz writer interpolates each segment with synchronized
-        joints, so the elbow cannot arrive at 0 while the shoulder is still high
-        (gripper into desk). Never pass through the vertical 95° / J2=0 pose
-        (gripper into ceiling).
-        """
-        q = self._clip_deg(q_deg)
-        home = [0.0] * self.n
-        chain: list[list[float]] = []
-        if not self._lerp_clears_table(q, home):
-            lift = list(q)
-            lift[2] = self._min_j3_for_table_clear(q, home)
-            lift[4] = 0.0
-            lift[5] = 0.0
-            chain.append(lift)
-        chain.append(home)
-        out = self._dedupe_waypoints(chain)
-        if not out or max(abs(x) for x in out[-1]) > 0.5:
-            out.append(self._clip_deg(home))
-        return out
+    def _home_waypoints_deg(self, q_deg):
+        return self._geometry().via(q_deg, [0.] * self.n, purpose="home")
 
     def _measured_deg(self) -> list[float]:
-        robot = self._robot
-        if robot is not None:
-            try:
-                return [math.degrees(x) for x in self._read_joint_q_rad(robot)]
-            except Exception:
-                pass
-        if self._servo_cmd_rad:
-            return [math.degrees(x) for x in self._servo_cmd_rad]
-        return list(self._target_deg)
+        if self._robot is None:
+            raise ValueError("未连接，当前姿态未知")
+        try:
+            return [math.degrees(x) for x in self._read_joint_q_rad(self._robot)]
+        except Exception as exc:
+            raise ValueError(f"当前姿态未知 {exc}") from exc
 
     def _servo_cmd_is_current(self) -> bool:
         """True when the last ``servo_j`` target still matches the measured pose."""
@@ -2512,11 +1062,7 @@ class FafuArm(ArmAdapter):
         return self._near_q(self._servo_cmd_rad, meas, tol=STALE_CMD_RAD)
 
     def _adopt_measured_cmd(self) -> list[float] | None:
-        """Forget the last servo target and resume from the measured pose.
-
-        Brake has no holding torque, so the arm may sag after ESTOP. Home /
-        replay must not ``servo_j`` the pre-estop command first.
-        """
+        """恢复仅采信实测，不使用制动前的旧目标。"""
         robot = self._robot
         q: list[float] | None = None
         if robot is not None:
@@ -2525,150 +1071,232 @@ class FafuArm(ArmAdapter):
             except Exception:
                 q = None
         if not q:
-            self._servo_cmd_rad = None
+            self._servo_cmd_rad = self._stream_q_rad = None
             return None
         self._servo_cmd_rad = list(q)
         self._stream_q_rad = list(q)
         self._target_deg = [math.degrees(x) for x in q[: self.n]]
         return self._servo_cmd_rad
 
-    def _start_joint_path(self, waypoints_rad: list[list[float]], speed_deg_s: float) -> None:
-        wps = [list(p) for p in waypoints_rad if p]
-        if not wps:
-            wps = [self._q_rad(self._measured_deg())]
-        self.set_teleop_speed(speed_deg_s)
-        self._home_path = wps
-        self._parked = False
-        self._hold_latched = False
-        self._freeze_needed = False
-        self._servo_intent = True
-        # In a live servo session keep the current command so the first tick
-        # interpolates. After brake / a large measured gap, start from now.
-        if not self._servoing or not self._servo_cmd_is_current():
-            self._adopt_measured_cmd()
-        if self._servo_cmd_rad is not None:
-            self._stream_q_rad = list(self._servo_cmd_rad)
-        self._target_deg = [math.degrees(x) for x in wps[-1]]
-        self._note_stream()
+    def _start_joint_path(self, waypoints_rad: list[list[float]], speed_deg_s: float, *, approach=False) -> None:
+        if not waypoints_rad:
+            raise ValueError("缺少关节路径")
+        wps = [six(p, "路径顶点") for p in waypoints_rad]
+        current = (self._servo_cmd_rad if self._servoing and self._servo_cmd_is_current()
+                   else self._read_joint_q_rad(self._robot))
+        start = six(current, "起始实测")
+        distance, prior = 0.0, start
+        # 再核对实际发送起点。它可能与操作员点击或文件预检时的实测姿态不同。
+        self._geometry().require(list(map(math.degrees, start)),
+                                 (list(map(math.degrees, p)) for p in wps), "关节路径")
+        for pose in wps:
+            distance += math.degrees(self._max_abs_delta(prior, pose))
+            prior = pose
+        with self._access.commit(self._robot):
+            self.set_teleop_speed(speed_deg_s)
+            self._path_seconds = distance/self._teleop_deg_s
+            self._home_path = wps
+            self._parked = self._hold_latched = self._freeze_needed = False
+            self._servo_intent = True
+            self._servo_cmd_rad = start
+            self._stream_q_rad = list(start)
+            self._target_deg = [math.degrees(x) for x in wps[-1]]
+            if not approach:
+                self._joint_action.begin(self._target_deg, control_now())
+            self._note_stream()
 
     @property
     def is_homing(self) -> bool:
-        return bool(self._home_path) or bool(self._replay_frames)
+        return bool(self._home_path) or bool(self._replay)
 
     @property
     def is_replaying(self) -> bool:
-        return bool(self._replay_frames)
+        return bool(self._replay)
+
+    def submission_mark(self) -> SubmissionMark:
+        return SubmissionMark(self._joint_action.origin.identifier, self._grip.origin.identifier)
+
+    def joint_receipt(self, *, after: SubmissionMark | None = None) -> dict:
+        """无基线时只供查看。受理回执需核对本次提交，动作完成仍由实测决定。"""
+        action = self._joint_action
+        event = action.event
+        if after is not None:
+            action.origin.require_new(event.get("id"), after.joint_id, "关节")
+        if not event.get("id"):
+            raise ValueError("缺少关节动作编号")
+        return {"joint_id": event["id"], "seconds": self._path_seconds, "goal": list(event["target_deg"])}
+
+    def gripper_receipt(self, *, after: SubmissionMark | None = None) -> dict:
+        event = self._grip.snapshot()
+        if after is not None:
+            self._grip.origin.require_new(event.get("id"), after.grip_id, "夹爪")
+        if not event.get("id") or event.get("kind") not in ("open", "close", "angle"):
+            raise ValueError("缺少夹爪动作编号")
+        if event["kind"] == "angle":
+            return {"grip_id": event["id"], "deg": event["target_deg"], "effort": event["effort"]}
+        return {"grip_id": event["id"], "open": event["kind"] == "open", "effort": event["effort"]}
 
     def _traj_snap(self) -> dict[str, Any]:
         rec = self._rec
         rec_s = 0.0
         if rec is not None:
-            rec_s = max(0.0, time.monotonic() - rec.t0)
+            rec_s = max(0.0, control_now() - rec.t0)
         return {
             "recording": rec is not None,
             "rec_frames": int(rec.count) if rec is not None else 0,
             "rec_s": rec_s,
             "rec_teach": self._rec_teach,
-            "replay_active": bool(self._replay_frames),
+            "rec_error": self._rec_error,
+            "rec_channel": self._rec_channel,
+            "rec_closing": bool(rec and not rec.accepting),
+            "replay_active": bool(self._replay),
             "traj_file": self._traj_name,
         }
 
     def _abort_replay(self, *, hold: bool = True) -> None:
-        was = bool(self._replay_frames) or self._replay_t0 is not None
-        self._replay_frames = []
-        self._replay_t0 = None
-        self._replay_rate = 1.0
-        self._replay_settle_left = 0.0
-        self._replay_drive_gripper = False
-        if was:
+        replay, self._replay = self._replay, None
+        if replay is not None:
+            if self._replay_result.get("status") != "failed":
+                self._replay_result = replay.snapshot("cancelled", "回放已中断")
             self._home_path = []
             if hold:
                 self._hold_stream_pose()
 
-    def _stop_recording(self) -> str | None:
-        rec = self._rec
-        self._rec = None
-        self._rec_prev_q = None
-        self._rec_prev_mono = 0.0
-        if rec is None:
+    def path_spec(self):
+        return PathSpec(self.limits, self.gripper_limits, self._model,
+                        gripper_effort_limit=self._gripper_effort_limit)
+
+    def _record_modes(self):
+        if self._ctrl_mode in FLOAT_MODES and native_feedback(self._robot):
+            return (MIT,)
+        return (POSITION,)
+
+    def _restore_record_mode(self, rec):
+        if self._access.latched or self._access.closing or self._power_off_latched:
+            return "急停、断开或去使能已撤销录制，未恢复旧模式"
+        if self._writer_err or self._connection_enable_pending:
+            return "写入状态未确认，未恢复旧模式"
+        if self._ctrl_mode == rec.prior_mode:
             return None
-        rec.close()
-        self._traj_name = rec.path.name
-        self._rec_teach = rec.teach
+        try:
+            reason = self._change_ctrl_mode(rec.prior_mode)
+        except Exception as exc:
+            reason = str(exc) or type(exc).__name__
+        if reason or self._ctrl_mode != rec.prior_mode:
+            return f"恢复 {rec.prior_mode} 失败 {reason or '模式未确认'}"
         return None
 
-    def record_start(self, name: str | None = None, teach: str | None = None, *, append_from: str | None = None) -> str | None:
-        if self._robot is None:
+    def _stop_recording(self, *, restore=False, expected=None) -> str | None:
+        with self._model_lock:
+            rec = self._rec
+            if rec is None or (expected is not None and rec is not expected):
+                return None
+            if restore and rec.accepting:
+                try:
+                    rec.capture(self._samples(self._robot), control_now(), self._record_modes())
+                except Exception as exc:
+                    rec.request_end(f"录制结束采样失败 {exc}")
+            rec.request_end()
+            mode_error = self._restore_record_mode(rec) if restore else None
+            try:
+                failure = rec.finish()
+            except RuntimeError as exc:
+                self._rec_error = "，".join(filter(None, (str(exc), mode_error)))
+                raise RuntimeError(self._rec_error) from exc
+            self._rec = None
+            self._rec_error = "，".join(filter(None, (failure, mode_error)))
+            if failure:
+                self._traj_name = ""
+            elif mode_error:
+                self._rec_error = "录制已保存，" + mode_error
+            return self._rec_error or None
+
+    @guarded_command
+    def record_start(self, name: str | None = None, teach: str | None = None, *,
+                     append_from: str | None = None, include_gripper=None, expected_sha256=None) -> str | None:
+        if not self._model_lock.acquire(blocking=False):
+            return "正在切换模型、模式或收尾录制"
+        try:
+            return self._begin_recording(name, teach, append_from, include_gripper, expected_sha256)
+        finally:
+            self._model_lock.release()
+
+    def _begin_recording(self, name, teach, append_from, include_gripper, expected_sha256):
+        robot = self._robot
+        if robot is None:
             return "机械臂未连接"
         if not self.allow_motion:
             return "真臂当前只读，不能录制"
         if self._power_off_latched or self._connection_enable_pending:
             return "机械臂已去使能，请先使能"
-        if self._replay_frames:
-            return "回放中请先停止再录制"
         if self._rec is not None:
-            return "已在录制"
-        prefix = None
-        if append_from:
-            from robot_station.trajectory_workspace import validate_frames
-
-            try:
-                _, raw = load_traj(resolve_traj_path(append_from))
-                prefix = validate_frames(raw)
-            except (ValueError, OSError, TypeError, KeyError) as exc:
-                return str(exc)
-            end = [math.degrees(x) for x in prefix[-1]["pos"]]
-            if max(abs(a-b) for a, b in zip(self._measured_deg(), end)) > 3:
-                return "当前位置与轨迹末点相差超过 3°，请先前往末点再续录"
-            if gripper_motion(prefix):
-                gpos = prefix[-1].get("gpos")
-                if gpos is not None and abs(float(self.poll().gripper_deg or 0) - math.degrees(gpos)) > 3:
-                    return "夹爪与轨迹末点相差超过 3°，请先在手动控制中调整夹爪再续录"
-            name = name or Path(append_from).stem + "_续录"
-        kind = (teach or "").strip().lower()
-        self._rec_entered_float = False
-        if kind == "drag":
-            if self._ctrl_mode != "Gravity":
-                err = self.set_ctrl_mode("Gravity")
-                if err:
-                    return err
-                self._rec_entered_float = True
-        elif kind == "soft":
-            if self._ctrl_mode in FLOAT_MODES or self._float_writer_active():
-                err = self._reenter_position()
-                if err:
-                    return err
-                self._ctrl_mode = "Position"
-        mode_teach = "drag" if self._ctrl_mode in ("Gravity", "Gra+Fri") else "soft"
-        path = make_traj_path(name)
-        self._rec_prev_q = None
-        self._rec_prev_mono = time.monotonic()
-        self._rec_teach = mode_teach
-        self._traj_name = path.name
-        self._rec = TrajectoryWriter(path, teach=mode_teach, mode=self._ctrl_mode, n=self.n, prefix=prefix)
-        return None
-
-    def record_stop(self) -> str | None:
-        entered = self._rec_entered_float
-        self._rec_entered_float = False
-        if self._rec is None:
+            return "已在录制或收尾"
+        if self.has_motion_target() or self._interruption.get("status") == "stopping":
+            return "请先停止回放或当前运动并确认结果"
+        error = self._authorize_motion()
+        if error:
+            return error
+        prior = self._ctrl_mode
+        kind = (teach or ("drag" if prior in ("Gravity", "Gra+Fri") else "soft")).strip().lower()
+        if kind not in ("drag", "soft"):
+            return "仅支持拖臂或软件录制"
+        mode = ("Gravity" if teach else prior) if kind == "drag" else "Position"
+        rec = None
+        try:
+            # 耗时前缀读取和写文件在切模式前完成。旧调用返回时必须再次核对同一代次。
+            rec = Recording(name, kind, mode, prior, self.path_spec(), self.has_gripper,
+                            append_from=append_from, include_gripper=include_gripper,
+                            expected_sha256=expected_sha256)
+            self._access.check(robot)
+            rec.validate(self._samples(robot), control_now(), self._record_modes(), start=True)
+            if mode != prior:
+                error = self._change_ctrl_mode(mode)
+                if error:
+                    raise ValueError(error)
+            self._access.check(robot)
+            error = self._authorize_motion()
+            if error or self._ctrl_mode != mode:
+                raise ValueError(error or "示教模式未确认")
+            if mode in FLOAT_MODES and self._use_sdk_float() and not self._float_writer_active():
+                raise ValueError("重力线程未启动")
+            rec.begin(self._samples(robot), control_now(), self._record_modes())
+            with self._access.commit(robot):
+                if rec.error:
+                    raise ValueError(rec.error)
+                self._traj_name = rec.path.name
+                self._rec_channel = "required" if rec.with_grip else "none"
+                self._rec_error = ""
+                self._rec_teach = kind
+                self._rec = rec
             return None
-        err = self._stop_recording()
-        if entered and self._ctrl_mode in FLOAT_MODES:
-            position_error = self._reenter_position()
-            if position_error:
-                return "录制已保存，但退出拖臂模式失败：" + position_error
-            self._ctrl_mode = "Position"
-        return err
+        except Exception as exc:
+            errors = [str(exc) or type(exc).__name__]
+            if rec:
+                rec.request_end(errors[0])
+                errors.append(self._restore_record_mode(rec))
+                try:
+                    rec.finish()
+                except Exception as finish:
+                    if rec.thread.is_alive():
+                        self._rec = rec
+                    errors.append(f"录制收尾失败 {finish}")
+            self._rec_error = "，".join(filter(None, errors))
+            return self._rec_error
 
-    def delete_traj(self, path: str) -> str | None:
+    @guarded_command
+    def record_stop(self) -> str | None:
+        if self._rec is None:
+            return self._rec_error or None
+        return self._stop_recording(restore=True)
+
+    def delete_traj(self, path: str, *, expected_sha256=None) -> str | None:
         if self._rec is not None:
             return "请先停止录制再删除"
-        if self._replay_frames:
+        if self._replay:
             return "回放中请先停止再删除"
         try:
-            gone = delete_recording(path)
-        except FileNotFoundError as exc:
+            gone = delete_recording(path, expected_sha256=expected_sha256)
+        except (ValueError, FileNotFoundError) as exc:
             return str(exc)
         except OSError as exc:
             return f"删除失败: {exc}"
@@ -2676,14 +1304,14 @@ class FafuArm(ArmAdapter):
             self._traj_name = ""
         return None
 
-    def rename_traj(self, path: str, dest: str) -> str | None:
+    def rename_traj(self, path: str, dest: str, *, expected_sha256=None) -> str | None:
         if self._rec is not None:
             return "请先停止录制再重命名"
-        if self._replay_frames:
+        if self._replay:
             return "回放中请先停止再重命名"
         try:
             old = resolve_traj_path(path)
-            new = rename_recording(path, dest)
+            new = rename_recording(path, dest, expected_sha256=expected_sha256)
         except FileNotFoundError as exc:
             return str(exc)
         except FileExistsError as exc:
@@ -2696,242 +1324,146 @@ class FafuArm(ArmAdapter):
             self._traj_name = new.name
         return None
 
-    def replay_start(
-        self, path: str, rate: float = 1.0, speed_deg_s: float = 40.0
-    ) -> str | None:
-        blocked = self.refuse_motion()
+    @guarded_command
+    def replay_start(self, path: str, rate: float = 1.0, speed_deg_s: float = 40.0) -> str | None:
+        # 嵌入式直接入口与工作台使用同一准备契约。控制循环只调用 replay_prepared。
+        try:
+            spec = self.path_spec()
+            rate = number(rate, "回放倍率", lo=0.5, hi=1)
+            prepared = prepare_file(resolve_traj_path(path), spec, rate=rate)
+        except OSError as exc:
+            return str(exc)
+        return self._adopt_replay(prepared, rate, approach_speed(speed_deg_s), uuid.uuid4().hex)
+
+    @guarded_command
+    def replay_prepared(self, path: PreparedTrajectory, rate: float, speed_deg_s: float,
+                        operation: str) -> str | None:
+        return self._adopt_replay(path, rate, speed_deg_s, operation)
+
+    def _adopt_replay(self, path, rate, speed_deg_s, operation):
+        if self._rec or self.has_motion_target():
+            return "请先停止录制或运动"
+        if self._float_writer_active() or self._ctrl_mode != "Position":
+            return "请先切回 Position 再回放"
+        blocked = self._authorize_motion()
         if blocked:
             return blocked
-        if self._rec is not None:
-            return "请先停止录制"
-        robot = self._robot
-        if robot is None:
-            return "机械臂未连接"
-        if self._float_writer_active() or self._ctrl_mode in FLOAT_MODES:
-            err = self._reenter_position()
-            if err:
-                return err
-            self._ctrl_mode = "Position"
-        if self._ctrl_mode != "Position":
-            return "请先切回 Position 再回放"
-        try:
-            file_path = resolve_traj_path(path)
-        except FileNotFoundError as exc:
-            return str(exc)
-        _header, raw = load_traj(file_path)
-        frames = prepare_playback(raw)
-        if not frames:
-            return "轨迹为空"
-        start = frames[0].get("pos") or []
-        if len(start) < self.n:
-            return "轨迹关节数不足"
-        self._abort_replay(hold=False)
-        err = self._authorize_motion()
-        if err:
-            return err
-        self._replay_frames = frames
-        self._replay_t0 = None
-        self._replay_rate = clip_replay_rate(rate)
-        self._replay_settle_left = REPLAY_SETTLE_S
-        self._replay_drive_gripper = gripper_motion(frames)
-        self._traj_name = file_path.name
-        now = self._measured_deg()
-        start_deg = [math.degrees(float(x)) for x in start[: self.n]]
-        wps = [self._q_rad(p) for p in self._replay_approach_waypoints(now, start_deg)]
-        self._start_joint_path(wps, self._replay_approach_speed(speed_deg_s))
+        spec = self.path_spec()
+        if path.model_sha256 != spec.model.sha256:
+            return "预检后模型已变化"
+        path.check_rate(rate, spec)
+        if path.channel.active:
+            reason = self._gripper_offline_reason(self._robot)
+            if reason:
+                return reason
+        approach = number(speed_deg_s, "实际接近速度", lo=0.01, hi=approach_speed(180))
+        self._start_approach(path, approach)
+        with self._access.commit(self._robot):
+            self._replay = Replay(path, operation, rate, approach,
+                                  control_now() + self._path_seconds * 1.25 + ARRIVAL_TIMEOUT_S)
+            self._traj_name = path.name
+            self._replay_result = self._replay.snapshot()
         return None
 
-    def _record_tick(self) -> None:
-        rec = self._rec
-        robot = self._robot
-        if rec is None or robot is None:
-            return
-        drag = self._ctrl_mode in ("Gravity", "Gra+Fri") or self._float_writer_active()
-        self._rec_teach = "drag" if drag else "soft"
-        if drag or self._servo_cmd_rad is None:
-            q = self._read_joint_q_rad(robot)
-            v = self._read_joint_v_rad(robot)
-        else:
-            q = list(self._servo_cmd_rad[: self.n])
-            while len(q) < self.n:
-                q.append(0.0)
-            now = time.monotonic()
-            prev_q = self._rec_prev_q
-            dt = max(1e-4, now - float(self._rec_prev_mono or now))
-            if prev_q and len(prev_q) >= self.n:
-                v = [(q[i] - float(prev_q[i])) / dt for i in range(self.n)]
-            else:
-                v = [0.0] * self.n
-            self._rec_prev_q = list(q)
-            self._rec_prev_mono = now
-        gpos = math.radians(float(self._grip_cmd_deg))
-        rec.log(q[: self.n], v[: self.n], gpos, 0.0)
+    def replay_receipt(self, path: PreparedTrajectory, rate: float, speed_deg_s: float, operation: str) -> dict:
+        """从执行器读回本次接管的不可变对象，不重新打开文件或用请求参数拼回执。"""
+        replay = self._replay
+        if (replay is None or replay.operation != operation or replay.path is not path
+                or replay.rate != rate or replay.approach_speed != speed_deg_s or replay.paused_at is not None):
+            raise ValueError("回放未接管本次预检内容或尚未恢复")
+        return {"sha256": replay.path.sha256, "file": replay.path.name, "duration": replay.path.duration,
+                "operation": replay.operation, "rate": replay.rate, "approach_speed": replay.approach_speed}
 
-    def _advance_replay(self) -> None:
-        if self._brake_latched:
-            self._abort_replay(hold=False)
-            self._servo_intent = False
+    def _start_approach(self, path, speed):
+        start = list(map(math.degrees, path.sample(0)[0]))
+        prior = self._measured_deg()
+        points = self._replay_approach_waypoints(prior, start)
+        self._start_joint_path([self._q_rad(p) for p in points], speed, approach=True)
+
+    def _record_tick(self, *, validate_only=False) -> None:
+        rec, robot = self._rec, self._robot
+        if rec is None or robot is None or (not rec.accepting and not rec.error):
             return
-        frames = self._replay_frames
-        if not frames:
-            return
-        if self._home_path:
-            return
-        start = [float(x) for x in (frames[0].get("pos") or [])[: self.n]]
-        while len(start) < self.n:
-            start.append(0.0)
-        if self._replay_t0 is None:
-            cur = self._servo_cmd_rad
-            meas: list[float] | None = None
-            robot = self._robot
-            if robot is not None:
+        try:
+            if rec.error or self._writer_err:
+                raise ValueError(rec.error or self._writer_err)
+            if self._ctrl_mode != rec.mode or self._model.sha256 != rec.spec.model.sha256:
+                raise ValueError("录制模式或模型发生变化")
+            capture = rec.validate if validate_only else rec.capture
+            capture(self._samples(robot), control_now(), self._record_modes())
+        except Exception as exc:
+            rec.request_end(f"录制采样失败 {exc}")
+            if self._rec is not rec or self._access.latched or self._access.closing:
+                return
+            self._rec_error = rec.error
+            if self._rec_recovery and self._rec_recovery.is_alive():
+                return
+            # 不能由伺服写线程等待自身停止。失败后的模式交接与用户正常停止走同一条路径。
+            try:
+                ticket = self._access.issue(robot)
+            except Revoked:
+                return
+
+            def recover():
                 try:
-                    meas = self._read_joint_q_rad(robot)
-                except Exception:
-                    meas = None
-            # Do not start the timestamp clock from the software pose alone.
-            # That is the chatter: file t=0… plays while the metal arm is
-            # still on the approach.
-            at_start = self._near_q(meas, start, REPLAY_START_TOL_RAD)
-            if cur is not None:
-                at_start = at_start and self._near_q(cur, start, REPLAY_START_TOL_RAD)
-            if not at_start:
-                self._stream_q_rad = list(start)
-                self._target_deg = [math.degrees(x) for x in start]
-                self._servo_intent = True
-                self._parked = False
-                self._hold_latched = False
-                self._note_stream()
+                    with self._access.use(robot, ticket), self._access.command(model_update=False):
+                        self._stop_recording(restore=True, expected=rec)
+                except Revoked:
+                    pass
+                except Exception as error:
+                    self._rec_error = f"{rec.error}，录制收尾失败 {error}"
+                    logger.exception("录制收尾失败")
+
+            th = threading.Thread(target=recover, name="station-record-recovery", daemon=True)
+            self._rec_recovery = th
+            th.start()
+
+    def _advance_replay(self, replay, samples):
+        q = replay.advance(control_now(), min(self._servo_dt, math.degrees(self._live_servo_caps()[1]) /
+                                                   max(1e-9, replay.path.peak_deg_s * replay.rate)),
+                           samples, self._grip.snapshot(), self._queue_replay_grip)
+        with self._access.commit(self._robot):
+            if self._replay is not replay:
+                raise Revoked("回放已撤销")
+            if replay.phase == "completed":
+                self._replay_result = replay.snapshot("completed")
+                self._replay = None
+                self._parked = self._hold_latched = True
                 return
-            dt = max(0.008, float(self._servo_dt or 0.01))
-            if self._replay_settle_left > 0.0:
-                self._replay_settle_left = max(0.0, self._replay_settle_left - dt)
-                self._stream_q_rad = list(start)
-                self._target_deg = [math.degrees(x) for x in start]
+            if q is not None:
+                self._stream_q_rad = six(q)
+                self._target_deg = list(map(math.degrees, q))
                 self._servo_intent = True
-                self._parked = False
-                self._hold_latched = False
+                self._parked = self._hold_latched = False
                 self._note_stream()
-                return
-            self._replay_t0 = time.monotonic()
-        elapsed = (time.monotonic() - self._replay_t0) * self._replay_rate
-        last_t = float(frames[-1].get("t") or 0.0)
-        sample = sample_at(frames, elapsed)
-        q = [float(x) for x in (sample.get("pos") or [])[: self.n]]
-        while len(q) < self.n:
-            q.append(0.0)
-        self._stream_q_rad = q
-        self._target_deg = [math.degrees(x) for x in q]
-        self._servo_intent = True
-        self._parked = False
-        self._hold_latched = False
-        self._note_stream()
-        # A flat gripper channel is not an action. Do not compare its absolute
-        # angle with the command cache: that cache changes when a program step
-        # opens or closes the gripper, and the same file would then move it.
-        if self._replay_drive_gripper:
-            gpos = sample.get("gpos")
-            if gpos is not None:
-                deg = math.degrees(float(gpos))
-                if abs(deg - float(self._grip_cmd_deg)) > 2.0:
-                    robot = self._robot
-                    offline = robot is not None and self._gripper_offline_reason(robot)
-                    if not offline:
-                        self._pending_grip = ("deg", deg)
-                    self._grip_cmd_deg = deg
-        if elapsed >= last_t:
-            self._replay_frames = []
-            self._replay_t0 = None
-            self._parked = True
-            self._hold_latched = True
+            self._replay_result = replay.snapshot()
+
+    def _queue_replay_grip(self, deg):
+        lo, hi = self.gripper_limits
+        value = number(deg, "轨迹夹爪目标", lo=lo-1e-9, hi=hi+1e-9)
+        return self._queue_gripper("angle", min(hi, max(lo, value)))
 
     def _q_rad(self, q_deg: list[float]) -> list[float]:
-        vals = [math.radians(float(x)) for x in q_deg[: self.n]]
-        while len(vals) < self.n:
-            vals.append(0.0)
-        return vals
+        return [math.radians(x) for x in six(q_deg)]
 
-    def _clip_deg(self, q_deg: list[float]) -> list[float]:
-        out: list[float] = []
-        for i in range(self.n):
-            raw = float(q_deg[i]) if i < len(q_deg) else 0.0
-            lo, hi = self.limits[i] if i < len(self.limits) else (-180.0, 180.0)
-            out.append(max(lo, min(hi, raw)))
-        return out
-
-    def _make_servo_opts(self) -> Any:
-        if self._servo_opts_ready:
+    def _make_servo_opts(self):
+        if self._servo_opts is not None:
             return self._servo_opts
-        try:
-            root = self._sdk_root
-            if root is None:
-                try:
-                    root = resolve_sdk_root(self._sdk_arg)
-                except FileNotFoundError:
-                    root = None
-            if root is not None:
-                import_fafu_sdk(root)
-            from fafu_robot_controller import ServoOpts  # type: ignore
-
-            if self._use_live_servo_envelope():
-                max_vel, max_step = self._live_servo_caps()
-            else:
-                max_vel, max_step = 10.0, 0.20
-            self._servo_opts = ServoOpts(
-                watchdog_ms=SERVO_WATCHDOG_MS,
-                max_vel=max_vel,
-                max_step_rad=max_step,
-                max_lag_rad=0.50,
-                rate_hz=LIVE_SERVO_RATE_HZ,
-                lag_abort_consecutive=0,
-                lookahead_time=0.0,
-                feedforward_vel=True,
-                use_mit=False,
-            )
-        except Exception:
-            from types import SimpleNamespace
-
-            if self._use_live_servo_envelope():
-                max_vel, max_step = self._live_servo_caps()
-            else:
-                max_vel, max_step = 10.0, 0.20
-            self._servo_opts = SimpleNamespace(
-                watchdog_ms=SERVO_WATCHDOG_MS,
-                max_vel=max_vel,
-                max_step_rad=max_step,
-                max_lag_rad=0.50,
-                rate_hz=LIVE_SERVO_RATE_HZ,
-                lag_abort_consecutive=0,
-                lookahead_time=0.0,
-                feedforward_vel=True,
-                use_mit=False,
-            )
-        self._servo_opts_ready = True
+        if native_feedback(self._robot):
+            # 导入失败必须阻止启动。真实 SDK 不接受无约束的替代配置。
+            from fafu_robot_controller import ServoOpts
+        else:
+            ServoOpts = SimpleNamespace
+        max_vel, max_step = self._live_servo_caps()
+        self._servo_opts = ServoOpts(watchdog_ms=SERVO_WATCHDOG_MS, max_vel=max_vel,
+                                     max_step_rad=max_step, max_lag_rad=0.2,
+                                     rate_hz=LIVE_SERVO_RATE_HZ, lag_abort_consecutive=1,
+                                     lookahead_time=0.0, feedforward_vel=True, use_mit=False)
         return self._servo_opts
 
     @staticmethod
     def _flag_enabled(robot: Any) -> bool:
-        flag = getattr(robot, "is_enabled", False)
-        if callable(flag):
-            try:
-                flag = flag()
-            except Exception:
-                return False
-        return bool(flag)
-
-    def _absent_motor_ids(self, robot: Any) -> list[int]:
-        return _unique_motor_ids(
-            [int(m) for m in (getattr(robot, "_missing_motors", None) or [])]
-            + list(self._offline_ids)
-        )
-
-    def _missing_arm_joint_ids(self, robot: Any) -> list[int]:
-        missing = set(self._absent_motor_ids(robot))
-        orig = list(self._full_joint_ids) or list(range(1, self.n + 1))
-        return [int(mid) for mid in orig[: self.n] if int(mid) in missing]
-
-    def _arm_joints_complete(self, robot: Any) -> bool:
-        return not self._missing_arm_joint_ids(robot)
+        return state_flag(robot, "is_enabled") is True
 
     def _sdk_joint_ids(self, robot: Any) -> list[int]:
         ids = [int(m) for m in list(
@@ -2939,269 +1471,121 @@ class FafuArm(ArmAdapter):
             or getattr(robot, "joint_motor_ids", [])
             or []
         )]
-        return ids[: self.n] or list(self._full_joint_ids)
+        return ids
 
     def _vec_to_sdk(self, values: list[float], robot: Any) -> list[float]:
         ids = self._sdk_joint_ids(robot)
-        orig = list(self._full_joint_ids) or list(range(1, self.n + 1))
-        if len(ids) == self.n or not values:
-            return list(values[: self.n])
-        by_id = {int(orig[i]): float(values[i]) for i in range(min(len(orig), len(values)))}
-        return [by_id.get(int(mid), 0.0) for mid in ids]
+        if self.n != 6 or ids != list(range(1, 7)):
+            raise ValueError(f"关节顺序或数量不正确 {ids}")
+        return six(values, "SDK 六轴指令")
 
     def _q_to_sdk(self, q_rad: list[float], robot: Any) -> list[float]:
         return self._vec_to_sdk(q_rad, robot)
 
-    def _q_from_sdk(self, q_sdk: list[float], robot: Any, fallback: list[float] | None = None) -> list[float]:
-        out = list(fallback if fallback is not None else ([0.0] * self.n))
-        while len(out) < self.n:
-            out.append(0.0)
-        ids = self._sdk_joint_ids(robot)
-        orig = list(self._full_joint_ids) or list(range(1, self.n + 1))
-        if len(ids) == self.n and len(q_sdk) >= self.n:
-            return [float(x) for x in q_sdk[: self.n]]
-        idx = {int(mid): i for i, mid in enumerate(orig)}
-        for i, mid in enumerate(ids):
-            j = idx.get(int(mid))
-            if j is not None and i < len(q_sdk):
-                out[j] = float(q_sdk[i])
-        return out[: self.n]
+    def _q_from_sdk(self, q_sdk: list[float], robot: Any, fallback=None) -> list[float]:
+        # 保留旧签名，严禁用命令或零填补实测。
+        return self._vec_to_sdk(q_sdk, robot)
 
     def _read_joint_q_rad(self, robot: Any) -> list[float]:
-        fallback = list(self._servo_cmd_rad or self._q_rad(self._last.q_deg))
-        try:
-            raw = list(robot.get_joint_values(prefer_cache=True))
-        except Exception:
-            return fallback[: self.n]
-        return self._q_from_sdk(raw, robot, fallback)
-
-    def _read_joint_v_rad(self, robot: Any) -> list[float]:
-        fallback = [0.0] * self.n
-        try:
-            raw = list(robot.get_joint_velocities(prefer_cache=True))
-        except Exception:
-            return fallback
-        return self._q_from_sdk(raw, robot, fallback)
-
-    def _present_joints_enabled(self, robot: Any) -> bool:
-        try:
-            raw = robot.get_motor_states(prefer_cache=True)
-        except Exception:
-            raw = {}
-        states = raw if isinstance(raw, dict) else {}
-        ids = self._sdk_joint_ids(robot)
-        missing = set(self._absent_motor_ids(robot))
-        ids = [m for m in ids if m not in missing]
-        if ids and states:
-            return self._joints_enabled(states, ids, robot)
-        return self._flag_enabled(robot)
-
-    def _restore_gripper_online_if_answering(self, robot: Any) -> bool:
-        """Clear a stale startup-offline latch once M7 answers without a fault."""
-        if not self.has_gripper:
-            return False
-        gid = int(self.gripper_id)
-        ht = getattr(robot, "_ht", None)
-        if ht is None:
-            return False
-        state = None
-        if hasattr(ht, "get_cached_state"):
-            try:
-                state = ht.get_cached_state(gid)
-            except Exception:
-                state = None
-        if _gripper_state_unusable(state) and hasattr(ht, "read_motor_state"):
-            try:
-                state = ht.read_motor_state(gid, 0.12)
-            except Exception:
-                state = None
-        if _gripper_state_unusable(state):
-            return False
-
-        was_latched = (
-            not bool(getattr(robot, "_gripper_online", True))
-            or gid in set(self._offline_ids)
-            or gid in set(getattr(robot, "_missing_motors", None) or [])
-            or gid in set(getattr(robot, "_station_offline_ids", None) or [])
-        )
-        try:
-            robot._gripper_online = True
-        except Exception:
-            pass
-        self._offline_ids = [mid for mid in self._offline_ids if int(mid) != gid]
-        for attr in ("_missing_motors", "_station_offline_ids"):
-            values = [
-                int(mid)
-                for mid in (getattr(robot, attr, None) or [])
-                if int(mid) != gid
-            ]
-            try:
-                setattr(robot, attr, values)
-            except Exception:
-                pass
-        if was_latched:
-            ids = list(self._full_joint_ids)
-            if gid not in ids:
-                ids.append(gid)
-            _restart_live_polling(robot, ids)
-            logger.info("夹爪 M%s 已恢复在线，重新允许显式开合指令", gid)
-        return True
+        return self._q_from_sdk(robot.get_joint_values(prefer_cache=True), robot)
 
     def _gripper_offline_reason(self, robot: Any) -> str | None:
         if not self.has_gripper:
-            return None
-        gid = int(self.gripper_id)
-        latched = (
-            not bool(getattr(robot, "_gripper_online", True))
-            or gid in set(self._absent_motor_ids(robot))
-        )
-        if latched and not self._restore_gripper_online_if_answering(robot):
-            return "夹爪离线，无法控制；在线轴仍可运动"
-        return None
-
-    def _adopt_present_motors(self, robot: Any) -> list[int]:
-        return drop_absent_motors(robot, gripper_id=self.gripper_id, extra=self._offline_ids)
-
-    @staticmethod
-    def _sdk_servoing(robot: Any) -> bool:
-        flag = getattr(robot, "is_servoing", None)
-        if callable(flag):
-            try:
-                return bool(flag())
-            except Exception:
-                return False
-        if isinstance(flag, bool):
-            return flag
-        return False
-
-    def _clear_joint_watchdogs(self, robot: Any) -> None:
-        """SDK servo_end set_timeout(0) is fire-and-forget; leftover watchdog
-        brakes joints and then 0x8090 frames look dead. Repeat the clear."""
-        ht = getattr(robot, "_ht", None)
-        ids = list(getattr(robot, "joint_motor_ids", []) or [])
-        if ht is None or not ids or not hasattr(ht, "set_timeout"):
-            return
-        for mid in ids:
-            try:
-                ht.set_timeout(int(mid), 0)
-            except Exception:
-                pass
-
-    def _ensure_enabled(self, *, allow_motor_reset: bool = True) -> str | None:
-        if self._connection_enable_pending:
-            return ENABLE_UNCONFIRMED
-        if self._power_off_latched:
-            return "机械臂已去使能，请先使能"
-        robot = self._robot
-        if robot is None:
-            return "机械臂未连接"
-        if self._float_writer_active():
-            return "重力/阻抗环占用写者，不能 enable"
-        name = _robot_state_name(robot)
-        if name in ("dead", "disconnected"):
-            self._servo_intent = False
-            return "通信丢失（DEAD）。请 Disconnect 后 Connect"
-        # Official SDK: enable() raises RobotStateError while SERVOING.
-        # test_fafu_keyboard_cartesian never calls enable in the 100 Hz loop;
-        # it only servo_j. is_enabled() may also block on cache-miss reads
-        # long enough to trip the firmware watchdog.
-        if self._servoing or self._sdk_servoing(robot):
-            return None
-        # The 100 Hz writer must not motor_reset, and must not repeat a mode
-        # switch on every tick. An explicit Enable is the only reset path.
-        if self._user_enabled and not allow_motor_reset:
-            return None
-        if not allow_motor_reset and time.monotonic() < self._enable_retry_mono:
-            return None
-        _force_silent_gripper_offline(robot)
-        extra = list(self._offline_ids)
+            return "未配置夹爪"
         try:
-            robot._station_offline_ids = extra
-        except Exception:
-            pass
-        if self.has_gripper and int(self.gripper_id) in set(extra):
-            try:
-                robot._gripper_online = False
-            except Exception:
-                pass
-        absent = drop_absent_motors(robot, gripper_id=self.gripper_id, extra=extra)
-        live_joints = [m for m in self._sdk_joint_ids(robot) if m not in set(absent)]
-        if not live_joints and getattr(robot, "_ht", None) is not None:
-            return "没有在线关节电机，无法使能"
-        # Delivery kits omit parts (often the gripper). If remaining joints
-        # are already in position mode, do not call SDK enable() — that still
-        # iterates missing IDs, latches FAULT, and blocks the whole arm.
-        if self._present_joints_enabled(robot) or self._flag_enabled(robot):
+            samples, authorized = self._sample_batch(robot)
+            problem = samples[self.gripper_id].problem(control_now())
+            if problem:
+                return "夹爪 M7 " + problem
+            if not authorized:
+                return "夹爪 M7 未获授权，请核实状态后重新使能"
             return None
-        if not allow_motor_reset:
-            self._enable_retry_mono = time.monotonic() + ENABLE_RETRY_GAP_S
-        try:
-            _enable_present_motors(
-                robot,
-                gripper_id=self.gripper_id,
-                extra=extra,
-                allow_motor_reset=allow_motor_reset,
-            )
         except Exception as exc:
-            return self._enable_failure(robot, exc)
+            return f"夹爪 M7 反馈不可用 {exc}"
+
+    def _axes_error(self, robot, modes=(POSITION,)):
+        if self._sdk_joint_ids(robot) != list(range(1, 7)):
+            return "站控要求完整的 J1–J6"
+        try:
+            if native_feedback(robot):
+                robot.joint_snapshot(modes)
+            else:
+                samples = self._samples(robot)
+                now = control_now()
+                for mid in range(1, 7):
+                    reason = samples[mid].problem(now, modes)
+                    if reason:
+                        return f"J{mid} {reason}"
+        except Exception as exc:
+            return f"六轴反馈无效 {exc}"
         return None
 
-    def _publish_enable_authority(self) -> None:
-        robot = self._robot
-        if robot is None:
-            return
-        try:
-            robot._station_user_enabled = bool(self._user_enabled)
-        except Exception:
-            pass
-
-    def _set_user_enabled(self, enabled: bool) -> None:
-        self._user_enabled = bool(enabled)
-        if not enabled:
-            self._enabled_lost_since = None
-            self._position_loss_noted = False
-        self._publish_enable_authority()
-
-    def _authorize_motion(self) -> str | None:
-        """Let an already authorized arm move without scanning or resetting motors.
-
-        Live serial reads block the command thread and starve the 100 Hz servo
-        watchdog. Only ``set_powered(True)`` may do that scan. A fake controller
-        has no watchdog, so it keeps the in-memory enable path.
-        """
+    def _check_position_writer(self):
+        """只读准入。写者不能自行重试使能、切模式或复位。"""
         blocked = self.refuse_motion()
         if blocked:
             return blocked
-        if self._user_enabled or self._servoing:
-            return None
         robot = self._robot
-        # Fake controllers have no servo watchdog. If a test already enabled
-        # the in-memory plant, let the motion proceed. A cold fake still has
-        # to be enabled explicitly, same as the real arm.
-        if robot is not None and getattr(robot, "_ht", None) is None and self._flag_enabled(robot):
-            return None
-        return MOTION_NEEDS_ENABLE
+        if self._float_writer_active():
+            return "重力/阻抗环占用写者，不能 enable"
+        if _robot_state_name(robot) in ("dead", "disconnected", "estop"):
+            return "设备不可用，请核查连接和急停"
+        self._access.check(robot)
+        return self._axes_error(robot)
 
-    def _enable_failure(self, robot: Any, exc: BaseException) -> str | None:
-        if self._present_joints_enabled(robot):
-            logger.warning("SDK enable 因缺轴失败，在线轴已在位置环，继续控制: %s", exc)
-            return None
-        grip_offline = self.has_gripper and (
-            not bool(getattr(robot, "_gripper_online", True))
-            or int(self.gripper_id) in set(self._absent_motor_ids(robot))
-        )
-        live = [m for m in self._sdk_joint_ids(robot) if m not in set(self._absent_motor_ids(robot))]
-        if _vendor_partial_axis_error(exc) and (live or grip_offline):
-            logger.warning("SDK 因离线夹爪/缺轴报错，已忽略；在线轴继续控制: %s", exc)
-            return None
-        return f"使能失败: {exc}"
+    def _request_enable(self):
+        """仅由明确的 set_powered(True) 调用，写后逐轴核实。"""
+        robot = self._robot
+        self._access.check(robot)
+        try:
+            before = self._samples(robot)
+            for mid in range(1, 7):
+                sample = before[mid]
+                if sample.reason or sample.limit_error or sample.fault:
+                    return f"J{mid} {sample.reason or sample.limit_error or '故障 ' + str(sample.fault)}"
+            self._access.check(robot)
+            if robot.enable(allow_motor_reset=False) is False:
+                raise RuntimeError("驱动拒绝使能")
+            rows = (dict(robot.mode_results) if native_feedback(robot)
+                    else mode_rows(self._samples(robot), self._mode_ids(),
+                                   POSITION, now=control_now(), sent=True, previous=before))
+            with self._access.commit(robot):
+                self._mode_results = rows
+            failed = mode_failure({m: r for m, r in rows.items() if m <= 6})
+            if failed or not set(range(1, 7)).issubset(self._mode_results):
+                return f"位置环未确认 {failed or '缺轴'}"
+        except Exception as exc:
+            if native_feedback(robot) and not self._brake_latched:
+                self._mode_results = dict(robot.mode_results)
+            return f"使能失败 {exc}"
+        return self._axes_error(robot)
+
+    def _set_user_enabled(self, enabled: bool) -> None:
+        self._user_enabled = bool(enabled)
+
+    def _active_modes(self, robot):
+        if self._ctrl_mode in FLOAT_MODES:
+            return (MIT,) if native_feedback(robot) else (POSITION, MIT)
+        return (POSITION,)
+
+    def _authorize_motion(self) -> str | None:
+        if self._interruption.get("status") == "stopping":
+            return "正在核实停止状态"
+        blocked = self.refuse_motion()
+        if blocked:
+            return blocked
+        robot = self._robot
+        if not self._user_enabled and not (self.backend == "sim" and self._flag_enabled(robot)):
+            return MOTION_NEEDS_ENABLE
+        return self._axes_error(robot, self._active_modes(robot))
 
     def _servo_writer_idle(self) -> bool:
-        return not self._servoing and not self._servo_intent and not self._writer_busy
+        return (not self._servoing and not self._servo_intent and not self._writer_busy
+                and self._writer_conflict() is None)
 
     def _wait_servo_idle(self, timeout: float = 0.8) -> bool:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
+        deadline = time.perf_counter() + timeout
+        while time.perf_counter() < deadline:
             if self._servo_writer_idle():
                 return True
             time.sleep(0.01)
@@ -3209,556 +1593,194 @@ class FafuArm(ArmAdapter):
 
     def _end_servo(self) -> bool:
         robot = self._robot
+        conflict = self._writer_conflict()
+        if conflict:
+            self._writer_err = f"拒绝结束伺服 {conflict}"
+            return False
         if robot is None or not self._servoing:
             self._servoing = False
             self._servo_idle.set()
-            return False
-        last = self._servo_cmd_rad or self._stream_q_rad
-        if last is not None:
-            try:
-                # Same pose again ⇒ feedforward vel ≈ 0, so hold does not
-                # latch a non-zero 0x8090 velocity (motors otherwise keep running).
-                robot.servo_j(self._q_to_sdk(list(last), robot))
-            except Exception:
-                logger.exception("结束 servo 前零速度刷新失败")
+            return True
         try:
-            robot.servo_end("hold")
-            ended = True
-        except Exception:
-            logger.exception("结束 servo 会话失败")
-            ended = False
-        self._servoing = False
-        self._clear_joint_watchdogs(robot)
-        self._servo_idle.set()
-        if last is not None:
-            self._send_zero_vel_hold(list(last))
-        return ended
+            self._access.check(robot)
+            if robot.servo_end("hold") is False:
+                raise RuntimeError("驱动拒绝结束伺服")
+            conflict = writer_problem(robot, servo_owned=False)
+            if conflict:
+                raise RuntimeError(conflict)
+            with self._access.commit(robot):
+                self._servoing = False
+                self._servo_idle.set()
+                if native_feedback(robot):
+                    self._mode_results = dict(robot.mode_results)
+            return True
+        except Exception as exc:
+            self._servoing = state_flag(robot, "is_servoing") is not False
+            self._writer_err = f"结束伺服失败 {exc}"
+            return False
 
     def _stop_gravity(self, join: bool = True) -> bool:
-        self._grav_stop.set()
-        th = self._grav_th
-        if join and th is not None and th.is_alive() and th is not threading.current_thread():
-            th.join(timeout=2.5)
-        if th is not None and th.is_alive():
-            if join:
-                logger.error("重力环未能在超时内退出，保持 abort 标志")
-                return False
-            return True
-        self._grav_th = None
-        self._grav_stop.clear()
-        if self._grav_err:
-            logger.warning("重力环结束时有错误: %s", self._grav_err)
-            self._grav_err = ""
-        return True
+        return self._torque.shutdown(join=join)
 
-    def _apply_brake(self) -> None:
-        """SDK ``brake()`` / MODE_BRAKE 0x0F. Not MODE_STOP and not position hold."""
-        if self._brake_applied:
-            return
-        robot = self._robot
-        if robot is None or not self.allow_motion:
-            self._brake_applied = True
-            return
-        self._servo_intent = False
-        self._freeze_needed = False
-        self._parked = True
-        ended = False
-        if self._servoing or self._sdk_servoing(robot):
-            try:
-                robot.servo_end("brake")
-                ended = True
-            except Exception:
-                logger.exception("servo_end(brake) 失败")
-            self._servoing = False
-            self._clear_joint_watchdogs(robot)
-            self._servo_idle.set()
-        if not ended:
-            try:
-                robot.brake()
-            except Exception:
-                logger.exception("急停刹车失败")
-                return
-        self._brake_applied = True
+    def _mode_ids(self):
+        return [*range(1, 7), *([self.gripper_id] if self.has_gripper else [])]
 
-    def _send_zero_vel_hold(self, q_rad: list[float] | None = None) -> None:
-        """Latch MODE_POSITION at ``q_rad`` with velocity 0.
+    def _verify_brakes(self, robot, *, retry):
+        ids = self._mode_ids()
+        pending = [mid for mid in ids if retry and
+                   self._mode_results.get(mid, {}).get("status") != "confirmed"]
+        if native_feedback(robot):
+            return robot.verify_brakes(pending)
+        previous = self._samples(robot)
+        if pending and robot.brake() is False:
+            raise RuntimeError("驱动拒绝刹车")
+        return mode_rows(self._samples(robot), ids, BRAKE, now=control_now(),
+                         sent=bool(pending), previous=previous)
 
-        ``move_j(..., block=False)`` writes a non-zero vel field even when the
-        target equals the current pose, so motors keep humming/hunting. SDK
-        ``emergency_stop`` / ``disable`` are MODE_STOP (PWM off) and drop the arm.
-        """
-        if self._brake_latched or self._power_off_latched or self._connection_enable_pending:
-            return
-        robot = self._robot
-        if robot is None or not self.allow_motion:
-            return
-        if hasattr(robot, "hold_position"):
-            try:
-                robot.hold_position()
-                return
-            except Exception:
-                logger.exception("hold_position 失败")
-        if q_rad is None:
-            try:
-                q_rad = self._read_joint_q_rad(robot)
-            except Exception:
-                q_rad = list(self._servo_cmd_rad or [])
-        if not q_rad:
-            return
-        build = getattr(robot, "_build_many_cmds_holding_others", None)
-        ht = getattr(robot, "_ht", None)
-        cfg = getattr(robot, "_cfg", None)
-        if not callable(build) or ht is None or cfg is None:
-            logger.warning("无法下发零速度保持帧（缺少 SDK 内部接口）")
-            return
-        try:
-            import fafu_motor as pm  # type: ignore
-
-            orig = list(self._full_joint_ids) or list(range(1, self.n + 1))
-            live = set(int(m) for m in self._sdk_joint_ids(robot))
-            targets: dict[int, float] = {}
-            for i, mid in enumerate(orig):
-                if i >= len(q_rad):
-                    break
-                if live and int(mid) not in live:
-                    continue
-                targets[int(mid)] = float(q_rad[i]) / (2.0 * math.pi)
-            if not targets:
-                return
-            cmds = build(targets, vel_rps=0.0)
-            ids = list(cfg.motor_ids) or list(targets)
-            grip = getattr(robot, "_gripper_motor_id", None)
-            max_slot = _position_servo_slot_max(
-                [int(m) for m in ids],
-                int(grip) if grip is not None else None,
-            )
-            ht.set_many_pos_vel_tqe(cmds, pm.PosUnit.Turns, max_slot, 0.05)
-            self._servo_cmd_rad = list(q_rad[: self.n])
-            self._stream_q_rad = list(self._servo_cmd_rad)
-            self._target_deg = [math.degrees(float(x)) for x in q_rad[: self.n]]
-        except Exception:
-            logger.exception("零速度保持帧发送失败")
+    def _apply_brake(self):
+        """单独的制动写者。重复请求重新查证，不按控制频率自动重试。"""
+        with self._brake_lock:
+            while self._brake_latched and self._brake_serial_done < self._stop_serial:
+                serial = self._stop_serial
+                robot = self._robot
+                rows = {}
+                error = ""
+                if self._access.closing or robot is None or not self.allow_motion:
+                    error = "设备未连接或只读，无法确认 BRAKE"
+                else:
+                    try:
+                        rows = self._verify_brakes(robot, retry=True)
+                        error = mode_failure(rows)
+                        if set(rows) != set(self._mode_ids()):
+                            error = "制动结果缺轴"
+                    except Exception as exc:
+                        error = str(exc) or "刹车调用失败"
+                        rows = mode_rows({}, self._mode_ids(), BRAKE, now=control_now(), error=error)
+                with self._brake_state_lock:
+                    self._brake_serial_done = serial
+                    self._mode_results = rows
+                    self._brake_applied = not error and serial == self._stop_serial
+                    self._brake_error = f"制动未确认 {error}" if error else ""
+                    self._servoing = False
+                    self._servo_idle.set()
+                    self._cancel_intents()
+                try:
+                    self._stop_recording()
+                except Exception as exc:
+                    self._writer_err = f"急停后录制收尾失败 {exc}"
 
     def _freeze_measured_pose(self) -> None:
+        """交接必须发出本次实测位置保持。缺少授权或被拒绝均不能报告交接成功。"""
+        problem = self._check_position_writer()
+        if problem:
+            raise RuntimeError(problem)
         robot = self._robot
-        if robot is None or not self.allow_motion:
-            return
-        if self._brake_latched:
-            self._apply_brake()
-            return
-        if bool(getattr(robot, "_estopped", False)):
-            self._send_zero_vel_hold()
-            return
-        name = _robot_state_name(robot)
-        if name in ("estop", "dead", "disconnected"):
-            if name == "estop":
-                logger.warning("SDK 仍为 ESTOP，尝试保持姿态前先 enable")
-            else:
-                return
-        err = self._ensure_enabled(allow_motor_reset=False)
-        if err:
-            logger.warning("冻结当前角失败: %s", err)
-            return
-        self._send_zero_vel_hold()
+        self._access.check(robot)
+        if robot.hold_position() is False:
+            raise RuntimeError("驱动拒绝保持当前姿态")
+        self._access.check(robot)
+        if self._adopt_measured_cmd() is None:
+            raise RuntimeError("保持后实测姿态未知")
 
-    def _run_teach_gravity(self, robot: Any, *, friction: bool) -> None:
-        """Same float loop as SDK ``test_fafu_motion_interactive.teach_record``.
+    def _ready_for_torque(self, robot, modes):
+        """在位置环让出前后都需要完整读数。切换期间以本次交接要求的模式为准。"""
+        self._access.check(robot)
+        reason = self.refuse_motion()
+        if reason:
+            return reason
+        if not self._user_enabled and not (self.backend == "sim" and self._flag_enabled(robot)):
+            return MOTION_NEEDS_ENABLE
+        state = _robot_state_name(robot)
+        if state != "idle" and not (state == "servoing" and self._servoing):
+            return f"机械臂状态异常（{state.upper() or '未知'}），无法启动重力/阻抗"
+        reason = self._float_modes_reason(self._samples(robot))
+        if reason:
+            return reason
+        error = self._axes_error(robot, modes)
+        return f"关节未就绪，无法进入重力/阻抗 {error}" if error else None
 
-        ``gravity_compensation_step`` when pinocchio loaded; otherwise
-        ``clip(G(q)+friction)`` + ``apply_compensation_torque``. No K/B/I.
-        Entry uses software ``damping_kd`` (``τ -= kd·v``) then fades to 0.
-        """
-        send = getattr(robot, "apply_compensation_torque", None)
-        # Fake implements missing names via __getattr__ as callable stubs.
-        # Only treat methods declared on the class as real SDK dynamics.
-        step = (
-            getattr(robot, "gravity_compensation_step", None)
-            if callable(getattr(type(robot), "gravity_compensation_step", None))
-            else None
-        )
-        compute = (
-            getattr(robot, "compute_compensation_torque", None)
-            if callable(getattr(type(robot), "compute_compensation_torque", None))
-            else None
-        )
-        use_step = bool(self._dyn_ready) and callable(step)
-        use_sdk_tau = bool(self._dyn_ready) and callable(compute) and callable(send)
-        if not use_step and not callable(send):
-            raise RuntimeError("控制器没有 apply_compensation_torque，无法下发重力力矩")
-        self._prepare_torque_send(robot)
-        friction_arg = self._teach_friction_arg(robot)
-        if friction_arg is not None:
-            try:
-                robot._friction_params = friction_arg
-            except Exception:
-                pass
-        n = self.n
-        period = 1.0 / TEACH_RATE_HZ
-        raw_lim = getattr(robot, "_dyn_tau_limit", None)
-        # SDK stores a numpy vector; ``or`` on that array raises ValueError.
-        lim = FAFU_TAU_LIMIT_NM if raw_lim is None else raw_lim
-        t0 = time.monotonic()
+    def _publish_modes(self, rows):
+        self._mode_results = rows
 
-        def _send(tau_nm: list[float], damp: float) -> None:
-            try:
-                send(tau_nm, damping_kd=damp)
-            except TypeError:
-                send(tau_nm)
-
-        try:
-            while not self._grav_stop.is_set():
-                tick = time.monotonic()
-                link_ok = getattr(robot, "_stream_link_ok", None)
-                if callable(link_ok):
-                    try:
-                        if not bool(link_ok()):
-                            logger.warning("重力环：链路断开，停止下发")
-                            break
-                    except Exception:
-                        pass
-                try:
-                    try:
-                        raw_v = list(robot.get_joint_velocities(prefer_cache=True))
-                    except Exception:
-                        raw_v = [0.0] * n
-                    max_v = max((abs(float(x)) for x in raw_v), default=0.0)
-                    kd = startup_damping_kd(tick - t0, max_v)
-
-                    if use_step and kd <= 1e-9:
-                        step(friction=friction)
-                    elif use_sdk_tau and kd > 1e-9:
-                        q = list(robot.get_joint_values(prefer_cache=True))
-                        v = list(robot.get_joint_velocities(prefer_cache=True))
-                        tau = apply_vel_damping(
-                            list(compute(q, v, friction=friction)), v, kd
-                        )
-                        _send(clip_tau(tau, lim), kd)
-                    elif use_step:
-                        step(friction=friction, damping_kd=kd)
-                    elif use_sdk_tau:
-                        q = list(robot.get_joint_values(prefer_cache=True))
-                        v = list(robot.get_joint_velocities(prefer_cache=True))
-                        send(compute(q, v, friction=friction))
-                    else:
-                        raw_q = list(robot.get_joint_values(prefer_cache=True))
-                        q = self._q_from_sdk(raw_q, robot, self._q_rad(self._last.q_deg))
-                        v = self._q_from_sdk(raw_v, robot, [0.0] * n)
-                        while len(q) < n:
-                            q.append(0.0)
-                        while len(v) < n:
-                            v.append(0.0)
-                        tau = compensation_torque(
-                            q,
-                            v,
-                            friction=friction,
-                            tau_limit=FAFU_TAU_LIMIT_NM,
-                            masses=self._grav_masses,
-                            coms=self._grav_coms,
-                            joints=self._grav_joints,
-                        )
-                        tau = clip_tau(apply_vel_damping(tau, v, kd), FAFU_TAU_LIMIT_NM)
-                        _send(self._vec_to_sdk(tau, robot), kd)
-                except Exception as exc:
-                    self._grav_err = str(exc)
-                    logger.exception("重力力矩下发失败")
-                    break
-                sleep_s = period - (time.monotonic() - tick)
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
-        finally:
-            if self._power_off_latched or self._connection_enable_pending:
-                return
-            if self._brake_latched:
-                try:
-                    self._apply_brake()
-                except Exception:
-                    logger.exception("重力环退出后急停刹车失败")
-                return
-            try:
-                _enable_present_motors(
-                    robot,
-                    gripper_id=self.gripper_id,
-                    extra=list(self._offline_ids),
-                    allow_motor_reset=False,
-                )
-            except Exception:
-                logger.warning("重力环退出后切位置模式失败", exc_info=True)
-            try:
-                self._send_zero_vel_hold()
-            except Exception:
-                logger.exception("重力环退出后姿态保持失败")
-
-    def _run_station_gravity(self, robot: Any, *, friction: bool, impedance: bool) -> None:
-        """200 Hz MIT feed-forward using station ``G(q)``. Does not call pinocchio.
-
-        Impedance only: G(q) + friction + K/B/I, hold the entry pose.
-        Gravity / Gra+Fri use ``_run_teach_gravity``.
-        """
-        send = getattr(robot, "apply_compensation_torque", None)
-        if not callable(send):
-            raise RuntimeError("控制器没有 apply_compensation_torque，无法下发重力力矩")
-        self._prepare_torque_send(robot)
-        n = self.n
-        period = 1.0 / 200.0
-        alpha = 0.4
-        max_dtau = 40.0 * period
-        vel_abort = 4.0
-        v_alpha = 0.3
-        hold_on_release = not impedance
-        k_soft = list(IMPEDANCE_K[:n])
-        b_soft = list(IMPEDANCE_B[:n])
-        i_soft = list(IMPEDANCE_I[:n])
-        while len(k_soft) < n:
-            k_soft.append(0.0)
-            b_soft.append(0.0)
-            i_soft.append(0.0)
-        try:
-            q_des = list(self._read_joint_q_rad(robot)[:n])
-        except Exception:
-            q_des = list(self._q_rad(self._last.q_deg))
-        while len(q_des) < n:
-            q_des.append(0.0)
-        integ = [0.0] * n
-        dragging = [False] * n
-        fast_time = [0.0] * n
-        slow_time = [0.0] * n
-        v_filt = [0.0] * n
-        tau_prev: list[float] | None = None
-        last_t = time.monotonic()
-        try:
-            while not self._grav_stop.is_set():
-                tick = time.monotonic()
-                link_ok = getattr(robot, "_stream_link_ok", None)
-                if callable(link_ok):
-                    try:
-                        if not bool(link_ok()):
-                            logger.warning("重力环：链路断开，停止下发")
-                            break
-                    except Exception:
-                        pass
-                try:
-                    raw_q = list(robot.get_joint_values(prefer_cache=True))
-                    raw_v = list(robot.get_joint_velocities(prefer_cache=True))
-                except Exception as exc:
-                    self._grav_err = str(exc)
-                    logger.exception("重力环读关节失败")
-                    break
-                q = self._q_from_sdk(raw_q, robot, self._q_rad(self._last.q_deg))
-                v = self._q_from_sdk(raw_v, robot, [0.0] * n)
-                while len(q) < n:
-                    q.append(0.0)
-                while len(v) < n:
-                    v.append(0.0)
-                if vel_abort > 0.0 and max(abs(x) for x in v) > vel_abort:
-                    logger.warning("重力环：速度跑飞保护 |v|=%.2f rad/s", max(abs(x) for x in v))
-                    break
-                dt = max(0.0, tick - last_t)
-                last_t = tick
-                for i in range(n):
-                    v_filt[i] = v_alpha * v[i] + (1.0 - v_alpha) * v_filt[i]
-                hold = lead_through_step(
-                    q,
-                    v,
-                    dt,
-                    q_des,
-                    integ,
-                    dragging,
-                    fast_time,
-                    slow_time,
-                    hold_on_release=hold_on_release,
-                    move_vel_thresh=MOVE_VEL_THRESH,
-                    enter_time=DRAG_ENTER_S,
-                    settle_time=DRAG_SETTLE_S,
-                    rest_thresh=REST_VEL_THRESH,
-                )
-                tau = compensation_torque(
-                    q,
-                    v,
-                    friction=friction,
-                    tau_limit=FAFU_TAU_LIMIT_NM,
-                    masses=self._grav_masses,
-                    coms=self._grav_coms,
-                    joints=self._grav_joints,
-                )
-                for i in range(n):
-                    tau[i] += k_soft[i] * (q_des[i] - q[i]) + b_soft[i] * (-v_filt[i])
-                    if dt > 0.0 and i_soft[i] > 0.0:
-                        if hold[i]:
-                            integ[i] += (q_des[i] - q[i]) * dt
-                        else:
-                            integ[i] *= 0.95
-                        cap = I_CLAMP_NM / max(i_soft[i], 1e-9)
-                        integ[i] = max(-cap, min(cap, integ[i]))
-                        tau[i] += i_soft[i] * integ[i]
-                tau = clip_tau(tau, FAFU_TAU_LIMIT_NM)
-                if tau_prev is not None:
-                    if alpha < 1.0:
-                        tau = [alpha * tau[i] + (1.0 - alpha) * tau_prev[i] for i in range(n)]
-                    tau = [
-                        max(tau_prev[i] - max_dtau, min(tau_prev[i] + max_dtau, tau[i]))
-                        for i in range(n)
-                    ]
-                tau_prev = list(tau)
-                try:
-                    send(self._vec_to_sdk(tau, robot))
-                except Exception as exc:
-                    self._grav_err = str(exc)
-                    logger.exception("重力力矩下发失败")
-                    break
-                sleep_s = period - (time.monotonic() - tick)
-                if sleep_s > 0:
-                    time.sleep(sleep_s)
-        finally:
-            if self._power_off_latched or self._connection_enable_pending:
-                return
-            if self._brake_latched:
-                try:
-                    self._apply_brake()
-                except Exception:
-                    logger.exception("阻抗环退出后急停刹车失败")
-                return
-            # Leave MIT. Position hold, never PWM-off / limp.
-            try:
-                _enable_present_motors(
-                    robot,
-                    gripper_id=self.gripper_id,
-                    extra=list(self._offline_ids),
-                    allow_motor_reset=False,
-                )
-            except Exception:
-                logger.warning("重力环退出后切位置模式失败", exc_info=True)
-            try:
-                self._send_zero_vel_hold()
-            except Exception:
-                logger.exception("重力环退出后姿态保持失败")
-
-    def _start_gravity_loop(self, *, friction: bool, impedance: bool) -> str | None:
+    def _start_torque(self, mode, *, restarting=False):
         robot = self._robot
-        if robot is None:
-            return "机械臂未连接"
-        missing = self._missing_arm_joint_ids(robot)
-        if missing:
-            return f"J1–J6 必须全部在线才能重力补偿（缺 {missing}）；夹爪可离线"
-        use_sdk = bool(self._dyn_ready)
-        if not use_sdk and not self._station_grav_ok():
-            return "真机力矩环未加载"
-        self._servo_intent = False
-        if not self._wait_servo_idle(1.0):
-            return "servo 未结束，无法进入重力/阻抗"
-        if not self._stop_gravity(join=True):
-            return "上一轮重力环未退出"
-        err = self._ensure_enabled(allow_motor_reset=False)
-        if err:
-            return err
-        self._grav_stop.clear()
-        self._grav_err = ""
-        n = self.n
-
-        def run_teach() -> None:
-            try:
-                self._run_teach_gravity(robot, friction=friction)
-            except Exception as exc:
-                self._grav_err = str(exc)
-                logger.exception("示教重力补偿环退出")
-
-        def run_sdk_impedance() -> None:
-            kwargs: dict[str, Any] = {
-                "friction": friction,
-                "rate_hz": 200.0,
-                "abort_check": lambda: self._grav_stop.is_set(),
-                "home_on_exit": False,
-                "hold_on_release": False,
-                "k_soft": list(IMPEDANCE_K[:n]),
-                "b_soft": list(IMPEDANCE_B[:n]),
-                "i_soft": list(IMPEDANCE_I[:n]),
-                "i_clamp": I_CLAMP_NM,
-                "move_vel_thresh": MOVE_VEL_THRESH,
-                "tau_lpf_alpha": 0.4,
-                "tau_slew_per_s": 40.0,
-            }
-            try:
-                robot.start_gravity_compensation(**kwargs)
-            except Exception as exc:
-                self._grav_err = str(exc)
-                logger.exception("阻抗补偿环退出")
-
-        def run_station_impedance() -> None:
-            try:
-                self._run_station_gravity(robot, friction=friction, impedance=True)
-            except Exception as exc:
-                self._grav_err = str(exc)
-                logger.exception("站控阻抗补偿环退出")
-
-        if impedance:
-            target = run_sdk_impedance if use_sdk else run_station_impedance
-            name = "fafu-impedance" if use_sdk else "station-impedance"
-            if not use_sdk:
-                logger.info("阻抗环使用站控 G(q)+K/B/I（未加载 pinocchio）")
-        else:
-            target = run_teach
-            name = "fafu-teach-gravity" if use_sdk else "station-teach-gravity"
-            logger.info(
-                "重力环按 SDK 示教：gravity_compensation_step / G(q) 100Hz friction=%s pinocchio=%s",
-                friction,
-                use_sdk,
-            )
-        self._grav_th = threading.Thread(target=target, name=name, daemon=True)
-        self._grav_th.start()
-        time.sleep(0.08)
-        if self._grav_err:
-            err = self._grav_err
-            self._grav_th = None
-            return f"重力/阻抗环启动失败: {err}"
-        if self._grav_th is None or not self._grav_th.is_alive():
-            return "重力/阻抗环未能启动"
+        if not self._wait_servo_idle(1.) or not self._stop_gravity():
+            return "上一写线程未退出，拒绝力矩接管"
+        entry = self._active_modes(robot) if restarting else (POSITION,)
+        error = self._ready_for_torque(robot, entry)
+        if error:
+            return error
+        ticket = self._access.check(robot)
+        job = TorqueJob(mode, self._access, ticket, self._binding, self._dyn_ready, entry,
+                        self._samples, self._vec_to_sdk, self._publish_modes)
+        session = TorqueSession()
+        with self._access.commit(robot):
+            if self._power_off_latched or self._power_off_requested or self._connection_enable_pending:
+                return "使能已变化，拒绝力矩接管"
+            self._torque = session
+            session.start(job)
+        reason = session.startup_error()
+        self._access.check(robot)
+        if reason:
+            if not session.shutdown():
+                reason += "，写线程仍在退出"
+            self._fail_writer(f"重力/阻抗环启动失败 {reason}")
+            return self._writer_err or reason
         return None
 
+    def _leave_mit_for_position(self) -> str | None:
+        device = self._robot
+        try:
+            self._access.check(device)
+            problem = self._axes_error(device, (POSITION, MIT))
+            if problem:
+                return problem
+            if native_feedback(device):
+                try:
+                    rows = device.exit_mit()
+                finally:
+                    with self._access.commit(device):
+                        self._publish_modes(dict(device.mode_results))
+            else:
+                rows = mode_rows(self._samples(device), range(1, 7), POSITION, now=control_now())
+                with self._access.commit(device):
+                    self._publish_modes(rows)
+            failures = mode_failure(rows)
+            if set(rows) != set(range(1, 7)) or failures:
+                return "退出重力后位置环未确认 " + (failures or "缺轴")
+            return self._axes_error(device)
+        except Exception as exc:
+            return f"退出重力后未能恢复位置环 {exc}"
+
     def _reenter_position(self) -> str | None:
-        """Stop float/impedance, enable, and hold the measured pose (no jump)."""
         self._servo_intent = False
-        if not self._stop_gravity(join=True):
+        if not self._stop_gravity():
             return "重力环未退出，拒绝 Position 接管"
         if not self._wait_servo_idle(1.0):
             return "servo 未结束，拒绝 Position 接管"
         robot = self._robot
-        if robot is None or not self.allow_motion:
-            return None
-        self._freeze_measured_pose()
+        self._access.check(robot)
+        if self._brake_latched:
+            return "急停锁存中"
+        problem = self._leave_mit_for_position()
+        if problem:
+            return problem
+        try:
+            self._freeze_measured_pose()
+        except Exception as exc:
+            return f"位置保持未确认 {exc}"
         self._hold_latched = True
         return None
 
     def _recover_dead_gravity(self) -> None:
-        """Gravity thread exited while ctrl_mode still float. Hold; do not servo_j into MIT."""
-        err = self._grav_err or "重力/阻抗环已退出"
-        logger.warning("重力环线程已结束，切回位置保持: %s", err)
-        self._grav_th = None
-        if self._ctrl_mode in FLOAT_MODES:
-            self._ctrl_mode = "Position"
-        self._servo_intent = False
-        self._hold_latched = True
-        if self._power_off_latched or self._connection_enable_pending:
+        """故障退出不允许旧线程或控制拍自动重启位置写入。"""
+        if self._torque.stop.is_set():
             return
-        if self._brake_latched:
-            try:
-                self._apply_brake()
-            except Exception:
-                logger.exception("重力环异常退出后急停刹车失败")
-            self._writer_err = f"重力环结束: {err}"
-            return
-        try:
-            self._freeze_measured_pose()
-        except Exception:
-            logger.exception("重力环异常退出后冻结姿态失败")
-        self._writer_err = f"重力环结束: {err}"
+        self._fail_writer(self._torque.error or "重力/阻抗环意外退出")
 
     def park_joint_path(self) -> None:
-        """Stop a timed joint path on the command already sent.
-
-        Replacing that command with feedback makes one reverse velocity step.
-        The position loop then loses the torque that was holding the arm, and
-        gravity drops it before the next pose can catch it. A simulator path
-        that never published a servo command still freezes the plant.
-        """
+        """放弃后续路径。伺服中保留已发目标，未启动伺服时首次写入仍须复核实测。"""
+        self._joint_action.end("末点移动已松开")
         following = bool(self._home_path)
         parked_on_command = bool(self._parked and self._servo_intent and self._servo_cmd_rad)
         cmd = list(self._servo_cmd_rad) if self._servo_cmd_rad else None
@@ -3775,145 +1797,265 @@ class FafuArm(ArmAdapter):
         self._freeze_needed = False
         self._note_stream()
 
-    def hold(self, *, abort_path: bool = False) -> None:
+    def _cancel_gripper(self):
+        """取消结果只来自实际设备能力。真机没有已验证的取消手段，禁止猜测保持或松爪。"""
+        status, error = self._grip.cancel(self._robot.cancel_gripper if self._is_fake() else None)
+        if error:
+            if self._interruption.get("status") not in ("stopping", "unknown"):
+                self._interruption = {"id": uuid.uuid4().hex, "requested_at": control_now(),
+                                      "grip_id": self._grip.serial, "need_gripper": True}
+            self._interruption.update(status="unknown", gripper="unknown", reason="夹爪停止未确认 " + error)
+        return status
+
+    @guarded_command
+    def interrupt(self, *, pause=False, require_gripper=False):
+        """停止推进，随后在控制拍内按独立实测确认。不得从未知状态生成新的运动。"""
+        if self._interruption.get("status") == "unknown":
+            return self._interruption["reason"]
+        if self._interruption.get("status") == "stopping":
+            if not pause:
+                self._abort_replay(hold=False)
+                self._interruption["pause"] = False
+            return None
+        if self._ctrl_mode != "Position" or self._float_writer_active():
+            return "请先明确退出重力或阻抗模式"
+        now = control_now()
+        replay = self._replay
+        needs_grip = bool(require_gripper or self._grip.inflight or self._grip.pending
+                          or (replay and replay.path.channel.active))
+        request = {"id": uuid.uuid4().hex, "status": "stopping", "requested_at": now,
+                   "need_gripper": needs_grip, "pause": pause, "grip_id": self._grip.serial}
+        self._interruption = request
+        self._joint_action.end("已请求暂停" if pause else "已请求停止")
+        self._stop_window.reset()
+        self._home_path = []
+        if pause and replay is not None:
+            replay.paused_at = now
+            self._replay_result = replay.snapshot("pausing")
+        else:
+            self._abort_replay(hold=False)
+        request["gripper"] = self._cancel_gripper()
+        try:
+            if request["gripper"] == "unknown":
+                raise ValueError(request["reason"])
+            if self._writer_err or self._connection_enable_pending or self._power_off_latched:
+                raise ValueError(self._writer_err or "未确认使能")
+            samples = self._samples(self._robot)
+            for mid in range(1, 8 if needs_grip else 7):
+                problem = samples[mid].problem(control_now())
+                if problem:
+                    raise ValueError(f"M{mid} {problem}")
+            q = checked_degrees([samples[i].degrees for i in range(1, 7)], self.limits, "停止位置")
+            with self._access.commit(self._robot):
+                request.update(request_deg=q, request_grip=samples[7].degrees if needs_grip else None)
+                self._stream_q_rad = self._q_rad(q)
+                self._servo_cmd_rad = list(self._stream_q_rad)
+                self._target_deg = list(q)
+                self._freeze_needed = False
+                self._servo_intent = self._parked = self._hold_latched = True
+                self._note_stream()
+            return None
+        except (ValueError, RuntimeError, KeyError, OSError) as exc:
+            reason = str(exc) if "停止未确认" in str(exc) else f"停止未确认 {exc}"
+            request.update(status="unknown", reason=reason)
+            self._fail_writer(reason)
+            return reason
+
+    def _confirm_interruption(self, samples):
+        info, now = self._interruption, control_now()
+        if now - info["requested_at"] > ARRIVAL_TIMEOUT_S:
+            raise ValueError("停止未确认，关节或夹爪未稳定")
+        if info.get("after") is None:
+            return
+        group = [samples[i] for i in range(1, 8 if info["need_gripper"] else 7)]
+        for sample in group:
+            reason = sample.problem(now)
+            if reason:
+                raise ValueError(f"停止未确认 M{sample.motor_id} {reason}")
+        valid = all(abs(sample.deg_s) <= STILL_DEG_S for sample in group)
+        if info["need_gripper"]:
+            valid &= abs(samples[7].degrees-info["request_grip"]) <= GRIP_TOL_DEG
+        if self._stop_window.update(group, now, valid, after=info["after"]):
+            with self._access.commit(self._robot):
+                info.update(status="confirmed", confirmed_at=now, stopped_deg=[s.degrees for s in group[:6]],
+                            stopped_grip=samples[7].degrees if info["need_gripper"] else None)
+                if self._replay and self._replay.paused_at is not None:
+                    self._replay_result = self._replay.snapshot("paused")
+
+    @guarded_command
+    def resume_replay(self, operation):
+        replay = self._replay
+        if not replay or replay.operation != operation or replay.paused_at is None:
+            return "回放检查点不存在"
+        request = self._interruption
+        if request.get("status") != "confirmed" or request["gripper"] not in ("idle",):
+            return "停止或夹爪结果不允许直接继续"
+        err = self._authorize_motion()
+        if err:
+            return err
+        samples = self._samples(self._robot)
+        if not at_pose(samples, request["stopped_deg"]):
+            return "关节偏离暂停位置"
+        if replay.path.channel.active:
+            sample = samples[7]
+            if sample.problem(control_now()) or abs(sample.degrees-request["stopped_grip"]) > GRIP_TOL_DEG:
+                return "夹爪偏离暂停位置"
+        if replay.phase == "approach":
+            self._start_approach(replay.path, replay.approach_speed)
+        else:
+            q, _ = replay.path.sample(replay.cursor)
+            if not at_pose(samples, list(map(math.degrees, q))):
+                return "实测偏离保留的轨迹点，请停止并重新预检"
+        with self._access.commit(self._robot):
+            replay.resume(control_now())
+            self._replay_result = replay.snapshot()
+        return None
+
+    def hold(self, *, abort_path: bool = False):
+        boolean(abort_path, "中止路径")
         if not self.allow_motion or self._robot is None:
             return
-        if self._power_off_latched or self._connection_enable_pending:
-            self._servo_intent = False
-            self._pending_grip = None
-            self._freeze_needed = False
-            self._hold_latched = True
-            self._parked = True
+        if self._brake_latched or self._power_off_latched or self._connection_enable_pending:
+            self._servo_intent = self._freeze_needed = False
+            return
+        if self._ctrl_mode != "Position" or self._float_writer_active():
+            # 切模式必须走逐轴回读流程，普通松键不能冒充切回 Position。
             return
         if abort_path:
-            self._abort_replay(hold=False)
-            self._home_path = []
-            if not self._brake_latched:
-                # A path may have moved the plant without updating the old
-                # stream target (notably the simulator's native path runner).
-                # Stop/pause must hold feedback, never return to that old target.
-                self._adopt_measured_cmd()
-                self._hold_latched = False
-        elif self._home_path or self._replay_frames:
-            return
-        if self._brake_latched:
-            self._servo_intent = False
-            self._freeze_needed = False
-            self._parked = True
-            return
-        if (
-            self._hold_latched
-            and not self._servoing
-            and not self._servo_intent
-            and not self._freeze_needed
-            and not self._float_writer_active()
-        ):
-            return
-        was_float = self._ctrl_mode in FLOAT_MODES
-        self._pending_grip = None
-        self._stop_gravity(join=False)
-        # Keep the 100 Hz servo_j hold. Ending the session here is what made
-        # keyboard/slider/home look like a twitch then a dead arm.
-        self._hold_stream_pose()
-        if was_float:
-            self._ctrl_mode = "Position"
+            return self.interrupt()
+        if not (self._home_path or self._replay or self._hold_latched):
+            self._hold_stream_pose()
+
+    def abort_unverified_motion(self, reason: str, *, require_gripper=False) -> None:
+        """本拍已失去授权。即使下一次读数恢复，也不能让队列中的旧指令进入写者。"""
+        if self._access.closing or self._brake_latched or self._access.latched:
+            return  # 断开和急停有独立的撤销路径。
+        # 撤销排队的目标不等于已发帧产生的运动结束，也不能补齐作业要求的 M7 证据。
+        unknown = self._servoing or self._grip.inflight or require_gripper
+        if unknown and self._interruption.get("status") not in ("unknown", "stopping"):
+            self._interruption = {"id": uuid.uuid4().hex, "requested_at": control_now(),
+                                  "status": "unknown", "reason": "停止未确认 " + reason,
+                                  "grip_id": self._grip.serial, "need_gripper": require_gripper}
+        self._fail_writer(self._writer_err or reason)
+
+    def has_motion_target(self) -> bool:
+        """区分尚需撤销的动作与只在保持已确认位置的伺服会话。"""
+        return bool(self._home_path or self._joint_action.active or self._replay or self._grip.pending or self._grip.inflight
+                    or (self._servo_intent and not self._parked))
+
+    def has_pending_motion(self) -> bool:
+        """控制拍异常时只能查看现有意图，不可再读取设备或提交保持动作。"""
+        return bool(self._servo_intent or self._servoing or self._home_path or self._replay or
+                    self._grip.pending or self._grip.inflight or self._writer_busy or self._rec or
+                    self._torque.active)
+
+    @property
+    def _writer_busy(self):
+        return self._servo_writer.locked()
 
     def servo(self, dt: float) -> None:
-        robot = self._robot
-        if robot is None:
+        # 同一控制拍覆盖采样、写入、仿真推进和录制。重复进入不排队补发。
+        if not self._servo_writer.acquire(blocking=False):
             return
-        self._servo_dt = max(0.0, min(0.05, float(dt)))
-        if self.allow_motion:
-            if self._power_off_latched or self._connection_enable_pending:
+        try:
+            robot = self._robot
+            if robot is None or self._access.closing or self._brake_latched:
+                return
+            with self._access.use(robot):
+                self._servo_tick(robot, dt)
+        except Revoked:
+            return
+        finally:
+            self._servo_writer.release()
+
+    def _servo_tick(self, robot, dt):
+        self._servo_dt = min(0.05, number(dt, "控制周期", lo=0))
+        simulated = None
+        if self.allow_motion and not self._brake_latched:
+            rec = self._rec
+            if rec and not self._power_off_latched:
+                if self._is_fake():
+                    # 仿真的 dt 是刚过去的一拍。先验证健康，推进仿真后再给本拍实测打时间戳。
+                    simulated = rec
+                    self._servo_dt = min(self._servo_dt, rec.simulated_interval(control_now()))
+                    self._record_tick(validate_only=True)
+                else:
+                    self._record_tick()
+            try:
                 self._flush_writer()
-            elif self._brake_latched:
-                self._apply_brake()
-            else:
-                self._record_tick()
-                self._flush_writer()
-            if self._brake_latched and not self._power_off_latched:
-                self._apply_brake()
+            except Revoked:
+                raise
+            except Exception as exc:
+                self._fail_writer(str(exc) or type(exc).__name__)
+                return
+        self._access.check(robot)
         step = getattr(robot, "step", None)
         if callable(step):
-            step(dt)
+            step(self._servo_dt)
+        if simulated is not None and simulated is self._rec and simulated.accepting:
+            self._record_tick()
 
-    def _drop_gripper_from_servo(self, robot: Any) -> None:
-        _force_silent_gripper_offline(robot)
-        if self.has_gripper and int(self.gripper_id) in set(self._offline_ids):
-            try:
-                robot._gripper_online = False
-            except Exception:
-                pass
+    def _verify_servo_origin(self, robot, *, planned):
+        """首个发送段使用本次会话的实测起点。已预检的路径若偏离起点则取消。"""
+        measured = self._read_joint_q_rad(robot)
+        if planned:
+            if not self._near_q(self._servo_cmd_rad, measured, math.radians(JOINT_TOL_DEG)):
+                raise RuntimeError("伺服开始前实测起点变化，需重新准备路径")
+        elif not self._parked:
+            self._geometry().require(list(map(math.degrees, measured)),
+                                     [list(map(math.degrees, self._stream_q_rad))], "跟随首次发送")
+        with self._access.commit(robot):
+            if not planned and self._parked:
+                self._stream_q_rad = list(measured)
+                self._target_deg = list(map(math.degrees, measured))
+            self._servo_cmd_rad = list(measured)
 
     def _start_servo_session(self, robot: Any, opts: Any) -> str | None:
-        """Open SDK servo. A bad gripper must not leave _servoing false."""
-        self._publish_enable_authority()
-        self._drop_gripper_from_servo(robot)
-        extra = list(self._offline_ids)
-        if getattr(robot, "_ht", None) is not None:
-            try:
-                _prepare_live_servo_session(
-                    robot,
-                    gripper_id=self.gripper_id,
-                    extra=extra,
-                )
-            except Exception as exc:
-                logger.warning("准备伺服会话失败，仍尝试 servo_start: %s", exc)
+        """SDK 报告同一会话从空闲变为运行后，才允许进入第一帧。"""
         try:
-            robot.servo_start(opts)
-            self._servoing = True
-            self._servo_idle.clear()
-            self._writer_err = ""
+            conflict = writer_problem(robot, servo_owned=False)
+            if conflict:
+                return conflict
+            if native_feedback(robot):
+                robot.joint_snapshot((robot.MODE_POSITION,))
+            self._access.check(robot)
+            if robot.servo_start(opts) is False:
+                raise RuntimeError("驱动拒绝启动伺服")
+            conflict = writer_problem(robot, servo_owned=True)
+            if conflict:
+                raise RuntimeError(conflict)
+            with self._access.commit(robot):
+                self._servoing = True
+                self._servo_idle.clear()
             return None
         except Exception as exc:
-            if self._sdk_servoing(robot):
-                self._servoing = True
-                self._servo_idle.clear()
-                self._writer_err = ""
-                return None
-            logger.warning("servo_start 首次失败，去掉夹爪后重试: %s", exc)
-            try:
-                robot._gripper_online = False
-            except Exception:
-                pass
-            self._drop_gripper_from_servo(robot)
-            if getattr(robot, "_ht", None) is not None:
-                try:
-                    _prepare_live_servo_session(
-                        robot,
-                        gripper_id=self.gripper_id,
-                        extra=list(self._offline_ids) + (
-                            [int(self.gripper_id)] if self.has_gripper else []
-                        ),
-                    )
-                except Exception:
-                    pass
-            try:
-                robot.servo_start(opts)
-                self._servoing = True
-                self._servo_idle.clear()
-                self._writer_err = ""
-                return None
-            except Exception as exc2:
-                if self._sdk_servoing(robot):
-                    self._servoing = True
-                    self._servo_idle.clear()
-                    self._writer_err = ""
-                    return None
-                logger.exception("servo_start 失败")
-                return f"servo_start 失败: {exc2}"
+            self._servoing = state_flag(robot, "is_servoing") is not False
+            self._writer_err = f"servo_start 失败: {exc}"
+            return self._writer_err
+
+    def _fail_writer(self, reason):
+        if self._brake_latched or self._access.closing:
+            return
+        self._writer_err = str(reason)
+        self._joint_action.end(self._writer_err, failed=True)
+        if self._grip.inflight and self._interruption.get("gripper") != "unknown":
+            self._cancel_gripper()
+        if self._interruption.get("status") == "stopping":
+            self._interruption.update(status="unknown", reason="停止未确认 " + self._writer_err)
+        if self._interruption.get("status") == "unknown" and "停止未确认" not in self._writer_err:
+            stopped = self._interruption["reason"]
+            self._writer_err = stopped if self._writer_err in stopped else f"{self._writer_err}，{stopped}"
+        logger.error("停止普通写入 %s", self._writer_err)
+        self._grip.revoke(str(reason))
+        if self._replay:
+            self._replay_result.update(status="failed", reason=str(reason))
+        self._cancel_intents()
+        self._connection_enable_pending = True
+        self._servoing = self._servoing and state_flag(self._robot, "is_servoing") is not False
+        if not self._servoing:
+            self._servo_idle.set()
 
     def _flush_writer(self) -> None:
-        robot = self._robot
-        if robot is None or not self.allow_motion:
-            return
-        self._writer_busy = True
-        try:
-            self._flush_writer_locked()
-        finally:
-            self._writer_busy = False
-
-    def _flush_writer_locked(self) -> None:
         robot = self._robot
         if robot is None or not self.allow_motion:
             return
@@ -3922,182 +2064,121 @@ class FafuArm(ArmAdapter):
                 self._finish_power_off()
             return
         if self._brake_latched:
-            self._apply_brake()
             return
+        conflict = self._writer_conflict()
+        if conflict:
+            raise RuntimeError(conflict)
         if self._float_writer_active():
             return
-        if self._grav_th is not None and not self._grav_th.is_alive():
-            self._grav_th = None
-            if self._ctrl_mode in FLOAT_MODES:
-                self._recover_dead_gravity()
-                return
+        if self._torque.thread is not None and self._ctrl_mode in FLOAT_MODES and not self._torque.stop.is_set():
+            self._recover_dead_gravity()
+            return
+        replay = self._replay
+        replaying = replay is not None and replay.paused_at is None
         following_path = bool(self._home_path)
-        replaying = bool(self._replay_frames)
+        stopping = self._interruption.get("status") == "stopping"
+        need_samples = replaying or self._grip.monitoring or stopping or self._joint_action.confirming
+        samples = self._samples(robot) if need_samples else {}
+        if self._joint_action.confirming:
+            with self._access.commit(robot):
+                self._joint_action.observe(samples, control_now())
+        if stopping:
+            self._confirm_interruption(samples)
+        if self._grip.monitoring:
+            simulated = self._is_fake()
+            with self._access.commit(robot):
+                self._grip.observe(samples[self.gripper_id], control_now(), simulated=simulated)
+        if replaying:
+            self._advance_replay(replay, samples)
         if following_path:
             self._advance_home()
-        elif replaying:
-            self._advance_replay()
-        elif (
+        elif not replaying and (
             self._servo_intent
             and self._stream_q_rad is not None
             and not self._parked
-            and (time.monotonic() - self._stream_rx_mono) > STREAM_IDLE_S
+            and (control_now() - self._stream_rx_mono) > STREAM_IDLE_S
         ):
             self._hold_stream_pose()
-        if self._servoing and not self._sdk_servoing(robot):
-            self._servoing = False
         if self._servo_intent and self._stream_q_rad is not None:
             self._freeze_needed = False
-            if (
-                self._user_enabled
-                and self._position_loss_noted
-                and not self._servoing
-                and not self._sdk_servoing(robot)
-                and time.monotonic() >= self._enable_retry_mono
-            ):
-                self._enable_retry_mono = time.monotonic() + ENABLE_RETRY_GAP_S
-                try:
-                    _enable_present_motors(
-                        robot,
-                        gripper_id=self.gripper_id,
-                        extra=list(self._offline_ids),
-                        allow_motor_reset=False,
-                    )
-                except Exception:
-                    logger.warning("位置环恢复失败", exc_info=True)
-            err = self._ensure_enabled(allow_motor_reset=False)
-            if err and (
-                self._present_joints_enabled(robot) or _vendor_partial_axis_text(err)
-            ):
-                logger.warning("忽略使能报错，在线轴继续: %s", err)
-                self._writer_err = ""
-                err = None
+            err = self._check_position_writer()
             if err:
-                logger.warning("servo 使能失败: %s", err)
-                self._writer_err = "" if err == ENABLE_UNCONFIRMED else err
-                name = _robot_state_name(robot)
-                if name in ("dead", "disconnected"):
-                    self._servo_intent = False
-                    self._home_path = []
-                    self._abort_replay(hold=False)
-                    self._freeze_needed = True
-            elif self._user_enabled or self._servoing or self._present_joints_enabled(robot):
-                if not self._servoing:
-                    opts = self._make_servo_opts()
-                    err_start = self._start_servo_session(robot, opts)
-                    if err_start:
-                        logger.warning("servo_start 失败: %s", err_start)
-                        self._writer_err = err_start
-                        if not self._home_path and not replaying:
-                            self._servo_intent = False
-                            self._freeze_needed = True
-                if self._servoing and self._servo_intent:
-                    if self._brake_latched:
-                        self._apply_brake()
-                        return
-                    try:
-                        q_send = list(self._stream_q_rad)
-                        # Path following already speed-limits with synchronized
-                        # joints. Independent per-axis slew toward a far vertex
-                        # is what made 复位 stop-start twitch.
-                        if not self._is_fake() and not following_path:
-                            if not replaying:
-                                q_send = self._slew_live_cmd(q_send, self._servo_dt)
-                            elif self._replay_t0 is None or (
-                                self._servo_cmd_rad is not None
-                                and self._max_abs_delta(self._servo_cmd_rad, q_send) > math.radians(3.5)
-                            ):
-                                q_send = self._slew_live_cmd(q_send, self._servo_dt)
-                        sent = robot.servo_j(self._q_to_sdk(q_send, robot))
-                    except Exception as exc:
-                        logger.exception("servo_j 失败")
-                        self._writer_err = f"servo_j 失败: {exc}"
-                        if not self._user_enabled:
-                            ended = self._end_servo()
-                            self._hold_stream_pose()
-                            if not ended:
-                                self._freeze_needed = True
-                    else:
-                        if sent is False:
-                            reason = getattr(robot, "_servo_aborted_reason", None) or "servo_j 未发送"
-                            logger.warning("servo_j 拒绝: %s", reason)
-                            self._writer_err = str(reason)
-                            if self._user_enabled:
-                                # One rejected frame must not servo_end: that
-                                # blocks the writer and drops position mode.
-                                # If the SDK session is already gone, the next
-                                # tick opens a new one without motor_reset.
-                                if not self._sdk_servoing(robot):
-                                    self._servoing = False
-                            elif self._home_path or replaying:
-                                pass
-                            else:
-                                ended = self._end_servo()
-                                self._hold_stream_pose()
-                                if not ended:
-                                    self._freeze_needed = True
-                        else:
-                            self._writer_err = ""
-                            self._servo_cmd_rad = list(q_send)
-        elif self._servoing:
-            self._end_servo()
+                raise RuntimeError(err)
+            if not self._servoing:
+                self._verify_servo_origin(robot, planned=following_path or replaying or stopping)
+                err = self._start_servo_session(robot, self._make_servo_opts())
+                if err:
+                    raise RuntimeError(err)
+            q_send = six(self._stream_q_rad, "伺服目标")
+            if (not self._is_fake() or self._rec) and not following_path and not replaying:
+                q_send = self._slew_live_cmd(q_send, self._servo_dt)
+            goal_deg = checked_degrees(list(map(math.degrees, q_send)), self.limits, "伺服目标")
+            # 控制拍可能跨过插值拐点。复核相邻两次实际目标的直连段，停止保持除外。
+            if self._servo_cmd_rad and not stopping and q_send != self._servo_cmd_rad:
+                self._geometry().require(list(map(math.degrees, self._servo_cmd_rad)), [goal_deg], "发送段")
+            self._access.check(robot)
+            try:
+                sent = robot.servo_j(self._q_to_sdk(q_send, robot))
+            except Exception as exc:
+                raise RuntimeError(f"servo_j 失败 {exc}") from exc
+            if sent is not True:
+                raise RuntimeError(getattr(robot, "_servo_aborted_reason", "") or "servo_j 未发送")
+            with self._access.commit(robot):
+                self._joint_serial += 1
+                self._joint_sent_at = control_now()
+                if following_path and not replaying:
+                    self._joint_action.sent(self._joint_serial, self._joint_sent_at, not self._home_path)
+                if stopping and self._interruption.get("after") is None:
+                    self._interruption["after"] = self._joint_sent_at
+                self._servo_cmd_rad = list(q_send)
+                if replaying and self._replay is replay:
+                    replay.sent(self._joint_sent_at, approaching=bool(self._home_path))
+        elif self._servoing and not self._end_servo():
+            raise RuntimeError(self._writer_err or "结束伺服失败")
         if self._freeze_needed:
             if not self._servoing:
                 self._freeze_measured_pose()
             self._freeze_needed = False
             self._hold_latched = True
-        grip = self._pending_grip
-        self._pending_grip = None
+        grip = self._grip.pending
         if grip is not None:
             self._apply_pending_grip(grip)
 
-    def _grip_kwargs(self) -> dict[str, Any]:
-        return {"block": False, "effort": int(clip_gripper_effort(self._gripper_effort))}
-
-    def _apply_pending_grip(self, grip: tuple[str, Any]) -> None:
+    def _apply_pending_grip(self, grip: GripRequest) -> None:
         robot = self._robot
-        if robot is None:
-            return
-        kind, value = grip
         try:
-            offline = self._gripper_offline_reason(robot)
-            if offline:
-                if not (self._replay_frames or self._replay_t0 is not None):
-                    self._writer_err = offline
-                return
-            err = self._ensure_enabled(allow_motor_reset=False)
-            if err:
-                logger.warning("夹爪使能失败: %s", err)
-                self._writer_err = f"夹爪: {err}"
-                return
-            cmd = self._grip_kwargs()
-            if kind == "open":
-                if value:
-                    robot.open_gripper(**cmd)
-                    self._gripper_deg = float(self.gripper_limits[1])
-                else:
-                    robot.close_gripper(**cmd)
-                    self._gripper_deg = float(self.gripper_limits[0])
-                self._grip_open = bool(value)
-                self._grip_cmd_deg = float(self.gripper_limits[1 if value else 0])
-                self._writer_err = ""
-                return
-            lo, hi = self.gripper_limits
-            deg = max(lo, min(hi, float(value)))
-            control = getattr(robot, "gripper_control", None)
-            if callable(control):
-                control(math.radians(deg), is_radians=True, **cmd)
-            elif deg >= 0.5 * (lo + hi):
-                robot.open_gripper(**cmd)
+            problem = self._check_position_writer() or self._gripper_offline_reason(robot)
+            if problem:
+                raise RuntimeError(problem)
+            sample = self._samples(robot)[self.gripper_id]
+            reason = sample.problem(control_now())
+            if reason:
+                raise RuntimeError(reason)
+            cmd = {"block": False, "effort": grip.effort}
+            with self._access.commit(robot):
+                if not self._grip.dispatch(grip):
+                    return  # 预检期间撤销或替换了队列，不可复活旧目标。
+            if grip.kind == "angle":
+                result = robot.gripper_control(math.radians(grip.target_deg), is_radians=True, **cmd)
             else:
-                robot.close_gripper(**cmd)
-            self._gripper_deg = deg
-            self._grip_open = deg >= 0.5 * (lo + hi)
-            self._grip_cmd_deg = deg
-            self._writer_err = ""
+                result = (robot.open_gripper if grip.kind == "open" else robot.close_gripper)(**cmd)
+            if result is False:
+                raise RuntimeError("驱动拒绝夹爪指令")
+            with self._access.commit(robot):
+                accepted = self._grip.sent(grip, sample, control_now())
+            if not accepted:
+                raise RuntimeError("夹爪调用返回时目标已撤销，停止未确认")
+        except Revoked:
+            raise
         except Exception as exc:
-            logger.exception("夹爪指令失败")
-            self._writer_err = f"夹爪指令失败: {exc}"
+            self._grip.failed(grip, str(exc))
+            if self._is_fake() and self._grip.snapshot().get("cancel_status") == "unknown":
+                # 迟到或部分成功的模拟写入仍可能改变目标。清掉它，保留停止未知的结论。
+                try:
+                    robot.cancel_gripper()
+                except Exception:
+                    logger.exception("模拟器未能清除迟到的夹爪目标")
+            raise RuntimeError(f"夹爪 M7 发送失败 {exc}") from exc
 
     def _end_stream(self, timeout: float | None = None) -> str | None:
         """Ask the 100 Hz tick to close servo, then allow move_j / home / path.
@@ -4118,6 +2199,7 @@ class FafuArm(ArmAdapter):
             return "servo 未结束，请稍候再发关节/复位/路点"
         return None
 
+    @guarded_command
     def apply_targets(
         self,
         q_deg: list[float],
@@ -4126,41 +2208,38 @@ class FafuArm(ArmAdapter):
         *,
         safe_shoulder: bool = True,
     ) -> str | None:
+        boolean(stream, "跟随")
+        boolean(safe_shoulder, "肩关节避障")
         blocked = self.refuse_motion()
         if blocked:
             logger.warning("忽略关节目标: %s", blocked)
             return blocked
         if self._float_writer_active() or self._ctrl_mode in ("Gravity", "Gra+Fri"):
             return "重力/阻抗环运行中请先切回 Position"
-        if self._replay_frames:
-            self._abort_replay(hold=False)
-            self._home_path = []
-        if stream and self._home_path:
-            return None
+        if self._replay:
+            return "请先停止回放"
         robot = self._robot
-        q_deg = self._clip_deg(q_deg)
-        if stream and self._parked:
-            meas = [math.degrees(x) for x in (self._servo_cmd_rad or [])]
-            if not meas and robot is not None:
-                try:
-                    meas = [math.degrees(x) for x in self._read_joint_q_rad(robot)]
-                except Exception:
-                    meas = list(self._target_deg)
-            if self._near_q(self._q_rad(q_deg), self._q_rad(meas), math.radians(STREAM_RESTART_DEG)):
-                return None
-            self._parked = False
-        if not stream:
-            self._parked = False
-            self._home_path = []
-        self._target_deg = list(q_deg)
-        q_rad = self._q_rad(q_deg)
-        self._hold_latched = False
-        self._freeze_needed = False
+        err = self._authorize_motion()
+        if err:
+            return err
+        q_deg = checked_degrees(q_deg, self.limits)
+        speed_deg_s = number(speed_deg_s, "关节速度", lo=0.01, hi=180)
+        if stream and (self._home_path or self._joint_action.active):
+            return "正在执行关节路径，请先停止"
         if stream:
-            self.set_teleop_speed(speed_deg_s)
-            self._stream_q_rad = q_rad
-            self._servo_intent = True
-            self._note_stream()
+            current = self._servo_cmd_rad if self._servoing and self._servo_cmd_rad else self._read_joint_q_rad(robot)
+            self._geometry().require(list(map(math.degrees, current)), [q_deg], "关节跟随")
+            goal = self._q_rad(q_deg)
+            if self._parked and self._near_q(goal, current, math.radians(STREAM_RESTART_DEG)):
+                return None
+            with self._access.commit(robot):
+                self._parked = False
+                self.set_teleop_speed(speed_deg_s)
+                self._target_deg = list(q_deg)
+                self._hold_latched = self._freeze_needed = False
+                self._stream_q_rad = goal
+                self._servo_intent = True
+                self._note_stream()
             return None
         # Sim used to servo_end (~120 ms) then move_j. That extra wait, plus
         # independent-axis crawl, made the twin lag the live arm. Same 100 Hz
@@ -4172,7 +2251,7 @@ class FafuArm(ArmAdapter):
         if safe_shoulder:
             wps = [self._q_rad(p) for p in self._shoulder_safe_waypoints(now, q_deg)]
         else:
-            wps = [self._q_rad(self._clip_deg(q_deg))]
+            wps = [self._q_rad(q_deg)]
         self._start_joint_path(wps, speed_deg_s)
         return None
 
@@ -4182,14 +2261,32 @@ class FafuArm(ArmAdapter):
             # A page change / slider release must never start a position
             # writer while the arm is being led by hand.
             return
-        if self._home_path or self._replay_frames:
+        if self._home_path or self._replay or not self._servo_intent or self._parked:
             return
         self._hold_stream_pose()
 
+    def _queue_gripper(self, kind, target, effort=None):
+        checked = self._checked_effort(effort) if effort is not None else None
+        with self._access.commit(self._robot):
+            if self._interruption.get("status") in ("stopping", "unknown"):
+                raise ValueError("停止未确认")
+            if self._connection_enable_pending or self._power_off_latched or self._writer_err:
+                raise ValueError(self._writer_err or ENABLE_UNCONFIRMED)
+            value = self._gripper_effort if checked is None else checked
+            serial = self._grip.queue(kind, float(target), value, control_now())
+            self._gripper_effort = value
+            self._hold_latched = False
+            return serial
+
+    def _checked_effort(self, effort):
+        return gripper_effort(effort, self._gripper_effort_limit)
+
+    @guarded_command
     def set_gripper_effort(self, effort: int) -> str | None:
-        self._gripper_effort = clip_gripper_effort(effort)
+        self._gripper_effort = self._checked_effort(effort)
         return None
 
+    @guarded_command
     def set_gripper_open(self, open_: bool, effort: int | None = None) -> str | None:
         blocked = self._authorize_motion()
         if blocked:
@@ -4197,36 +2294,31 @@ class FafuArm(ArmAdapter):
             return blocked
         if self._float_writer_active():
             return "重力/阻抗环运行中请先切回 Position 再动夹爪"
-        if effort is not None:
-            self._gripper_effort = clip_gripper_effort(effort)
         robot = self._robot
         if robot is not None:
             blocked_g = self._gripper_offline_reason(robot)
             if blocked_g:
                 return blocked_g
-        self._hold_latched = False
-        self._pending_grip = ("open", bool(open_))
-        self._grip_cmd_deg = float(self.gripper_limits[1 if open_ else 0])
+        if not isinstance(open_, bool):
+            return "开合状态必须是布尔值"
+        self._queue_gripper("open" if open_ else "close", self.gripper_limits[1 if open_ else 0], effort)
         return None
 
+    @guarded_command
     def set_gripper_deg(self, deg: float, effort: int | None = None) -> str | None:
         blocked = self._authorize_motion()
         if blocked:
             return blocked
         if self._float_writer_active():
             return "重力/阻抗环运行中请先切回 Position 再动夹爪"
-        if effort is not None:
-            self._gripper_effort = clip_gripper_effort(effort)
         robot = self._robot
         if robot is not None:
             blocked_g = self._gripper_offline_reason(robot)
             if blocked_g:
                 return blocked_g
         lo, hi = self.gripper_limits
-        value = max(lo, min(hi, float(deg)))
-        self._hold_latched = False
-        self._pending_grip = ("deg", value)
-        self._grip_cmd_deg = value
+        value = number(deg, "夹爪目标", lo=lo, hi=hi)
+        self._queue_gripper("angle", value, effort)
         return None
 
     def _advance_home(self) -> None:
@@ -4241,32 +2333,21 @@ class FafuArm(ArmAdapter):
             return
         if not self._home_path:
             return
-        dt = max(1e-4, min(0.05, float(self._servo_dt or 0.0)))
-        step = math.radians(self._teleop_deg_s) * dt
-        cur = self._servo_cmd_rad
-        if cur is None:
-            robot = self._robot
-            try:
-                cur = self._read_joint_q_rad(robot) if robot else None
-            except Exception:
-                cur = None
-            if cur is None:
-                cur = list(self._home_path[0])
+        dt = min(0.05, number(self._servo_dt, "插补周期", lo=0))
+        step = min(self._live_servo_caps()[1], math.radians(self._teleop_deg_s) * dt)
+        cur = (six(self._servo_cmd_rad) if self._servo_cmd_rad is not None
+               else self._read_joint_q_rad(self._robot))
         remaining = step
         while self._home_path and remaining > 1e-12:
             goal = self._home_path[0]
             dist = self._max_abs_delta(cur, goal)
-            if dist <= 1e-6:
-                self._home_path.pop(0)
-                continue
-            if dist <= remaining:
-                cur = list(goal) if len(goal) >= self.n else self._interp_q(cur, goal, 1.0)
+            if dist <= remaining + 1e-12:
+                cur = six(goal)
                 remaining -= dist
                 self._home_path.pop(0)
             else:
                 cur = self._interp_q(cur, goal, remaining / dist)
                 remaining = 0.0
-        self._servo_cmd_rad = list(cur)
         self._stream_q_rad = list(cur)
         self._servo_intent = True
         self._parked = False
@@ -4274,7 +2355,7 @@ class FafuArm(ArmAdapter):
         if self._home_path:
             self._target_deg = [math.degrees(x) for x in self._home_path[-1]]
             return
-        if self._replay_frames and self._replay_t0 is None:
+        if self._replay:
             self._parked = False
             self._hold_latched = False
             self._servo_intent = True
@@ -4284,6 +2365,7 @@ class FafuArm(ArmAdapter):
         self._hold_latched = True
         self._target_deg = [math.degrees(x) for x in cur]
 
+    @guarded_command
     def home(self, speed_deg_s: float) -> str | None:
         blocked = self.refuse_motion()
         if blocked:
@@ -4294,13 +2376,12 @@ class FafuArm(ArmAdapter):
         robot = self._robot
         if robot is None:
             return "机械臂未连接"
-        self._abort_replay(hold=False)
-        self._hold_latched = False
-        self._parked = False
+        if self._replay:
+            return "请先停止回放"
         err = self._authorize_motion()
         if err:
             return err
-        spd = min(float(speed_deg_s), HOME_MAX_DEG_S)
+        spd = min(number(speed_deg_s, "复位速度", lo=0.01, hi=180), HOME_MAX_DEG_S)
         try:
             q_meas = self._read_joint_q_rad(robot)
         except Exception as exc:
@@ -4308,8 +2389,6 @@ class FafuArm(ArmAdapter):
         if self._servoing and self._servo_cmd_is_current():
             q_now = [math.degrees(x) for x in self._servo_cmd_rad or q_meas]
         else:
-            self._servo_cmd_rad = list(q_meas)
-            self._stream_q_rad = list(q_meas)
             q_now = [math.degrees(x) for x in q_meas]
         wps = [self._q_rad(p) for p in self._home_waypoints_deg(q_now)]
         # Use the same timed writer in simulation and on hardware. A native
@@ -4318,76 +2397,70 @@ class FafuArm(ArmAdapter):
         self._start_joint_path(wps, spd)
         return None
 
+    @guarded_command
     def set_ctrl_mode(self, mode: str) -> str | None:
+        if not self._model_lock.acquire(blocking=False):
+            return "正在切换模型或模式"
+        try:
+            return self._change_ctrl_mode(mode)
+        finally:
+            self._model_lock.release()
+
+    def _change_ctrl_mode(self, mode):
         blocked = self.refuse_motion()
         if blocked:
             return blocked
-        name = (mode or "Position").strip()
+        name = mode.strip() if isinstance(mode, str) else ""
         if name not in ("Position", "Gravity", "Gra+Fri", "Impedance"):
             return f"未知控制模式 {mode!r}"
-        if self._rec is not None and name != self._ctrl_mode:
+        if name in FLOAT_MODES:
+            error = self._authorize_motion()
+            if error:
+                return error
+        if self._rec is not None and self._rec.accepting and name != self._ctrl_mode:
             return "录制期间不能切换控制模式，请先停止录制"
         robot = self._robot
         if robot is None:
             return "机械臂未连接"
-        self._abort_replay(hold=False)
         prev = self._ctrl_mode
+        torque = name in FLOAT_MODES and self._use_sdk_float()
+        if torque:
+            error = self._ready_for_torque(robot, self._active_modes(robot))
+            if error:
+                return error
         if name == prev:
+            if torque and not self._float_writer_active():
+                return f"{name} 写线程未运行，请先复核设备状态并切回 Position"
             return None
-        if name in FLOAT_MODES:
-            if self._use_sdk_float():
-                missing = self._missing_arm_joint_ids(robot)
-                if missing:
-                    return f"J1–J6 必须全部在线才能重力补偿（缺 {missing}）；夹爪可离线"
-            if not self._float_modes_available():
-                return "真机力矩环未加载"
-        self._servo_intent = False
-        self._home_path = []
+        if self.has_motion_target() or self._interruption.get("status") == "stopping":
+            return "当前动作尚未结束，请先停止并确认再切换模式"
+        if name in FLOAT_MODES and not torque:
+            reason = self._float_modes_reason(self._samples(robot))
+            if reason:
+                return reason
+        # 前面已经拒绝在进行中的路径和回放。先确认原写者退出，再发布新会话。
         if prev in FLOAT_MODES or name == "Position":
-            err = self._reenter_position()
-            if err:
-                return err
+            problem = self._reenter_position()
+            if problem and not self._brake_latched and not self._float_writer_active():
+                self._fail_writer(problem)
         else:
-            err = self._end_stream(1.0)
-            if err:
-                return err
-        self._ctrl_mode = name
-        self._hold_latched = False
-        if name in ("Gravity", "Gra+Fri"):
-            if self._use_sdk_float():
-                try:
-                    err = self._ensure_enabled(allow_motor_reset=False)
-                    if err:
-                        self._ctrl_mode = "Position"
-                        return err
-                    if not self._gripper_offline_reason(robot):
-                        robot.open_gripper(**self._grip_kwargs())
-                        self._gripper_deg = float(self.gripper_limits[1])
-                        self._grip_open = True
-                        self._grip_cmd_deg = self._gripper_deg
-                except Exception as exc:
-                    logger.warning("切 Gravity 时开夹爪失败: %s", exc)
-                err = self._start_gravity_loop(friction=(name == "Gra+Fri"), impedance=False)
-                if err:
-                    self._ctrl_mode = "Position"
-                return err
-            opened = self.set_gripper_open(True)
-            if opened:
-                logger.warning("切 Gravity 时开夹爪: %s", opened)
-            return None
-        if name == "Impedance":
-            if self._use_sdk_float():
-                err = self._start_gravity_loop(friction=True, impedance=True)
-                if err:
-                    self._ctrl_mode = "Position"
-                return err
-            if hasattr(robot, "set_speed_scale"):
-                robot.set_speed_scale(0.35)
-            return None
-        if hasattr(robot, "set_speed_scale"):
-            robot.set_speed_scale(1.0)
+            problem = self._end_stream(1.)
+        if problem:
+            return problem
+        if torque:
+            error = self._start_torque(name)
+            if error:
+                return error
+        elif self._is_fake():
+            robot.set_speed_scale(.35 if name == "Impedance" else 1.)
+        with self._access.commit(robot):
+            if torque and not self._torque.ready:
+                return self._torque.error or "交接期间力矩线程已退出"
+            self._ctrl_mode = name
+            self._hold_latched = False
         return None
 
+    @guarded_command
     def teach_pose(self, q_deg: list[float]) -> str | None:
         blocked = self.refuse_motion()
         if blocked:
@@ -4400,34 +2473,52 @@ class FafuArm(ArmAdapter):
             return "滑条拖动仅用于仿真；真实机械臂请用手引导"
         if self._ctrl_mode not in ("Gravity", "Gra+Fri"):
             return "仿真拖动仅在 Gravity / Gra+Fri 模式可用"
-        self._servo_intent = False
-        self._home_path = []
+        blocked = self._authorize_motion()
+        if blocked:
+            return blocked
+        target = checked_degrees(q_deg, self.limits, "示教位置")
         if self._servoing:
-            self._end_servo()
-        if hasattr(robot, "teleport"):
-            robot.teleport(self._q_rad(self._clip_deg(q_deg)), is_radians=True)
-        self._target_deg = self._clip_deg(q_deg)
-        self._servo_cmd_rad = self._q_rad(self._target_deg)
-        self._stream_q_rad = list(self._servo_cmd_rad)
-        self._parked = True
+            return "伺服尚未退出"
+        robot.teleport(self._q_rad(target), is_radians=True)
+        with self._access.commit(robot):
+            self._servo_intent = False
+            self._home_path = []
+            self._target_deg = target
+            self._servo_cmd_rad = self._q_rad(target)
+            self._stream_q_rad = list(self._servo_cmd_rad)
+            self._parked = True
         return None
 
     def _fk_xyz_rot(self, q_rad: list[float], robot: Any) -> tuple[list[float], Any]:
         """End-effector pose. SDK FK needs pinocchio; station URDF IK does not."""
-        if self._dyn_ready:
-            fk = getattr(robot, "forward_kinematics", None)
-            if callable(fk):
-                try:
-                    pack = fk(q_rad, is_radians=True)
-                    pos = [float(x) for x in list(pack.get("position") or [])[:3]]
-                    ori = pack.get("rotation")
-                    if len(pos) == 3 and ori is not None:
-                        return pos, ori
-                except Exception:
-                    pass
-        pos, ori, _rpy = forward_pose(q_rad)
-        return [float(x) for x in pos], ori
+        q_rad = six(q_rad)
+        if self._model_error:
+            raise ValueError(self._model_error)
+        if self._dyn_ready and robot is not None:
+            pack = robot.forward_kinematics(q_rad, is_radians=True)
+            pos = vector(pack.get("position"), 3, "SDK 正解位置")
+            ori = pack.get("rotation")
+            if ori is None:
+                raise ValueError("SDK 正解缺少旋转矩阵")
+            return pos, as_rotation(ori)
+        pos, ori, _ = forward_pose(q_rad, model=self._model)
+        return pos, ori
 
+    def _cartesian_origin(self, robot, *, increment):
+        # 连续跟随沿用指令，避免对滞后的实测值重复叠加同一增量。
+        # 空闲后首次操作或停车姿态发生变化时，必须读取当前关节。
+        if self._servoing:
+            if increment and not self._parked and self._servo_intent and self._stream_q_rad is not None:
+                return six(self._stream_q_rad, "跟随目标")
+            if self._servo_cmd_is_current():
+                return six(self._servo_cmd_rad, "已发关节")
+        return self._read_joint_q_rad(robot)
+
+    def _cartesian_planner(self, robot):
+        solver = robot.inverse_kinematics if self._dyn_ready and not self._is_fake() else None
+        return CartesianPlanner(self._binding, lambda q: self._fk_xyz_rot(q, robot), solver)
+
+    @guarded_command
     def apply_cartesian(self, dxyz: list[float], drpy_deg: list[float]) -> str | None:
         blocked = self.refuse_motion()
         if blocked:
@@ -4437,129 +2528,34 @@ class FafuArm(ArmAdapter):
         robot = self._robot
         if robot is None:
             return "机械臂未连接"
-        # Key-up park must not abort home, but a new WASD press should.
-        # A leftover _home_path after 复位 also silently ate later keys.
-        self._abort_replay(hold=False)
-        self._home_path = []
-        self._parked = False
-        seed: list[float] | None = None
-        pos: list[float] | None = None
-        ori: Any = None
-        # Teleop must increment the *commanded* pose. IK from lagged measured q
-        # fights the interpolator and feels like seconds of delay.
-        # Lead with the stream target while the key is down so slew can catch
-        # up; park still freezes at the last sent pose.
-        if self._servo_intent and self._stream_q_rad is not None:
-            seed = list(self._stream_q_rad)
-            pos, ori = self._fk_xyz_rot(seed, robot)
-        elif not self._is_fake() and self._servo_cmd_rad is not None:
-            seed = list(self._servo_cmd_rad)
-            pos, ori = self._fk_xyz_rot(seed, robot)
-        if pos is None:
-            try:
-                seed = self._read_joint_q_rad(robot)
-            except Exception as exc:
-                return f"读关节失败: {exc}"
-            pos, ori = self._fk_xyz_rot(seed, robot)
-        dpos = [float(dxyz[i] if i < len(dxyz) else 0.0) for i in range(3)]
-        drpy = [math.radians(float(drpy_deg[i] if i < len(drpy_deg) else 0.0)) for i in range(3)]
-        want_ori = any(abs(x) > 1e-4 for x in drpy)
-        seed_rot = as_rotation(ori, is_euler=False)
-        q = step_cartesian(seed or [], dpos, drpy)
-        xyz, rot = apply_delta_pose(
-            pos,
-            seed_rot,
-            dpos,
-            drpy,
-        )
-        ori_tol = orientation_ack_tol_rad(orientation_error_rad(seed_rot, rot)) if want_ori else 0.0
+        blocked = self._authorize_motion()
+        if blocked:
+            return blocked
+        if self._replay:
+            return "请先停止回放"
+        try:
+            seed = self._cartesian_origin(robot, increment=True)
+        except Exception as exc:
+            return f"读关节失败 {exc}"
+        q = self._cartesian_planner(robot).increment(seed, dxyz, drpy_deg)
         if q is None:
-            q = self._solve_pose(xyz, rot, seed)
-        if q is None or (want_ori and orientation_error_rad(self._fk_xyz_rot(q, robot)[1], rot) > ori_tol):
-            # Keep holding the last pose. Ending servo here is what dropped
-            # the arm at a raised shoulder when IK failed mid-keypress.
             self._hold_stream_pose()
             return "IK 无解（末端超出工作空间或靠近奇异位，可先把 J2/J3 抬离零位）"
-        self._hold_latched = False
-        self._freeze_needed = False
-        self._stream_q_rad = q
-        self._servo_intent = True
-        self._parked = False
-        self._target_deg = [math.degrees(x) for x in q]
-        self._note_stream()
+        target = checked_degrees([math.degrees(x) for x in six(q, "逆解")], self.limits, "逆解限位")
+        if not self._lerp_clears_table(list(map(math.degrees, seed)), target):
+            return "笛卡尔增量工具端高度低于限制"
+        with self._access.commit(robot):
+            self._home_path = []
+            self._joint_action.end("关节路径已由手动笛卡尔操作替代")
+            self._hold_latched = self._freeze_needed = False
+            self._stream_q_rad = list(q)
+            self._servo_intent = True
+            self._parked = False
+            self._target_deg = target
+            self._note_stream()
         return None
 
-    def _solve_pose(self, xyz: list[float], rot: Any, seed: list[float] | None) -> list[float] | None:
-        candidates: list[list[float]] = []
-        robot = self._robot
-        if robot is not None and self._dyn_ready:
-            try:
-                solved = robot.inverse_kinematics(
-                    xyz,
-                    rot,
-                    is_euler=False,
-                    is_radians=True,
-                    init_q=seed,
-                    multi_init=False,
-                )
-                if solved is not None:
-                    candidates.append([float(x) for x in list(solved)[: self.n]])
-            except Exception as exc:
-                logger.warning("SDK IK 失败，改用站控 IK: %s", exc)
-        station = inverse_with_fallback(
-            xyz,
-            seed_rad=seed,
-            rotation=rot,
-            is_euler=False,
-            is_radians=True,
-            max_iter=80,
-        )
-        if station is not None:
-            candidates.append([float(x) for x in list(station)[: self.n]])
-        best: list[float] | None = None
-        best_err = 1e9
-        for q in candidates:
-            pos, _ori = self._fk_xyz_rot(q, robot)
-            err = xyz_err(pos, xyz)
-            if err < best_err:
-                best_err = err
-                best = q
-        if best is None or best_err > CART_POSE_TOL_M * 2.5:
-            return None
-        return best
-
-    def _cartesian_joint_path(
-        self, xyz: list[float], rot: Any, seed: list[float]
-    ) -> list[list[float]] | None:
-        pos0, _ori0 = self._fk_xyz_rot(seed, self._robot)
-        dist = xyz_err(pos0, xyz)
-        n = max(1, min(48, int(math.ceil(dist / 0.012))))
-        out: list[list[float]] = []
-        q = list(seed)
-        for i in range(1, n + 1):
-            t = i / float(n)
-            xyz_i = [pos0[j] + (xyz[j] - pos0[j]) * t for j in range(3)]
-            if i < n:
-                _p, r_keep, _rpy = forward_pose(q)
-                step = inverse_with_fallback(
-                    xyz_i,
-                    seed_rad=q,
-                    rotation=r_keep,
-                    is_euler=False,
-                    is_radians=True,
-                    max_iter=40,
-                )
-                if step is None:
-                    continue
-                q = [float(x) for x in step[: self.n]]
-            else:
-                step = self._solve_pose(xyz_i, rot, q)
-                if step is None:
-                    return None
-                q = step
-            out.append(list(q))
-        return out or None
-
+    @guarded_command
     def apply_cartesian_pose(
         self, xyz_m: list[float], rpy_deg: list[float], speed_deg_s: float
     ) -> str | None:
@@ -4571,66 +2567,23 @@ class FafuArm(ArmAdapter):
         robot = self._robot
         if robot is None:
             return "机械臂未连接"
-        self._abort_replay(hold=False)
-        self._parked = False
-        self._home_path = []
-        xyz = clip_cart_xyz(xyz_m)
-        rpy = clip_cart_rpy_deg(rpy_deg)
-        rot = rpy_to_matrix([math.radians(x) for x in rpy])
-        seed: list[float] | None = None
+        blocked = self._authorize_motion()
+        if blocked:
+            return blocked
+        if self._replay:
+            return "请先停止回放"
+        speed_deg_s = number(speed_deg_s, "笛卡尔运动速度", lo=.01, hi=180)
         try:
-            if not self._is_fake() and self._servo_cmd_rad is not None:
-                seed = list(self._servo_cmd_rad)
-            elif self._servo_intent and self._stream_q_rad is not None:
-                seed = list(self._stream_q_rad)
-            else:
-                seed = self._read_joint_q_rad(robot)
+            seed = self._cartesian_origin(robot, increment=False)
         except Exception as exc:
-            return f"读关节失败: {exc}"
-        if seed is None:
-            return "读关节失败"
-        while len(seed) < self.n:
-            seed.append(0.0)
-        _seed_pos, seed_ori = self._fk_xyz_rot(seed, robot)
-        ori_tol = orientation_ack_tol_rad(orientation_error_rad(seed_ori, rot))
-        path = self._cartesian_joint_path(xyz, rot, seed)
+            return f"读关节失败 {exc}"
+        path = self._cartesian_planner(robot).path(seed, xyz_m, rpy_deg)
         if not path:
-            # RPC thread (ACK). Never run Trac-IK on the 100 Hz WASD/servo tick.
-            try:
-                from robot_station.adapters.fafu_tracik import inverse_tracik
-
-                q_trac = inverse_tracik(xyz, rot, seed)
-            except Exception:
-                q_trac = None
-            if q_trac is None:
-                return "IK 无解（末端超出工作空间或靠近奇异位，可先把 J2/J3 抬离零位）"
-            path = [list(q_trac)]
-        q_goal = path[-1]
-        pos, ori_got = self._fk_xyz_rot(q_goal, robot)
-        if xyz_err(pos, xyz) > CART_POSE_TOL_M * 2.0:
-            return (
-                f"IK 未到目标（误差 {xyz_err(pos, xyz)*1000:.0f} mm）。"
-                "可先抬 J2/J3 再发，或减小步距。"
-            )
-        if orientation_error_rad(ori_got, rot) > ori_tol:
             return "IK 无解（末端超出工作空间或靠近奇异位，可先把 J2/J3 抬离零位）"
         self._start_joint_path(path, speed_deg_s)
         return None
 
-    def _rpy_from_pose(self, ori: Any, robot: Any) -> list[float]:
-        parsed = rotation_to_rpy(ori)
-        if parsed is not None:
-            return parsed
-        try:
-            fk = robot.forward_kinematics()
-            rpy = fk.get("rpy")
-            if rpy is not None:
-                return [float(x) for x in rpy]
-        except Exception:
-            pass
-        logger.warning("末端姿态不是 RPY 或 3x3，笛卡尔增量按零姿态处理")
-        return [0.0, 0.0, 0.0]
-
+    @guarded_command
     def run_path(
         self,
         waypoints_deg: list[list[float]],
@@ -4640,122 +2593,114 @@ class FafuArm(ArmAdapter):
         blocked = self.refuse_motion()
         if blocked:
             return blocked
-        if not waypoints_deg:
-            return "没有路点"
-        robot = self._robot
-        if self._float_writer_active() or self._ctrl_mode in ("Gravity", "Gra+Fri"):
-            return "重力/阻抗环运行中请先切回 Position 再跑路点"
-        self._abort_replay(hold=False)
+        if not waypoints_deg or len(waypoints_deg) > 500:
+            return "需要 1–500 个路点"
+        if self._float_writer_active() or self._ctrl_mode != "Position":
+            return "请先切回 Position 再跑路点"
+        if self._replay:
+            return "请先停止回放"
         err = self._authorize_motion()
         if err:
             return err
-        clipped = [self._clip_deg(q) for q in waypoints_deg]
-        speed = speed_deg_s
-        if durations_s:
-            max_delta = 0.0
-            prev = clipped[0]
-            for i, cur in enumerate(clipped[1:], start=1):
-                dt = float(durations_s[i] if i < len(durations_s) else durations_s[-1])
-                dt = max(0.15, dt)
-                delta = max(abs(cur[j] - prev[j]) for j in range(self.n))
-                max_delta = max(max_delta, delta / dt)
-                prev = cur
-            if max_delta > 0:
-                speed = max(5.0, min(80.0, max_delta))
-            speed = min(float(speed_deg_s), speed)
-        if self._is_fake():
-            err = self._end_stream()
-            if err:
-                return err
-            self._hold_latched = False
-            path = [self._q_rad(q) for q in clipped]
-            robot.move_jntspace_path(path, is_radians=True, speed=self._speed_pct(speed))
-            self._target_deg = list(clipped[-1])
-            return None
-        now = self._measured_deg()
-        expanded: list[list[float]] = []
-        prev = now
-        for cur in clipped:
-            for pose in self._shoulder_safe_waypoints(prev, cur):
+        points = [checked_degrees(q, self.limits, "路点") for q in waypoints_deg]
+        speed = number(speed_deg_s, "路点速度", lo=0.01, hi=180)
+        if durations_s is not None:
+            durations = vector(durations_s, len(points), "路点时长")
+            if any(dt <= 0 for dt in durations):
+                return "路点时长必须为正"
+            if len(points) > 1:
+                peak = max(self._max_abs_delta(a, b)/dt
+                           for a, b, dt in zip(points, points[1:], durations[1:]))
+                if peak:
+                    speed = min(speed, number(peak, "路点换算速度", lo=0.01))
+        prior = self._measured_deg()
+        expanded = []
+        for goal in points:
+            for pose in self._shoulder_safe_waypoints(prior, goal):
                 expanded.append(self._q_rad(pose))
-            prev = cur
-        if not expanded:
-            return "没有路点"
+                prior = pose
+        # 仿真与实机使用同一时间轴和浮点倍率，禁止转换为整数百分比再发起原生路径。
         self._start_joint_path(expanded, speed)
         return None
 
-    def emergency_stop(self) -> None:
-        """Engage SDK brake (MODE_BRAKE). Do not call SDK emergency_stop (MODE_STOP / free-spin)."""
-        fresh = not self._brake_latched
-        self._brake_latched = True
-        self._set_user_enabled(False)
-        self._stop_recording()
-        self._rec_entered_float = False
-        self._abort_replay(hold=False)
-        self._home_path = []
-        self._grav_stop.set()
-        self._servo_intent = False
-        self._pending_grip = None
-        self._parked = True
-        self._freeze_needed = False
-        self._hold_latched = True
-        self._adopt_measured_cmd()
-        if fresh:
+    def emergency_stop(self, *, background=False) -> None:
+        # 不等普通控制锁、文件 I/O、线程退出或模式回读。
+        with self._brake_state_lock:
+            if not self._brake_latched:
+                self._mode_results = {}
+            self._stop_serial += 1
+            self._brake_latched = True
             self._brake_applied = False
-        robot = self._robot
-        if robot is None or not self.allow_motion:
-            self._brake_applied = True
-            return
-        if not self._writer_busy:
-            try:
-                self._apply_brake()
-            except Exception:
-                logger.exception("急停刹车失败")
+            self._brake_error = "制动回读中"
+            self._access.latch()
+            self._cancel_intents()
+            if background:
+                if self._brake_th is None or not self._brake_th.is_alive():
+                    self._brake_th = threading.Thread(target=self._brake_worker, name="fafu-brake", daemon=True)
+                    self._brake_th.start()
+                return
+        self._apply_brake()
 
-    def resume_motion(self) -> None:
-        robot = self._robot
-        if robot is None or not self.allow_motion:
-            self._brake_latched = False
-            self._brake_applied = False
-            return
-        self._brake_latched = False
-        self._brake_applied = False
-        if self._power_off_latched or self._connection_enable_pending:
-            self._servo_intent = False
-            self._freeze_needed = False
-            return
-        self._stop_gravity(join=True)
-        self._abort_replay(hold=False)
-        self._servo_intent = False
-        self._home_path = []
-        self._ctrl_mode = "Position"
-        name = _robot_state_name(robot)
-        if name == "dead" and hasattr(robot, "recover"):
-            try:
-                robot.recover(confirm=True)
-            except Exception:
-                logger.exception("SDK recover 失败")
-        if name == "estop" and hasattr(robot, "resume"):
-            try:
-                robot.resume()
-            except Exception:
-                logger.exception("SDK resume 失败")
+    def _brake_worker(self):
+        while True:
+            self._apply_brake()
+            with self._brake_state_lock:
+                if self._stop_serial == self._brake_serial_done or not self._brake_latched:
+                    self._brake_th = None
+                    return
+
+    def resume_motion(self) -> str | None:
+        with self._brake_state_lock:
+            if not self._brake_latched:
+                return None
+            serial, epoch = self._stop_serial, self._access.epoch
+            robot = self._robot
+            if robot is not None and self.allow_motion and not self._brake_applied:
+                return self._brake_error or "制动尚未确认"
+        if not self._stop_gravity() or self._writer_busy:
+            return "写线程尚未退出"
         try:
-            err = self._ensure_enabled(allow_motor_reset=False)
-        except Exception:
-            logger.exception("急停解除后使能失败")
-            err = "急停解除后使能失败"
-        if err:
-            logger.warning("急停解除后使能失败: %s", err)
-            self._set_user_enabled(False)
-        else:
-            self._set_user_enabled(True)
-        self._adopt_measured_cmd()
-        self._hold_latched = True
-        self._parked = True
-        self._freeze_needed = True
+            with self._brake_lock:
+                self._access.require_idle()
+                if robot is not None and self.allow_motion:
+                    rows = self._verify_brakes(robot, retry=False)
+                    reason = mode_failure(rows)
+                    if reason or set(rows) != set(self._mode_ids()):
+                        with self._brake_state_lock:
+                            self._mode_results = rows
+                            self._brake_applied = False
+                            self._brake_error = "制动复核失败 " + (reason or "缺轴")
+                        return self._brake_error
+                    samples = self._samples(robot)
+                    for mid in self._mode_ids():
+                        sample = samples[mid]
+                        reason = sample.problem(control_now(), (BRAKE,))
+                        if reason or abs(sample.deg_s) > STILL_DEG_S:
+                            return f"M{mid} {reason or '未静止'}"
+                    if native_feedback(robot):
+                        robot.end_revoked_session(braked=True)
+                with self._brake_state_lock:
+                    if serial != self._stop_serial or robot is not self._robot:
+                        return "制动或连接代次已变化"
+                    self._access.resume(epoch)
+                    self._cancel_intents()
+                    self._brake_latched = self._brake_applied = False
+                    self._writer_err = self._brake_error = ""
+                    self._ctrl_mode = "Position"
+                    self._connection_enable_pending = True
+                    self._grip.reset()
+                    self._interruption = {}
+                    if robot is not None and self.allow_motion:
+                        self._target_deg = [samples[i].degrees for i in range(1, 7)]
+                        self._servo_cmd_rad = [math.radians(q) for q in self._target_deg]
+                        self._stream_q_rad = list(self._servo_cmd_rad)
+            return None
+        except Exception as exc:
+            return f"解除急停失败 {exc}"
 
+    @guarded_command
     def set_powered(self, on: bool) -> str | None:
+        boolean(on, "使能动作")
         blocked = self.refuse_motion(allow_disabled=True)
         if blocked:
             return blocked
@@ -4763,60 +2708,51 @@ class FafuArm(ArmAdapter):
         if robot is None:
             return "机械臂未连接"
         if on:
+            conflict = self._writer_conflict()
+            if conflict:
+                return conflict
+            if self._interruption.get("status") in ("unknown", "stopping"):
+                return "停止未确认，请核查设备状态"
             if self._power_off_requested:
                 return "正在去使能，请等待设备状态确认"
             if self._user_enabled and not self._power_off_latched and not self._connection_enable_pending:
-                self._publish_enable_authority()
-                return None
+                return self._writer_err or self._axes_error(robot)
+            if self._float_writer_active() or self._servoing or self._writer_busy:
+                return "旧写者仍在运行，请先确认停止状态"
             was_off = self._power_off_latched
-            was_pending = self._connection_enable_pending
-            self._connection_enable_pending = False
-            self._power_off_latched = False
-            self._hold_latched = False
-            err = self._ensure_enabled()
-            if err and self._present_joints_enabled(robot):
-                logger.warning("使能报错已忽略（在线轴已在位置环）: %s", err)
-                err = None
-            if err and _vendor_partial_axis_text(err):
-                try:
-                    _enable_present_motors(
-                        robot,
-                        gripper_id=self.gripper_id,
-                        extra=list(self._offline_ids),
-                    )
-                except Exception:
-                    logger.exception("在线轴补使能失败")
-                if self._present_joints_enabled(robot):
-                    logger.warning("SDK 全员使能失败已忽略，在线轴已切入位置环")
-                    err = None
-            if err:
-                self._power_off_latched = was_off
-                self._connection_enable_pending = was_pending
-                self._set_user_enabled(False)
-                return err
-            self._set_user_enabled(True)
-            self._writer_err = ""
-            self._adopt_measured_cmd()
-            # Cold enable used to leave no servo session. 发送位置 / follow
-            # then hit SDK servo_start → vendor enable() which still required
-            # the gripper. Start a parked hold so remaining joints are already
-            # in the 100 Hz writer.
+            err = self._request_enable()
+            with self._access.commit(robot):
+                if err:
+                    self._power_off_latched = was_off
+                    self._connection_enable_pending = not was_off
+                    self._set_user_enabled(False)
+                    return err
+                self._power_off_latched = self._connection_enable_pending = False
+                self._set_user_enabled(True)
+                self._writer_err = self._torque.error = ""
+                self._ctrl_mode = "Position"
+                self._hold_latched = False
+            if self._adopt_measured_cmd() is None:
+                self._fail_writer("使能后无法核实关节姿态")
+                return self._writer_err
             if not self._is_fake():
                 self._hold_stream_pose()
             return None
-        # The motion tick owns servo_start/j/end. Stage the shutdown here;
-        # waiting for the tick while holding MotionCore's arm lock deadlocks it.
-        self._connection_enable_pending = False
-        self._power_off_latched = True
-        self._power_off_requested = True
+
+        with self._access.commit(robot):
+            self._connection_enable_pending = False
+            self._power_off_latched = True
+            self._power_off_requested = True
+            self._torque.stop.set()
+        self._joint_action.end("已请求去使能")
         self._writer_err = ""
         self._servo_intent = False
-        self._pending_grip = None
+        # STOP 模式回读不能替代在途 M7 的取消确认，也不得留下旧的监测器。
+        self._cancel_gripper()
         self._freeze_needed = False
         self._home_path = []
         self._abort_replay(hold=False)
         self._stop_recording()
-        self._grav_stop.set()
         self._parked = True
         self._hold_latched = True
         return None
@@ -4830,29 +2766,42 @@ class FafuArm(ArmAdapter):
                 raise RuntimeError("设备已断开")
             if not self._stop_gravity(join=True):
                 raise RuntimeError("重力/阻抗环未退出")
-            self._servoing = bool(self._servoing or self._sdk_servoing(robot))
+            conflict = self._writer_conflict()
+            if conflict:
+                raise RuntimeError(conflict)
             if self._servoing and not self._end_servo():
                 raise RuntimeError("伺服会话未结束")
-            robot.disable()
-            states = robot.get_motor_states(prefer_cache=False)
-            missing = set(self._offline_ids)
-            ids = [mid for mid in self._sdk_joint_ids(robot) if mid not in missing]
-            absent = [mid for mid in ids if mid not in states]
-            failed = [mid for mid in ids if mid in states and int(states[mid].mode) != 0]
-            if self.has_gripper and self.gripper_id in states and int(states[self.gripper_id].mode) != 0:
-                failed.append(self.gripper_id)
-            if not ids or absent or failed:
-                raise RuntimeError(f"无法确认 STOP 模式（无反馈：{absent}，未停止：{failed}）")
+            before = self._samples(robot)
+            self._access.check(robot)
+            if robot.disable() is False:
+                raise RuntimeError("驱动拒绝 STOP")
+            self._access.check(robot)
+            if native_feedback(robot):
+                rows = dict(robot.mode_results)
+            else:
+                rows = mode_rows(self._samples(robot), self._mode_ids(), STOP, now=control_now(),
+                                 sent=True, previous=before)
+            with self._access.commit(robot):
+                self._mode_results = rows
+            failures = mode_failure(rows)
+            if failures or set(rows) != set(self._mode_ids()):
+                raise RuntimeError("无法确认 STOP 模式 " + (failures or "缺轴"))
             self._set_user_enabled(False)
             self._ctrl_mode = "Position"
             self._servo_cmd_rad = None
             self._stream_q_rad = None
-            self._writer_err = ""
+            self._writer_err = (self._interruption.get("reason", "")
+                                if self._interruption.get("status") == "unknown" else "")
         except Exception as exc:
-            self._writer_err = f"电机去使能未完成：{exc}"
+            if self._brake_latched:
+                return
+            if native_feedback(robot):
+                self._mode_results = dict(robot.mode_results)
+            self._writer_err = f"电机去使能未完成 {exc}"
             logger.error("%s", self._writer_err)
 
     def run_mapped_script(self, name: str) -> str | None:
+        """普通脚本只映射到已有的受控入口，急停不等待普通操作。"""
         op = map_script(name)
         if op is None:
             return (
@@ -4862,359 +2811,164 @@ class FafuArm(ArmAdapter):
         if op == "home":
             return self.home(self.default_speed)
         if op == "grip_open":
-            self.set_gripper_open(True)
-            return None
+            return self.set_gripper_open(True)
         if op == "estop":
             self.emergency_stop()
             return None
         return f"未实现脚本映射 {op}"
 
-    def _q_rad_from_states(self, states: dict, ids: list[int]) -> list[float]:
-        last_q = list(self._last.q_deg)
-        fake = self._is_fake()
-        out: list[float] = []
-        for i in range(self.n):
-            mid = int(ids[i]) if i < len(ids) else i + 1
-            fallback = math.radians(float(last_q[i] if i < len(last_q) else 0.0))
-            st = states.get(mid)
-            pos = getattr(st, "position", None) if st is not None else None
-            if pos is None:
-                out.append(fallback)
-                continue
-            if fake:
-                out.append(float(pos))
-            else:
-                out.append(math.radians(motor_position_to_deg(float(pos))))
-        return out
+    def _samples(self, robot) -> dict[int, MotorSample]:
+        return self._sample_batch(robot)[0]
 
-    def _apply_enable_latch(self, raw: bool) -> bool:
-        """Report a confirmed enable until the user disables, stops, or disconnects.
-
-        Mode samples flap while the servo watchdog is briefly starved. That
-        must not revoke the enable or the lamp follows the flap.
-        """
-        if not self._user_enabled:
-            self._enabled_lost_since = None
-            self._position_loss_noted = False
-            return raw
-        if raw:
-            self._enabled_lost_since = None
-            self._position_loss_noted = False
-            return True
-        now = time.monotonic()
-        if self._enabled_lost_since is None:
-            self._enabled_lost_since = now
-        elif (
-            not self._position_loss_noted
-            and now - self._enabled_lost_since >= ENABLE_LOSS_HOLD_S
-        ):
-            self._position_loss_noted = True
-            logger.warning("位置环持续丢失，保持使能授权，写者将不复位地尝试恢复")
-            if not self._writer_err:
-                self._writer_err = "位置环丢失，已使能仍保留；正在尝试恢复位置模式"
-        return True
-
-    def _joints_enabled(self, states: dict, ids: list[int], robot: Any) -> bool:
-        seen = 0
-        for mid in ids:
-            st = states.get(int(mid))
-            if st is None:
-                continue
-            seen += 1
-            if int(getattr(st, "mode", 0) or 0) != 0x0A:
-                return False
-        if seen:
-            return True
-        return self._flag_enabled(robot)
-
-    def _motor_rows(self, states: dict, ids: list[int], ok: list[bool], *, link_up: bool = True) -> list[dict]:
-        rows: list[dict] = []
-        mids = list(ids) if ids else list(range(1, self.n + 1))
-        for i in range(self.n):
-            mid = int(mids[i]) if i < len(mids) else i + 1
-            st = states.get(mid) if link_up else None
-            online = bool(link_up) and st is not None and bool(getattr(st, "online", True))
-            fault = int(getattr(st, "fault", 0) or 0) if st is not None else (0 if not link_up else 1)
-            mode = int(getattr(st, "mode", 0) or 0) if st is not None else 0
-            rows.append(
-                {
-                    "id": mid,
-                    "name": f"J{i + 1}",
-                    "online": online,
-                    "ok": bool(ok[i]) if i < len(ok) else False,
-                    "fault": fault,
-                    "fault_text": motor_fault_text(fault) if fault else "正常",
-                    "mode": _motor_mode_name(mode),
-                }
-            )
+    def _sample_batch(self, robot, *, link_up=True) -> tuple[dict[int, MotorSample], bool]:
+        """保留原生同批次实测与 M7 撤权结果，避免混用两次缓存。"""
+        ids = list(range(1, 7))
         if self.has_gripper:
-            gst = states.get(self.gripper_id) if link_up else None
-            rows.append(
-                {
-                    "id": int(self.gripper_id),
-                    "name": "夹爪",
-                    "online": bool(link_up) and gst is not None and bool(getattr(gst, "online", True)),
-                    "ok": gst is not None and not bool(getattr(gst, "fault", 0)),
-                    "fault": int(getattr(gst, "fault", 0) or 0) if gst is not None else 1,
-                    "fault_text": motor_fault_text(int(getattr(gst, "fault", 0) or 0)) if gst is not None else "离线",
-                    "mode": _motor_mode_name(int(getattr(gst, "mode", 0) or 0) if gst is not None else 0),
-                }
-            )
+            ids.append(self.gripper_id)
+        native = native_feedback(robot)
+        driver = robot is not None and getattr(robot, "_ht", None) is not None
+        observed = control_now()
+        states, authorized = {}, False
+        if robot is not None and link_up:
+            if native:
+                states, authorized = robot.cached_control_feedback()
+            else:
+                states = (_cached_motor_map(robot, ids) if driver else
+                          robot.get_motor_states(prefer_cache=True))
+                authorized = self._user_enabled or self._is_fake()
+        source = "driver" if native else ("simulation" if self.backend == "sim" else "adapter")
+        # 原生年龄以冻结状态的 field_ages_ms 调用时刻为准，取数耗时已在其中。
+        # 内存设备提供的是读取时的固定年龄，仍须加上读取期间的耗时。
+        joint_limits = self.limits
+        samples = {
+            mid: motor_sample(states.get(mid), mid, f"{source}/{self._session_id}",
+                              control_now() if native else observed,
+                              limits=self.gripper_limits if mid == 7 else joint_limits[mid-1])
+            for mid in ids
+        }
+        return samples, self.has_gripper and authorized is True
+
+    def _motor_rows(self, samples: dict[int, MotorSample]) -> list[dict]:
+        rows = []
+        for mid, state in samples.items():
+            fault, mode = state.fault, state.mode
+            fault_text = "未知" if fault is None else motor_fault_text(fault) if fault else "正常"
+            rows.append({
+                "id": mid, "name": "夹爪" if mid == self.gripper_id else f"J{mid}",
+                "online": not state.reason, "ok": not state.reason and not state.limit_error and fault == 0,
+                "fault": fault, "fault_text": fault_text,
+                "mode": _motor_mode_name(mode) if mode is not None else "unknown",
+                **state.wire(),
+            })
         return rows
 
+    def _detached_view(self):
+        view = self._offline_snapshot()
+        view.link_err = self._link_error or self._closing_error or "USB/总线已断开"
+        view.writer_error = self._closing_error or self._writer_err
+        view.control_epoch = self._access.epoch
+        return view
+
     def poll(self) -> ArmSnap:
-        with self._lock:
-            robot = self._robot
-            extra = {
-                "limits": [list(p) for p in self.limits],
-                "gripper_limits": list(self.gripper_limits),
-                "dyn_ready": self._dyn_ready,
-                "grav_active": self._grav_th is not None and self._grav_th.is_alive(),
-                "float_ok": self._float_modes_available(),
-                "float_reason": self._float_modes_reason(),
-                "gripper_effort": int(clip_gripper_effort(self._gripper_effort)),
-                "gripper_nm_per_raw": gripper_torque_scale(robot, self.gripper_id),
-                "serial_port": str(getattr(robot, "port", "") or "") if self.backend == "fafu" else "",
-                "link_err": self._link_error if robot is None else "",
-            }
-            extra.update(self._traj_snap())
-            extra.update(self._urdf_snap())
-        drop_live = False
-        if robot is None:
-            snap = ArmSnap(
-                online=False,
-                backend=self.backend,
-                enabled=False,
-                n=self.n,
-                q_deg=list(self._last.q_deg),
-                target_deg=list(self._last.target_deg),
-                ok=[False] * self.n,
-                gripper_open=self._last.gripper_open,
-                has_gripper=self.has_gripper,
-                moving=False,
-                ee_m=self._last.ee_m,
-                ee_rpy_deg=self._last.ee_rpy_deg,
-                ctrl_mode=self._ctrl_mode,
-                gripper_deg=self._last.gripper_deg,
-                tau_raw=list(self._last.tau_raw),
-                **extra,
-            )
-            self._last = snap
-            return snap
+        # 只在进入/退出时登记读者。慢读取期间可撤销控制权，关闭要等旧读者交还引用。
+        with self._readers_idle:
+            robot, session = self._robot, self._session_id
+            if robot is None or self._access.closing:
+                return self._detached_view()
+            self._readers += 1
         try:
-            ids = list(self._full_joint_ids)[: self.n] or list(getattr(robot, "joint_motor_ids", []))[: self.n]
-            lookup = list(ids)
-            if self.has_gripper:
-                lookup.append(int(self.gripper_id))
-            live_ht = not self._is_fake() and getattr(robot, "_ht", None) is not None
-            states: dict = {}
-            if live_ht:
-                # Cache only. SDK get_motor_states(prefer_cache=True) falls back
-                # to a 100 ms blocking read per missing id and starves polling.
-                states = _cached_motor_map(robot, lookup)
-            else:
-                try:
-                    raw_states = robot.get_motor_states(prefer_cache=True)
-                    states = raw_states if isinstance(raw_states, dict) else {}
-                except Exception:
-                    states = {}
-            q_rad: list[float]
-            if live_ht:
-                self._q_fb_err = ""
-                q_rad = self._q_rad_from_states(states, self._full_joint_ids or ids)
-            else:
-                try:
-                    raw_q = list(robot.get_joint_values(prefer_cache=True))
-                    self._q_fb_err = ""
-                    q_rad = self._q_from_sdk(raw_q, robot, self._q_rad(self._last.q_deg))
-                except Exception as exc:
-                    msg = str(exc)
-                    if self._q_fb_err != msg:
-                        self._q_fb_err = msg
-                        logger.warning("部分关节无反馈，整臂仍视为已连接: %s", exc)
-                    q_rad = self._q_rad_from_states(states, self._full_joint_ids or ids)
-            feedback_deg = [math.degrees(float(x)) for x in q_rad[:self.n]]
-            # Live USB reads can lag the motor command by a cache tick. The
-            # twin should track the last servo_j we sent while a session is
-            # open; otherwise the 3D arm trails the metal arm.
-            if (
-                not self._is_fake()
-                and self._servo_cmd_rad is not None
-                and (self._servoing or self._home_path or self._replay_frames)
-            ):
-                q_rad = list(self._servo_cmd_rad[: self.n])
-            q_deg = [math.degrees(float(x)) for x in q_rad[: self.n]]
-            while len(q_deg) < self.n:
-                q_deg.append(0.0)
-            ok = [True] * self.n
-            moving = False
-            tau_raw = [0] * self.n
-            try:
-                if live_ht:
-                    moving = any(
-                        abs(float(getattr(states.get(int(mid)), "velocity", 0) or 0)) > 0.02
-                        for mid in ids
-                        if states.get(int(mid)) is not None
-                    )
-                else:
-                    vels = list(robot.get_joint_velocities(prefer_cache=True))
-                    moving = any(abs(float(v)) > 0.02 for v in vels[: self.n])
-            except Exception:
-                moving = False
-            # The station's timed path is still executing even when the
-            # simulator (or a low-speed hardware cache sample) reports zero
-            # instantaneous velocity between servo setpoints.
-            moving = moving or bool(self._home_path or self._replay_frames)
-            try:
-                if not ids:
-                    ids = list(getattr(robot, "joint_motor_ids", []))[: self.n]
-                for i, mid in enumerate(ids):
-                    st = states.get(mid)
-                    if st is None:
-                        ok[i] = False
-                        continue
-                    fault = getattr(st, "fault", 0)
-                    ok[i] = not bool(fault)
-                    tau_raw[i] = int(getattr(st, "torque", 0) or 0)
-                if self.has_gripper:
-                    gst = states.get(self.gripper_id)
-                    if gst is not None:
-                        pos = getattr(gst, "position", None)
-                        if pos is not None:
-                            self._gripper_deg = motor_position_to_deg(float(pos))
-            except Exception:
-                pass
-            link_up = bool(self._is_fake() or _hardware_link_up(robot))
-            motors = self._motor_rows(states, ids, ok, link_up=link_up)
-            online_ids = [int(m["id"]) for m in motors if m.get("online")]
-            if online_ids:
-                self._offline_ids = [int(m["id"]) for m in motors if not m.get("online")]
-                try:
-                    robot._station_offline_ids = list(self._offline_ids)
-                except Exception:
-                    pass
-            if (
-                self.has_gripper
-                and not self._is_fake()
-                and int(self.gripper_id) in set(self._offline_ids)
-            ):
-                try:
-                    robot._gripper_online = False
-                except Exception:
-                    pass
-            if not link_up:
-                extra["link_err"] = extra.get("link_err") or "USB/总线已断开"
-                ok = [False] * self.n
-                enabled = False
-                moving = False
-                self._set_user_enabled(False)
-            else:
-                extra["link_err"] = ""
-                if self._q_fb_err:
-                    extra["link_err"] = self._q_fb_err
-                # Prefer cached joint modes. SDK is_enabled() may block-read every
-                # motor (including gripper) and stall the 100 Hz servo watchdog.
-                # Missing axes must not force enabled=false for the ones that are up.
-                if ids and states:
-                    enabled = self._joints_enabled(states, ids, robot)
-                else:
-                    enabled = self._flag_enabled(robot)
-                enabled = self._apply_enable_latch(enabled)
-            tgt = list(self._target_deg) if self.allow_motion else list(q_deg)
-            extra_tgt = getattr(robot, "_tgt_rad", None)
-            # Fake servo_j exposes the next interpolated setpoint, not the
-            # requested endpoint. Report the same final target as live control.
-            if extra_tgt is not None and not self._servo_intent:
-                tgt = [math.degrees(float(x)) for x in extra_tgt[: self.n]]
-            lo_g = float(self.gripper_limits[0])
-            hi_g = float(self.gripper_limits[1])
-            if self._is_fake() and hasattr(robot, "gripper_deg"):
-                self._gripper_deg = float(robot.gripper_deg)
-                grip = bool(getattr(robot, "gripper_open", self._grip_open))
-            else:
-                span = max(1.0, hi_g - lo_g)
-                # Live SDK has no gripper_open. 0° (cfg lower limit) is closed;
-                # do not treat a sub-limit reading as "invalid / open".
-                grip = float(self._gripper_deg) >= (lo_g + 0.35 * span)
-            self._grip_open = grip
-            ee_m = None
-            ee_rpy = None
-            try:
-                if self._dyn_ready and not self._is_fake():
-                    pos, ori = robot.get_pose()
-                    ee_m = [float(x) for x in pos[:3]]
-                    ee_rpy = [math.degrees(x) for x in self._rpy_from_pose(ori, robot)]
-                else:
-                    pos, _ori, rpy = forward_pose(q_rad)
-                    ee_m = [float(x) for x in pos]
-                    ee_rpy = [math.degrees(x) for x in rpy]
-            except Exception:
-                try:
-                    pos, _ori, rpy = forward_pose(q_rad)
-                    ee_m = [float(x) for x in pos]
-                    ee_rpy = [math.degrees(x) for x in rpy]
-                except Exception:
-                    pass
-            drop_live = not self._is_fake() and not link_up
-            snap = ArmSnap(
-                online=link_up,
-                backend=self.backend,
-                enabled=enabled,
-                n=self.n,
-                q_deg=q_deg,
-                feedback_deg=feedback_deg,
-                gripper_moving=(abs(float(getattr(states.get(self.gripper_id), "velocity", 0) or 0)) > 0.02
-                                if self.gripper_id in states else None),
-                gripper_tau_raw=(int(getattr(states.get(self.gripper_id), "torque", 0) or 0)
-                                 if self.gripper_id in states else None),
-                target_deg=tgt,
-                ok=ok,
-                gripper_open=grip,
-                has_gripper=self.has_gripper,
-                moving=moving,
-                ee_m=ee_m,
-                ee_rpy_deg=ee_rpy,
-                ctrl_mode=self._ctrl_mode,
-                gripper_deg=self._gripper_deg,
-                tau_raw=tau_raw,
-                motors=motors,
-                **extra,
-            )
-            self._last = snap
+            return self._poll_snapshot(robot, session)
+        finally:
+            with self._readers_idle:
+                self._readers -= 1
+                if not self._readers:
+                    self._readers_idle.notify_all()
+
+    def _poll_snapshot(self, robot, session):
+        link = bool(self._is_fake() or _hardware_link_up(robot))
+        error = "" if link else (self._link_error or "USB/总线已断开")
+        try:
+            samples, grip_authorized = self._sample_batch(robot, link_up=link)
         except Exception as exc:
-            logger.warning("读取臂状态失败: %s", exc)
-            link_up = bool(self._is_fake() or _hardware_link_up(robot))
-            drop_live = not self._is_fake() and not link_up
-            extra["link_err"] = extra.get("link_err") or (
-                str(exc) if link_up else "USB/总线已断开"
-            )
-            motors = (
-                list(self._last.motors)
-                if link_up
-                else self._motor_rows({}, [], [False] * self.n, link_up=False)
-            )
-            snap = ArmSnap(
-                online=link_up,
-                backend=self.backend,
-                enabled=False,
-                n=self.n,
-                q_deg=list(self._last.q_deg),
-                target_deg=list(self._last.target_deg),
-                ok=list(self._last.ok) if self._last.ok else [False] * self.n,
-                gripper_open=self._last.gripper_open,
-                has_gripper=self.has_gripper,
-                moving=False,
-                ee_m=self._last.ee_m,
-                ee_rpy_deg=self._last.ee_rpy_deg,
-                ctrl_mode=self._ctrl_mode,
-                gripper_deg=self._last.gripper_deg,
-                tau_raw=list(self._last.tau_raw),
-                motors=motors,
-                **extra,
-            )
+            samples, grip_authorized = self._sample_batch(None, link_up=False)
+            error = f"读取电机反馈失败 {exc}"
+        if self._access.closing or session != self._session_id or robot is not self._robot:
+            return self._detached_view()
+        rows = self._motor_rows(samples)
+        ok = [row["ok"] for row in rows[:6]]
+        axes = [samples[mid] for mid in range(1, 7)]
+        self._offline_ids = [m for m, sample in samples.items() if sample.reason]
+        floating = self._float_writer_active()
+        float_reason = self._float_modes_reason(samples)
+        modes = self._active_modes(robot)
+        now = control_now()
+        enabled = link and all(not x.problem(now, modes) for x in axes)
+        if native_feedback(robot) and (self._ctrl_mode in FLOAT_MODES or floating):
+            enabled = bool(enabled and self._torque.ready and self._ctrl_mode in FLOAT_MODES)
+        # q_deg 可保留上一帧作显示。feedback_deg 只承载一次快照的完整独立实测。
+        q = [axis.degrees if axis.degrees is not None else self._last.q_deg[i]
+             for i, axis in enumerate(axes)]
+        feedback = list(q) if all(x.degrees is not None for x in axes) else None
+        moving = (any(x.deg_s is not None and abs(x.deg_s) > STILL_DEG_S for x in axes)
+                  or bool(self._home_path or self._replay))
+        grip = samples.get(self.gripper_id) if self.has_gripper else None
+        measured = grip.degrees if grip is not None else None
+        grip_action = self._grip.snapshot()
+        target = grip_action.get("target_deg") if self.has_gripper else None
+        opened = grip_endpoint(measured, self.gripper_limits, grip.deg_s if grip else None)
+        with self._lock:
+            binding, ready = self._binding, self._dyn_ready
+        ee_m, ee_rpy, ik_err = None, None, ""
+        if feedback is not None:
+            try:
+                q_rad = [math.radians(x) for x in feedback]
+                ee_m, ori = self._fk_xyz_rot(q_rad, robot)
+                if binding is not self._binding or self._access.updating_model:
+                    # 后端可能刚刚提交。沿用本帧已冻结的关节链，避免工具和姿态跨版本。
+                    if binding.model is None:
+                        raise ValueError(binding.error or "尚未加载模型")
+                    ee_m, ori, _ = forward_pose(q_rad, model=binding.model)
+                ee_rpy = [math.degrees(x) for x in matrix_to_rpy(ori)]
+            except Exception as exc:
+                ik_err = f"正解失败 {exc}"
+        snap = ArmSnap(
+            online=link, backend=self.backend, enabled=enabled, n=6, q_deg=q, sdk=self._sdk_info,
+            feedback_deg=feedback, target_deg=list(self._target_deg) if self.allow_motion else list(q),
+            ok=ok, has_gripper=self.has_gripper, gripper_deg=measured,
+            gripper_open=opened, gripper_target_deg=target,
+            gripper_authorized=bool(link and grip_authorized
+                                    and grip and not grip.problem(control_now())),
+            gripper_target_open=grip_endpoint(target, self.gripper_limits),
+            gripper_moving=(abs(grip.deg_s) > STILL_DEG_S if grip and grip.deg_s is not None else None),
+            gripper_tau_raw=grip.torque if grip else None, gripper_action=grip_action,
+            grip_confirmed=getattr(robot, "grip_confirmed", None) if self._is_fake() else None,
+            moving=moving, ee_m=ee_m, ee_rpy_deg=ee_rpy, ik_err=ik_err,
+            ctrl_mode=self._ctrl_mode, tau_raw=[x.torque for x in axes], samples=samples,
+            motors=rows, gripper_limits=list(self.gripper_limits),
+            dyn_ready=ready, grav_active=floating, float_ok=not float_reason,
+            float_reason=float_reason, gripper_effort=int(self._gripper_effort),
+            gripper_effort_limit=self._gripper_effort_limit,
+            gripper_nm_per_raw=gripper_torque_scale(robot, self.gripper_id),
+            serial_port=str(getattr(robot, "port", "") or "") if self.backend == "fafu" else "",
+            link_err=error, writer_error=self._brake_error or self._writer_err or self._writer_conflict() or "",
+            control_epoch=self._access.epoch,
+            command_enabled=bool(enabled and not self._access.updating_model and binding is self._binding
+                                 and not self.refuse_motion() and
+                                 (self._user_enabled or self._is_fake())),
+            mode_results=dict(self._mode_results or getattr(robot, "mode_results", {}) or {}),
+            brake_confirmed=self._brake_applied if self._brake_latched else None,
+            interruption=dict(self._interruption),
+            joint_serial=self._joint_serial, joint_sent_at=self._joint_sent_at,
+            joint_path_active=bool(self._home_path), path_seconds=self._path_seconds,
+            joint_action=dict(self._joint_action.event), motion_target=self.has_motion_target(),
+            replay_result=dict(self._replay_result), **self._traj_snap(), **binding.snapshot(),
+        )
+        with self._lock:
+            if self._access.closing or session != self._session_id or robot is not self._robot:
+                return self._detached_view()
             self._last = snap
-        if drop_live:
-            self._drop_lost_live_link()
+        if not link:
+            self._drop_lost_live_link(robot, session)
         return snap
 
 

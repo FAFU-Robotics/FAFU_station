@@ -35,7 +35,6 @@ class ProgramStationBrowserTests(unittest.TestCase):
             stop = threading.Event()
             worker = threading.Thread(target=serve_http, args=(station, cfg, stop), daemon=True)
             station.start()
-            station.arm.set_powered(True)
             worker.start()
             base = f"http://127.0.0.1:{port}"
             try:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import copy
 import math
-import time
+import random
 import unittest
 
 from robot_station.traj import TrajectoryWriter, load_traj, make_traj_path
@@ -18,6 +18,51 @@ def frames(count=101):
 
 
 class TrajectoryEditingTests(unittest.TestCase):
+    def test_idle_windows_match_independent_scan_for_irregular_sampling_and_grip_changes(self):
+        from robot_station.trajectory_data import GRIP_EPS
+        from robot_station.trajectory_workspace import PLAYBACK_DT
+
+        def reference(source, minimum):
+            first, cut, out = 0, 0., [source[0]]
+            while first + 1 < len(source):
+                base = source[first]
+                last = first
+                for candidate in range(first+1, len(source)):
+                    row = source[candidate]
+                    if any(abs(a-b) > math.radians(.5) for a, b in zip(base["pos"], row["pos"])):
+                        break
+                    if "gpos" in base and abs(base["gpos"]-row["gpos"]) > GRIP_EPS:
+                        break
+                    last = candidate
+                duration = source[last]["t"] - base["t"]
+                if duration >= minimum:
+                    cut += max(0., duration - PLAYBACK_DT)
+                    first = last
+                else:
+                    first += 1
+                out.append({**source[first], "t":source[first]["t"] - cut})
+            return out
+
+        rng = random.Random(145)
+        for with_grip in (False, True):
+            for minimum in (.1, .24, .5, 1., 10.):
+                rows = []
+                t, pos, grip = 0., [0.]*6, .43
+                for _ in range(420):
+                    joint = rng.randrange(6)
+                    pos[joint] += math.radians(rng.choice([0, 0, 0, -.12, .12, .5, .52]))
+                    if rng.random() < .08:
+                        grip += 1.1*GRIP_EPS
+                    rows.append({"t":t, "pos":list(pos), **({"gpos":grip} if with_grip else {})})
+                    t += rng.choice((.003, .02, .08, .13))
+                expected = reference(rows, minimum)
+                actual = edit_frames(rows, {"type":"idle", "threshold":.5, "minimum":minimum})
+                self.assertEqual(actual, expected)
+
+    def test_idle_windows_preserve_dense_short_movement(self):
+        rows = [{"t":.49*i/6001, "pos":[0.]*6, "gpos":.4} for i in range(6001)]
+        self.assertEqual(edit_frames(rows, {"type":"idle", "minimum":.5}), rows)
+
     def test_selection_history_restores_ranges_and_does_not_change_samples(self):
         rows=frames(301)
         original=copy.deepcopy(rows)
@@ -31,7 +76,7 @@ class TrajectoryEditingTests(unittest.TestCase):
                         {"type":"speed","scope":"selection","start":1,"end":2,"factor":2},
                         {"type":"select","start":0.2,"end":0.4}]
             saved=process_trajectory(source.name,operations,save=True)
-            self.assertEqual(saved["editor_version"],3)
+            self.assertEqual(saved["editor_version"],4)
             reopened=process_trajectory(saved["name"])
             self.assertEqual(reopened["selection"],{"start":0.2,"end":0.4})
             self.assertAlmostEqual(reopened["duration"],2.5)
@@ -233,7 +278,7 @@ class TrajectoryEditingTests(unittest.TestCase):
                 TrajectoryWriter(path,teach="soft",mode="Position",n=6)
 
     def test_saved_history_survives_reopen_rename_and_deleted_sources(self):
-        with recordings_tmpdir() as tmp:
+        with recordings_tmpdir():
             source=make_traj_path("source")
             writer=TrajectoryWriter(source,teach="soft",mode="Position",n=6,prefix=frames());writer.close()
             operations=[{"type":"trim","start":0.2,"end":0.8},{"type":"speed","factor":0.5}]
@@ -306,7 +351,7 @@ class TrajectoryMotionTests(unittest.TestCase):
                 writer=TrajectoryWriter(far,teach="soft",mode="Position",n=6,prefix=rows);writer.close()
                 reply=cmd("traj_record",file=far.name,teach="soft")
                 self.assertFalse(reply["ok"],reply)
-                self.assertIn("3°",reply["error"])
+                self.assertIn("0.25°",reply["error"])
                 core.on_estop()
                 self.assertFalse(cmd("traj_record",file=path.name,teach="soft")["ok"])
             finally:

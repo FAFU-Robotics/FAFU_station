@@ -29,8 +29,8 @@ class StationLaunchFilesTests(unittest.TestCase):
             launcher = ROOT / "start_live_arm.bat"
             command = ["cmd.exe", "/d", "/c", "call", str(launcher), "--check-python"]
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn(sys.executable, result.stdout)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("No Python could import", result.stdout)
 
             # Fail without opening the desktop or connecting hardware when the
             # explicitly selected interpreter cannot load this SDK.
@@ -38,6 +38,19 @@ class StationLaunchFilesTests(unittest.TestCase):
             result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
             self.assertIn("No Python could import", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt", "Windows batch launcher")
+    def test_launcher_accepts_only_matching_native_sdk(self):
+        from robot_station.sdk_loader import resolve_sdk_root, native_filename
+        sdk = resolve_sdk_root()
+        if not (sdk / "fafu_robot_python" / native_filename()).is_file():
+            self.skipTest("无当前 ABI 的扩展")
+        env = dict(os.environ, STATION_PYTHON=sys.executable, FAFU_ARM_SDK=str(sdk))
+        result = subprocess.run(["cmd.exe", "/d", "/c", "call", str(ROOT / "start_live_arm.bat"),
+                                 "--check-python"], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(sys.executable, result.stdout)
+        self.assertNotIn("allow-motion", result.stdout)
 
     def test_pc_host_kit_exists(self) -> None:
         self.assertFalse((ROOT / "station_client_laptop").exists())
@@ -88,7 +101,8 @@ class StationLaunchFilesTests(unittest.TestCase):
         self.assertTrue((ROOT / "packaging/windows/PortableLauncher.cs").is_file())
         desktop = (ROOT / "station_desktop.py").read_text(encoding="utf-8")
         self.assertIn("--arm", desktop)
-        self.assertIn("_live_station_ready", desktop)
+        self.assertIn("_station_http_ok", desktop)
+        self.assertIn("motion_config_rev", desktop)
         self.assertIn("_existing_live_station_ok", desktop)
         self.assertIn("--camera", desktop)
         self.assertIn("--web-only", desktop)
@@ -119,7 +133,7 @@ class StationLaunchFilesTests(unittest.TestCase):
         self.assertIn("boot_rev", server)
         self.assertIn('snap.get("code_rev")', server)
         self.assertIn("web lost, motion still up", desktop)
-        self.assertIn("replace_web", desktop)
+        self.assertNotIn('"--replace"', desktop)
         self.assertIn("0x01000000", desktop)
         service = (ROOT / "robot_station" / "service.py").read_text(encoding="utf-8")
         self.assertIn("_serve_http_loop", service)
@@ -164,8 +178,10 @@ class StationLaunchFilesTests(unittest.TestCase):
         self.assertEqual(data.get("PORT"), "9400")
         self.assertEqual(data.get("PATH"), "/")
         self.assertEqual(data.get("HOST"), "127.0.0.1")
-        self.assertTrue(sd._existing_live_station_ok({"arm": "fafu", "arm_allow_motion": True, "camera": "mock"}))
-        self.assertTrue(sd._existing_live_station_ok({"arm": "fafu", "arm_allow_motion": True, "camera": "auto"}))
+        for camera in ("mock", "auto"):
+            self.assertTrue(sd._existing_live_station_ok({
+                "arm": "fafu", "arm_allow_motion": True, "live_serial_allowed": True, "camera": camera,
+            }))
         argv = sd._app_shell_argv("http://127.0.0.1:9400/")
         if argv is not None:
             self.assertTrue(any(str(a).startswith("--app=") for a in argv))
@@ -193,7 +209,14 @@ class StationLaunchFilesTests(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 3.0)
         proc.wait(timeout=2)
 
-    def test_ensure_attaches_when_motion_up_even_if_info_is_wrong(self) -> None:
+    @staticmethod
+    def _allowed_motion_info(sd, port=9400, **values):
+        cfg = sd._desktop_config(port)
+        return {"ok": True, "http_port": port, "robot_id": cfg.robot_id,
+                "motion_config_rev": cfg.motion_hash(), "arm_allow_motion": True,
+                "live_serial_allowed": True, "arm": "fafu", **values}
+
+    def test_ensure_rejects_incomplete_info_even_when_port_and_code_match(self) -> None:
         import sys
         from unittest.mock import patch
 
@@ -213,11 +236,11 @@ class StationLaunchFilesTests(unittest.TestCase):
             patch.object(sd, "_spawn_local_station") as spawn,
         ):
             ok, proc = sd._ensure_local_station(9400)
-        self.assertTrue(ok)
+        self.assertFalse(ok)
         self.assertIsNone(proc)
         spawn.assert_not_called()
 
-    def test_ensure_replaces_motion_when_code_rev_stale(self) -> None:
+    def test_ensure_rejects_stale_motion_without_replacement(self) -> None:
         import sys
         from unittest.mock import MagicMock, patch
 
@@ -232,15 +255,16 @@ class StationLaunchFilesTests(unittest.TestCase):
         with (
             patch.object(sd, "_live_arm_wanted", return_value=True),
             patch.object(sd, "_port_open", side_effect=ports),
+            patch.object(sd, "_station_info", return_value=self._allowed_motion_info(sd)),
             patch.object(sd, "_running_code_matches", return_value=False),
             patch.object(sd, "_spawn_and_wait", return_value=(True, child)) as spawn,
         ):
             ok, proc = sd._ensure_local_station(9400)
-        self.assertTrue(ok)
-        self.assertIs(proc, child)
-        spawn.assert_called_once_with(9400, web_only=False)
+        self.assertFalse(ok)
+        self.assertIsNone(proc)
+        spawn.assert_not_called()
 
-    def test_ensure_replaces_when_pinocchio_ready_but_station_not(self) -> None:
+    def test_ensure_attaches_without_replacement_when_pinocchio_differs(self) -> None:
         import sys
         from unittest.mock import MagicMock, patch
 
@@ -260,14 +284,14 @@ class StationLaunchFilesTests(unittest.TestCase):
             patch.object(
                 sd,
                 "_station_info",
-                return_value={"arm": "fafu", "arm_allow_motion": True, "dyn_ready": False},
+                return_value=self._allowed_motion_info(sd, dyn_ready=False),
             ),
             patch.object(sd, "_spawn_and_wait", return_value=(True, child)) as spawn,
         ):
             ok, proc = sd._ensure_local_station(9400)
         self.assertTrue(ok)
-        self.assertIs(proc, child)
-        spawn.assert_called_once_with(9400, web_only=False)
+        self.assertIsNone(proc)
+        spawn.assert_not_called()
 
     def test_running_code_matches_needs_frozen_boot_rev(self) -> None:
         import sys
@@ -292,7 +316,7 @@ class StationLaunchFilesTests(unittest.TestCase):
         ), patch("robot_station.runtime.station_code_rev", return_value="newnewnewnew"):
             self.assertFalse(sd._running_code_matches(9400))
 
-    def test_live_orphan_web_is_replaced_despite_cached_info(self) -> None:
+    def test_live_orphan_web_is_rejected_despite_cached_info(self) -> None:
         import station_desktop as sd
         from unittest.mock import MagicMock
 
@@ -306,8 +330,8 @@ class StationLaunchFilesTests(unittest.TestCase):
             }),
             patch.object(sd, "_spawn_and_wait", return_value=(True, child)) as spawn,
         ):
-            self.assertEqual(sd._ensure_local_station(9400), (True, child))
-        spawn.assert_called_once_with(9400, web_only=False)
+            self.assertEqual(sd._ensure_local_station(9400), (False, None))
+        spawn.assert_not_called()
 
     def test_failed_live_child_cannot_reuse_orphan_web(self) -> None:
         import station_desktop as sd
@@ -332,6 +356,7 @@ class StationLaunchFilesTests(unittest.TestCase):
             patch.object(sd, "_live_arm_wanted", return_value=True),
             patch.object(sd, "_spawn_local_station", return_value=child),
             patch.object(sd, "_port_open", return_value=True),
+            patch.object(sd, "_station_info", return_value=self._allowed_motion_info(sd)),
             patch.object(sd, "_motion_up", side_effect=[False, True, True]),
             patch.object(sd, "_running_code_matches", side_effect=[False, True]),
             patch.object(sd.time, "sleep") as sleep,
@@ -371,6 +396,7 @@ class StationLaunchFilesTests(unittest.TestCase):
             patch.object(sd, "_port_open", side_effect=ports),
             patch.object(sd, "_running_code_matches", return_value=True),
             patch.object(sd, "_has_pinocchio", return_value=False),
+            patch.object(sd, "_station_info", return_value=self._allowed_motion_info(sd, arm="sim")),
             patch.object(sd, "_spawn_local_station") as spawn,
             patch.object(sd, "_spawn_and_wait") as wait,
         ):
@@ -395,10 +421,10 @@ class StationLaunchFilesTests(unittest.TestCase):
             ok, proc = sd._kickoff_local_station(9400)
         self.assertFalse(ok)
         self.assertIs(proc, child)
-        spawn.assert_called_once_with(web_only=False)
+        spawn.assert_called_once_with(web_only=False, port=9400)
         wait.assert_not_called()
 
-    def test_kickoff_replaces_stale_code_without_waiting(self) -> None:
+    def test_kickoff_does_not_replace_stale_code(self) -> None:
         import station_desktop as sd
         from unittest.mock import MagicMock
 
@@ -410,14 +436,15 @@ class StationLaunchFilesTests(unittest.TestCase):
         with (
             patch.object(sd, "_live_arm_wanted", return_value=True),
             patch.object(sd, "_port_open", side_effect=ports),
+            patch.object(sd, "_station_info", return_value=self._allowed_motion_info(sd)),
             patch.object(sd, "_running_code_matches", return_value=False),
             patch.object(sd, "_spawn_local_station", return_value=child) as spawn,
             patch.object(sd, "_spawn_and_wait") as wait,
         ):
             ok, proc = sd._kickoff_local_station(9400)
         self.assertFalse(ok)
-        self.assertIs(proc, child)
-        spawn.assert_called_once_with(web_only=False)
+        self.assertIsNone(proc)
+        spawn.assert_not_called()
         wait.assert_not_called()
 
     def test_loading_html_formats(self) -> None:

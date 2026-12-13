@@ -28,35 +28,24 @@ class ResolveLiveSerialPortTests(unittest.TestCase):
         self.assertEqual(resolve_live_serial_port("/dev/fafu_debug_board", ["/dev/ttyUSB0"]),
                          "/dev/fafu_debug_board")
 
-    def test_posix_realpath_match_without_real_dev(self) -> None:
-        def fake_real(path: str) -> str:
-            if "fafu_debug_board" in path or "ttyUSB0" in path:
-                return "/dev/ttyUSB0"
-            return path
+    def test_port_selection_never_opens_or_resolves_paths(self) -> None:
+        with patch("os.path.realpath", side_effect=AssertionError("不应解析实际设备")), \
+             patch("os.path.exists", side_effect=AssertionError("不应探测实际设备")):
+            self.assertEqual(resolve_live_serial_port("/dev/serial/by-id/FAFU", []), "/dev/serial/by-id/FAFU")
 
-        with patch("robot_station.adapters.fafu_arm.os.name", "posix"):
-            with patch("robot_station.adapters.fafu_arm.os.path.realpath", side_effect=fake_real):
-                with patch("robot_station.adapters.fafu_arm.os.path.exists", return_value=False):
-                    self.assertEqual(
-                        resolve_live_serial_port("/dev/fafu_debug_board", ["/dev/ttyUSB0"]),
-                        "/dev/fafu_debug_board",
-                    )
+    def test_preferred_not_enumerated_is_never_substituted(self) -> None:
+        for preferred, other in (("/dev/fafu_debug_board", "/dev/ttyUSB1"), ("COM9", "COM3")):
+            self.assertEqual(resolve_live_serial_port(preferred, [other]), preferred)
 
-    def test_preferred_exists_but_not_enumerated(self) -> None:
-        with patch("robot_station.adapters.fafu_arm.os.name", "posix"):
-            with patch("robot_station.adapters.fafu_arm.os.path.realpath", side_effect=lambda p: p):
-                with patch("robot_station.adapters.fafu_arm.os.path.exists", return_value=True):
-                    self.assertEqual(
-                        resolve_live_serial_port("/dev/fafu_debug_board", ["/dev/ttyUSB1"]),
-                        "/dev/fafu_debug_board",
-                    )
+    def test_invalid_preferred_and_invalid_automatic_candidates_are_rejected(self) -> None:
+        for path in ("/dev/../config", "/dev/", "/dev//foo", "COM0", "invalid"):
+            with self.assertRaises(ValueError):
+                resolve_live_serial_port(path, ["COM3"])
+            with self.assertRaises(ValueError):
+                resolve_live_serial_port("auto", [path])
 
-    def test_unknown_preferred_never_falls_back(self) -> None:
-        with patch("robot_station.adapters.fafu_arm.os.name", "nt"):
-            self.assertEqual(
-                resolve_live_serial_port("COM9", ["COM3", "COM7"]),
-                "COM9",
-            )
+    def test_duplicate_com_enumerations(self) -> None:
+        self.assertEqual(resolve_live_serial_port("auto", ["COM9","com9"]), "COM9")
 
 
 if __name__ == "__main__":

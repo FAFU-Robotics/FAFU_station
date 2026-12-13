@@ -13,33 +13,9 @@ ENV LANG=C.UTF-8
 # Pack tools are AppImages; never require host FUSE inside this container.
 ENV APPIMAGE_EXTRACT_AND_RUN=1
 
+COPY robot_station/packaging/linux/build-packages.txt robot_station/packaging/linux/runtime-packages.txt /tmp/
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    ca-certificates \
-    cmake \
-    desktop-file-utils \
-    file \
-    g++ \
-    git \
-    gir1.2-gtk-3.0 \
-    gir1.2-webkit2-4.0 \
-    libfuse2 \
-    libgirepository1.0-dev \
-    libgtk-3-dev \
-    libssl-dev \
-    libwebkit2gtk-4.0-dev \
-    libcairo2-dev \
-    pkg-config \
-    patchelf \
-    python3 \
-    python3-dev \
-    python3-pip \
-    curl \
-    meson \
-    ninja-build \
-    wget \
-    xz-utils \
-    zlib1g-dev \
+    $(cat /tmp/build-packages.txt /tmp/runtime-packages.txt) \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src

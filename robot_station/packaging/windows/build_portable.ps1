@@ -51,15 +51,15 @@ function Get-Csc {
 
 function Find-Sdk {
     $envSdk = [string]$env:FAFU_ARM_SDK
-    $candidates = @()
-    if ($envSdk) { $candidates += $envSdk }
-    $candidates += @(
-        "D:\fafu_arm_sdk",
-        (Join-Path $Repo "vendor\fafu_arm_sdk"),
+    if ($envSdk) {
+        if (-not (Test-Path -LiteralPath (Join-Path $envSdk "fafu_robot_python\fafu_robot_controller.py"))) {
+            throw "Invalid FAFU_ARM_SDK: $envSdk"
+        }
+        return (Resolve-Path -LiteralPath $envSdk).Path
+    }
+    $candidates = @(
         (Join-Path $Repo "..\fafu_arm_sdk"),
-        (Join-Path $Repo "..\fafu_arm_sdk-main"),
-        (Join-Path $env:USERPROFILE "fafu_arm_sdk"),
-        (Join-Path $env:USERPROFILE "fafu_arm_sdk-main")
+        (Join-Path $Repo "vendor\fafu_arm_sdk")
     )
     foreach ($c in $candidates) {
         $ctrl = Join-Path $c "fafu_robot_python\fafu_robot_controller.py"
@@ -105,21 +105,25 @@ function Find-PinocchioEnv {
     return $null
 }
 
-function Copy-Tree($src, $dst, [string[]]$ExtraXd = @()) {
-    if (-not (Test-Path $src)) { throw "missing $src" }
-    New-Item -ItemType Directory -Force -Path $dst | Out-Null
-    $xd = @("__pycache__", ".git", ".venv", "venv", "dist", "build", "recordings") + @($ExtraXd)
-    $xf = @("*.pyc", "*.pyo")
-    $args = @($src, $dst, "/E", "/NFL", "/NDL", "/NJH", "/NJS", "/nc", "/ns", "/np", "/XD") + $xd + @("/XF") + $xf
-    & robocopy @args | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw "robocopy failed $src -> $dst (code $LASTEXITCODE)" }
-}
-
 Write-Host "Repo:    $Repo"
 Write-Host "Output:  $OutDir"
 
-if ($Force -and (Test-Path $OutDir)) {
-    Remove-Item -Recurse -Force $OutDir
+$OutDir = [System.IO.Path]::GetFullPath($OutDir)
+if (Test-Path -LiteralPath $OutDir) {
+    $target = Get-Item -LiteralPath $OutDir -Force
+    if (-not $target.PSIsContainer -or ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Output must be a regular directory: $OutDir"
+    }
+    if (Get-ChildItem -LiteralPath $OutDir -Force | Select-Object -First 1) {
+        if (-not $Force -or (Test-Path -LiteralPath (Join-Path $OutDir "recordings")) -or
+            -not (Test-Path -LiteralPath (Join-Path $OutDir "app\station_desktop.py") -PathType Leaf) -or
+            -not (Test-Path -LiteralPath (Join-Path $OutDir "runtime\python310\python.exe") -PathType Leaf)) {
+            throw "Use an empty output directory. -Force only retires a prior portable build without recordings."
+        }
+        $oldName = "$($target.Name)-previous-$([guid]::NewGuid().ToString('N'))"
+        Rename-Item -LiteralPath $target.FullName -NewName $oldName
+        Write-Host "Previous build preserved: $oldName"
+    }
 }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 New-Item -ItemType Directory -Force -Path $Cache | Out-Null
@@ -138,9 +142,6 @@ if ($Force -or -not (Test-Path $zip)) {
 $pyExe = Join-Path $runtime "python.exe"
 if ($Force -or -not (Test-Path $pyExe)) {
     Write-Host "Extracting embeddable Python $PythonVersion"
-    if (Test-Path $runtime) {
-        Get-ChildItem $runtime | Remove-Item -Recurse -Force
-    }
     New-Item -ItemType Directory -Force -Path $runtime | Out-Null
     Expand-Archive -LiteralPath $zip -DestinationPath $runtime -Force
 }
@@ -237,39 +238,22 @@ if ($wantPinocchio) {
 }
 
 Write-Host "Copying app"
-Copy-Tree (Join-Path $Repo "robot_station") (Join-Path $app "robot_station")
-Copy-Tree (Join-Path $Repo "urdf") (Join-Path $app "urdf")
-Copy-Item -Force (Join-Path $Repo "run_station.py") $app
-Copy-Item -Force (Join-Path $Repo "station_desktop.py") $app
-Copy-Item -Force (Join-Path $Repo "station_client.conf") $app
-Copy-Item -Force (Join-Path $Repo "requirements.txt") $app
-Copy-Tree (Join-Path $Repo "configs") (Join-Path $app "configs")
-$packagedYaml = Join-Path $app "configs\station.yaml"
-if (Test-Path $packagedYaml) {
-    Remove-Item -Force $packagedYaml
-}
-$docsSrc = Join-Path $Repo "docs"
-$docsApp = Join-Path $app "docs"
-New-Item -ItemType Directory -Force -Path $docsApp | Out-Null
-$customerReadme = $null
-Get-ChildItem -LiteralPath $docsSrc -Filter "*.md" | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $docsApp $_.Name) -Force
-    $text = Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8
-    if ($text -match "station-customer-readme") {
-        $customerReadme = $_.FullName
-    }
-}
-if (-not $customerReadme) { throw "docs/*.md customer readme (station-customer-readme) missing" }
-Copy-Item -LiteralPath $customerReadme -Destination (Join-Path $app "README.md") -Force
-
+# The shared staging helper copies only station sources, static resources and known models.
+# Only station.example.yaml and the listed urdf models are staged. Never copy station.yaml.
+# README.md must have the exact station-customer-readme marker for Windows.
+$stage = Join-Path $PackDir "..\stage_assets.py"
 $sdkDest = Join-Path $app "vendor\fafu_arm_sdk"
 $sdk = $null
 if (-not $SkipSdk) { $sdk = Find-Sdk }
+$stageArgs = @("stage", "windows", $app)
+if ($sdk) { $stageArgs += @("--sdk", $sdk) }
+& $pyExe -I -B -X utf8 $stage @stageArgs
+if ($LASTEXITCODE -ne 0) { throw "Application asset staging failed" }
 if ($sdk) {
-    Write-Host "Copying SDK $sdk"
-    New-Item -ItemType Directory -Force -Path (Join-Path $app "vendor") | Out-Null
-    Copy-Tree $sdk $sdkDest @(".github")
+    & $pyExe -B -X utf8 -c "import sys; sys.path.insert(0,sys.argv[1]); from robot_station.sdk_loader import preflight; print(preflight(sys.argv[2]))" $app $sdkDest
+    if ($LASTEXITCODE -ne 0) { throw "Bundled SDK failed ABI, path or robot.cfg preflight" }
 } else {
+    if (Test-Path -LiteralPath $sdkDest) { throw "Stale SDK in output. Use an empty package directory." }
     Write-Warning "fafu_arm_sdk not found. Package will run simulation; live USB needs the SDK in app\vendor\fafu_arm_sdk"
     New-Item -ItemType Directory -Force -Path (Join-Path $app "vendor") | Out-Null
     @(
@@ -285,50 +269,46 @@ $cs = Join-Path $PackDir "PortableLauncher.cs"
 $ico = Join-Path $PackDir "FAFUArmStation.ico"
 $cscArgs = @("/nologo", "/target:winexe", "/platform:anycpu", "/utf8output", "/out:$exe", "/r:System.dll", "/r:System.Windows.Forms.dll", "/r:System.Drawing.dll")
 if (Test-Path $ico) { $cscArgs += "/win32icon:$ico" }
-& $csc @cscArgs $cs
+# The command-line maintenance tools load the same replacement code into memory.
+$single = Join-Path $PackDir "SingleFileLauncher.cs"
+$netDir = Split-Path $csc
+$cscArgs += @("/main:PortableLauncher",
+    "/r:$(Join-Path $netDir 'System.IO.Compression.dll')",
+    "/r:$(Join-Path $netDir 'System.IO.Compression.FileSystem.dll')")
+& $csc @cscArgs $cs $single
 if ($LASTEXITCODE -ne 0) { throw "csc failed" }
 $verFile = Join-Path $app "VERSION"
-$pkgVer = "1.7.2"
-$initPy = Join-Path $Repo "robot_station\__init__.py"
-if (Test-Path $initPy) {
-    $m = Select-String -Path $initPy -Pattern '__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
-    if ($m) { $pkgVer = $m.Matches[0].Groups[1].Value }
-}
+$initPy = Join-Path $app "robot_station\__init__.py"
+$versions = @(Select-String -LiteralPath $initPy -Pattern '^__version__\s*=\s*"([^"]+)"')
+if ($versions.Count -ne 1) { throw "Missing or conflicting station version" }
+$pkgVer = $versions[0].Matches[0].Groups[1].Value
 @(
     $pkgVer,
     ("packed " + (Get-Date -Format "yyyy-MM-dd HH:mm:ss")),
     $(if ($pinocchioPy) { "pinocchio=bundled" } else { "pinocchio=skipped (station G(q)+MIT)" })
 ) | Set-Content -Encoding ascii $verFile
 
+$inventoryArgs = @("inventory", "windows", $app)
+if (-not $sdk) { $inventoryArgs += "--allow-no-sdk" }
+& $pyExe -I -B -X utf8 $stage @inventoryArgs
+if ($LASTEXITCODE -ne 0) { throw "Application inventory failed" }
+
 Copy-Item -Force (Join-Path $PackDir "install_shortcut.vbs") $OutDir
 Copy-Item -Force (Join-Path $PackDir "FAFUArmStation.ico") $OutDir
 Copy-Item -Force (Join-Path $PackDir "install_user.bat") (Join-Path $OutDir "Install.bat")
 Copy-Item -Force (Join-Path $PackDir "uninstall_user.bat") (Join-Path $OutDir "Uninstall.bat")
 Copy-Item -Force (Join-Path $Repo "start_live_arm.bat") (Join-Path $OutDir "StartLive.bat")
-# Resolve the Chinese-named launcher via directory listing so the copy
-# still works when this script is saved as UTF-8 but PowerShell reads it as another code page.
-$liveBat = Get-ChildItem -LiteralPath $Repo -Filter "*.bat" |
-    Where-Object { $_.Name -ne "start_live_arm.bat" -and $_.Name -like "*真机*" } |
-    Select-Object -First 1
-if (-not $liveBat) {
-    $liveBat = Get-ChildItem -LiteralPath $Repo -Filter "*.bat" |
-        Where-Object { $_.Name -ne "start_live_arm.bat" } |
-        Select-Object -First 1
-}
-if ($liveBat) {
-    Copy-Item -LiteralPath $liveBat.FullName -Destination (Join-Path $OutDir $liveBat.Name) -Force
-} else {
-    Write-Warning "Live-arm launcher bat not found next to the repo root"
-}
+# Both launcher names use the same ASCII source. Do not pick a different user .bat.
+$liveName = (-join ([char]0x542F, [char]0x52A8, [char]0x771F, [char]0x673A)) + ".bat"
+Copy-Item -LiteralPath (Join-Path $Repo "start_live_arm.bat") -Destination (Join-Path $OutDir $liveName)
 
 $readme = @"
 FAFU Arm Station — private runtime
 ===================================
 
-This folder is the unpacked runtime (USB stick / debug).
-The file to SEND to customers is the sibling:
+Build $pkgVer. Check the release and acceptance record before distribution.
+This folder contains the unpacked runtime. The single-file package is
   dist\FAFUArmStation.exe
-They double-click that one file. They do not open this folder.
 
 This folder is self-contained. It does NOT install Python for Windows,
 does not add Python to PATH, and does not change other Python environments.
@@ -347,10 +327,14 @@ If you run THIS folder instead
 
 Later
 - Double-click the desktop FAFUArmStation shortcut
-- To update: send a new dist\FAFUArmStation.exe and double-click it
+- Before updating, finish jobs, check device state and disconnect. Close the windows.
+  Request idle shutdown with runtime\python310\python.exe app\run_station.py --stop-idle.
+  Install the new package only after the station has exited.
 
-Uninstall: run Uninstall.bat in the user directory, or delete
-%LOCALAPPDATA%\FAFUArmStation and the desktop shortcut.
+Uninstall
+- Exit the station and stop the local service. Then run Uninstall.bat.
+- The recordings folder holds trajectories, programs and settings.
+  Uninstall.bat keeps it. Back it up before changing computers.
 
 USB
 - Official fafu_arm_sdk must be inside app\vendor\fafu_arm_sdk
@@ -380,7 +364,7 @@ if ($SkipSingleExe) {
 } else {
     $packSingle = Join-Path $PackDir "pack_single_exe.ps1"
     Write-Host "Packing sendable single exe..."
-    & $packSingle -SourceDir $OutDir
+    & $packSingle -SourceDir $OutDir -Force:$Force -OutExe (Join-Path (Split-Path $OutDir) "FAFUArmStation.exe")
     if ($LASTEXITCODE -ne 0) { throw "pack_single_exe.ps1 failed" }
     Write-Host "Send: $(Join-Path (Split-Path $OutDir) 'FAFUArmStation.exe')"
 }

@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 from robot_station.config import StationConfig
 from robot_station.motion import MotionCore
-from robot_station.programs import ProgramRunner, WorkbenchStore, format_script, parse_script, validate_tree
+from tests.control_fixture import ProgramFixture, TestClock
+from robot_station.programs import WorkbenchStore, format_script, parse_script, validate_tree
 from robot_station.world import ArmSnap
 
 
@@ -81,80 +82,66 @@ class StorageTests(unittest.TestCase):
                 self.assertEqual(store.points(), original)
 
 
-class RunnerTests(unittest.TestCase):
+class RunnerTests(ProgramFixture):
     def test_move_waits_for_feedback_instead_of_commanded_pose(self):
-        runner = ProgramRunner()
-        runner.start("P", parse_script("movej([10,40,40,0,0,0])\ngripper_close()"), [], None)
-        sent = []
-        arm = ArmSnap(q_deg=[10,40,40,0,0,0], feedback_deg=[0,40,40,0,0,0])
-        for tick in range(30):
-            runner.tick(tick/100, arm, lambda n: sent.append(n["type"]))
-        self.assertEqual(sent, ["movej"])
+        runner = self.program("movej([10,0,0,0,0,0])\ngripper_close()")
+        real_servo = self.fake.servo_j
+        self.fake.servo_j = lambda q: True
+        self.pump(80)
+        self.assertFalse(self.grips)
         self.assertEqual(runner.completed, 0)
-        arm.feedback_deg = [10,40,40,0,0,0]
-        for tick in range(30, 50):
-            runner.tick(tick/100, arm, lambda n: sent.append(n["type"]))
-        self.assertEqual(sent, ["movej", "gripper"])
+        self.assertEqual(runner.phase, "confirming")
+        self.fake.servo_j = real_servo
+        self.pump(15)
+        self.assertEqual(len(self.grips), 1)
 
     def test_loops_and_conditions_are_evaluated_at_execution(self):
-        runner = ProgramRunner()
-        runner.start("P", parse_script("for _ in range(2):\n    if gripper_is_open():\n        gripper_close()\n    else:\n        gripper_open()"), [], None)
-        arm, sent = ArmSnap(), []
-        def dispatch(node):
-            sent.append(node["open"])
-            arm.gripper_open = node["open"]
-        for tick in range(150):
-            runner.tick(tick/100, arm, dispatch)
-        self.assertEqual(sent, [False, True])
+        runner = self.program("for _ in range(2):\n    if gripper_is_open():\n        gripper_close()\n    else:\n        gripper_open()")
+        self.until(lambda: not runner.active)
+        self.assertEqual([g[1] for g in self.grips], [8, 75])
         self.assertEqual(runner.status, "completed")
 
     def test_preflight_checks_all_references_before_any_motion(self):
-        runner = ProgramRunner()
-        with self.assertRaisesRegex(ValueError, "找不到路点"):
-            runner.start("P", parse_script("gripper_open()\nmovej('missing')"), [], None)
-        self.assertEqual(runner.status, "idle")
-        with self.assertRaisesRegex(ValueError, "限位"):
-            runner.start("P", parse_script("movej([0,-10,40,0,0,0])"), [], [[-180,180],[0,180]] + [[-180,180]]*4)
-        with self.assertRaisesRegex(ValueError, "10000"):
-            runner.start("P", parse_script("for _ in range(1000):\n    for _ in range(1000):\n        sleep(0)"), [], None)
+        for script, reason in [
+            ("gripper_open()\nmovej('missing')", "找不到路点"),
+            ("movej([0,-10,40,0,0,0])", "限位"),
+            ("movej([0,40,40,0,0,0])\ngripper_close(effort=301)", "夹爪力矩"),
+            ("for _ in range(1000):\n    for _ in range(1000):\n        sleep(0)", "10000"),
+        ]:
+            self.assertIn(reason, self.refused_program(script))
 
     def test_single_step_and_pause_resume_do_not_skip_actions(self):
-        runner = ProgramRunner()
-        runner.start("P", parse_script("sleep(0)\ngripper_close()"), [], None, single=True)
-        arm, sent = ArmSnap(), []
-        for tick in range(30):
-            runner.tick(tick/100, arm, lambda n: sent.append(n["type"]))
-        self.assertEqual(runner.status, "paused")
-        self.assertEqual(sent, ["wait"])
-        runner.resume()
-        for tick in range(30, 40):
-            runner.tick(tick/100, arm, lambda n: sent.append(n["type"]))
-        self.assertEqual(sent, ["wait", "gripper"])
-        runner.pause()
-        self.assertEqual(runner.status, "paused")
-        runner.resume()
-        runner.tick(0.5, arm, lambda n: sent.append(n["type"]))
-        self.assertEqual(sent, ["wait", "gripper", "gripper"])
-        runner.stop()
-        runner.tick(1.0, arm, lambda n: sent.append("unexpected"))
-        self.assertNotIn("unexpected", sent)
+        runner = self.program("sleep(0)\ngripper_close()", single=True)
+        self.until(lambda: runner.status == "paused")
+        self.assertEqual(runner.completed, 1)
+        self.assertFalse(self.grips)
+        self.accepted("resume")
+        self.pump(10)
+        self.assertEqual(len(self.grips), 1)
+        self.accepted("pause")
+        self.until(lambda: runner.status == "paused")
+        self.assertFalse(self.command("resume")["ok"])
+        self.accepted("stop")
+        self.pump(30)
+        self.assertEqual(runner.status, "stopped")
+        self.assertEqual(len(self.grips), 1)
 
-    def test_gripper_waits_for_endpoint_or_stationary_contact(self):
-        runner = ProgramRunner()
-        runner.start("open", parse_script("gripper_open()"), [], None)
-        arm = ArmSnap(gripper_open=True, gripper_deg=40, gripper_limits=[8,75], gripper_moving=False)
-        for tick in range(50):
-            runner.tick(tick/100, arm, lambda n: None)
+    def test_gripper_requires_measured_endpoint_or_independent_grasp_confirmation(self):
+        self.fake.gripper_deg = self.fake._grip_tgt_deg = 40
+        self.fake._step_gripper = lambda dt: None
+        runner = self.program("gripper_open()")
+        self.pump(50)
         self.assertEqual(runner.completed, 0)
-        arm.gripper_deg = 75
-        for tick in range(50,65):
-            runner.tick(tick/100, arm, lambda n: None)
+        self.fake.gripper_deg = 75
+        self.pump(15)
         self.assertEqual(runner.status, "completed")
-        runner.start("close", parse_script("gripper_close(effort=300)"), [], None)
-        arm.gripper_deg, arm.gripper_tau_raw = 45, 295
-        for tick in range(70,120):
-            runner.tick(tick/100, arm, lambda n: None)
-        self.assertEqual(runner.status, "completed")
+        runner = self.program("gripper_close(effort=300)")
+        self.pump(5)
+        self.fake.gripper_deg, self.fake.gripper_torque_raw = 45, 295
+        self.pump(45)
+        self.assertEqual(runner.status, "error")
+        self.assertIn("接触", runner.error)
+        self.assertEqual(runner.completed, 0)
 
 
 class MotionProgramTests(unittest.TestCase):
@@ -167,6 +154,7 @@ class MotionProgramTests(unittest.TestCase):
         self.now = time.monotonic()
 
     def tearDown(self):
+        self.core.stop()
         self.store_patch.stop()
         self.tmp.cleanup()
 
@@ -174,15 +162,19 @@ class MotionProgramTests(unittest.TestCase):
         return self.core.handle({"t": "workbench", "cid": "operator", "action": action, **payload})
 
     def advance(self, seconds):
-        for _ in range(int(seconds * 100)):
-            self.now += 0.01
-            self.core._program_touch = self.now
-            self.core._step(self.now, 0.01)
+        clock = TestClock()
+        with patch("robot_station.motion.control_now", clock.monotonic), patch("robot_station.safety.control_now", clock.monotonic), \
+             patch("robot_station.adapters.fafu_arm.control_now", clock.monotonic):
+            for _ in range(int(seconds * 100)):
+                self.now += 0.01
+                clock.t = self.now
+                self.core.on_touch("operator")
+                self.core._step(self.now, 0.01)
 
     def test_program_completes_motion_and_gripper_sequentially(self):
         nodes = parse_script("movej([10,40,40,0,0,0], speed=20)\ngripper_close()\nsleep(0.1)")
         self.assertTrue(self.command("run", name="demo", nodes=nodes)["ok"])
-        self.advance(1.5)
+        self.advance(1.8)
         self.assertEqual(self.core.program.status, "completed", self.core.program.error)
         self.assertEqual(self.core.program.completed, 3)
         self.assertFalse(self.core.arm.poll().gripper_open)
@@ -205,7 +197,9 @@ class MotionProgramTests(unittest.TestCase):
     def test_owner_disconnect_estop_and_timeout_stop_program(self):
         for mode in ("disconnect", "estop", "timeout"):
             with self.subTest(mode=mode):
-                self.core.gate.clear()
+                self.core.stop()
+                self.core = MotionCore(StationConfig(arm="mock"))
+                self.now = time.monotonic()
                 self.core.add_client("operator")
                 self.assertTrue(self.command("run", nodes=parse_script("sleep(10)\ngripper_close()"))["ok"])
                 self.advance(0.1)
@@ -214,18 +208,19 @@ class MotionProgramTests(unittest.TestCase):
                 elif mode == "estop":
                     self.core.on_estop()
                 else:
-                    self.core._program_touch = self.now - 3
+                    self.core._program_session.touched_at = self.now - 3
                     self.core._step(self.now, 0.01)
                 self.assertEqual(self.core.program.status, "error")
                 self.assertTrue(self.core.arm.poll().gripper_open)
 
     def test_capture_uses_feedback_and_request_ids_are_preserved(self):
-        with patch.object(self.core.arm, "poll", return_value=ArmSnap(q_deg=[9]*6, feedback_deg=[2]*6)):
+        with patch.object(self.core.arm, "poll", return_value=ArmSnap(online=True, q_deg=[9]*6, feedback_deg=[2]*6)):
             result = self.core.handle({"t":"workbench", "action":"point_capture", "request_id":"capture-1"})
         self.assertEqual(result["request_id"], "capture-1")
         self.assertEqual(result["data"]["q"], [2]*6)
 
     def test_simulator_holds_reached_pose_after_program_finishes(self):
+        self.core.stop()
         self.core = MotionCore(StationConfig(arm="sim"))
         self.core.arm.start()
         self.core.arm.set_powered(True)

@@ -80,10 +80,10 @@ class MockLoopTests(unittest.TestCase):
         # Away from the singularity a 1.7 deg step is a real solution and must
         # still be accepted (the tolerance is 0.5 deg for this request).
         arm.teach_pose([0.0, 40.0, 40.0, 0.0, 0.0, 0.0])
-        before = list(arm._tgt)
+        before = list(arm.poll().target_deg)
         err = arm.apply_cartesian([0.0, 0.0, 0.0], [0.0, 0.0, 1.7])
         self.assertIsNone(err, err)
-        self.assertNotEqual(before, list(arm._tgt))
+        self.assertNotEqual(before, list(arm.poll().target_deg))
 
     def test_png_header(self) -> None:
         blob = rgb_png(b"\x00\x80\xff" * 4, 2, 2)
@@ -109,21 +109,24 @@ class MockLoopTests(unittest.TestCase):
         xyz0, _ = forward([math.radians(x) for x in arm.poll().q_deg])
         err = arm.apply_cartesian([0.03, 0.0, 0.0], [0.0, 0.0, 0.0])
         self.assertIsNone(err)
+        arm.servo(0.01)
         xyz1, _ = forward([math.radians(x) for x in arm.poll().q_deg])
         self.assertGreater(xyz1[0], xyz0[0] + 0.008)
 
     def test_stream_lands_without_ui_speed(self) -> None:
         arm = MockArm()
         arm.apply_targets([40.0, 40.0, 40.0, 0.0, 0.0, 0.0], speed_deg_s=40.0, stream=True)
+        arm.servo(0.01)
         self.assertAlmostEqual(arm.poll().q_deg[0], 40.0, places=4)
 
     def test_cartesian_uses_commanded_pose(self) -> None:
         arm = MockArm()
-        with arm._lock:
-            arm._tgt = [0.0, 40.0, 40.0, 0.0, 0.0, 0.0]
-            arm._q = [30.0, 40.0, 40.0, 0.0, 0.0, 0.0]
+        arm.apply_targets([0.0, 40.0, 40.0, 0.0, 0.0, 0.0], 40, stream=True)
+        arm.servo(0.01)
+        arm._robot.q_rad[0] = math.radians(30.0)
         err = arm.apply_cartesian([0.01, 0.0, 0.0], [0.0, 0.0, 0.0])
         self.assertIsNone(err)
+        arm.servo(0.01)
         self.assertLess(abs(arm.poll().q_deg[0]), 8.0)
 
     def test_arm_moves_toward_target(self) -> None:
@@ -133,7 +136,7 @@ class MockLoopTests(unittest.TestCase):
             arm.servo(0.05)
         snap = arm.poll()
         self.assertGreater(snap.q_deg[0], 4)
-        arm.hold()
+        arm.hold(abort_path=True)
         held = arm.poll().q_deg[0]
         arm.servo(0.05)
         self.assertAlmostEqual(arm.poll().q_deg[0], held, places=3)
@@ -142,7 +145,8 @@ class MockLoopTests(unittest.TestCase):
         st = Station(StationConfig(watchdog_s=0.5, video_hz=5, camera_width=16, camera_height=16))
         st.start()
         try:
-            st.on_arm_targets("a", [40.0, 0, 0, 0, 0, 0], 80)
+            st.add_client("a")
+            self.assertIsNone(st.on_arm_targets("a", [40.0, 0, 0, 0, 0, 0], 80))
             time.sleep(0.08)
             st.on_estop("test")
             time.sleep(0.05)

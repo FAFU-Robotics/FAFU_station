@@ -1,21 +1,5 @@
-# =============================================================================
-#  99-fafu-debug-board.rules
-#
-#  把调试板 USB 串口固定到 /dev/fafu_debug_board, 设置全用户可读写.
-#  覆盖 VID: 0483 ST / 0403 FTDI / 1a86 CH340 / 10c4 CP210x / 067b PL2303
-# =============================================================================
-
-# --- ST Micro (STM32 USB-CDC) ---
-SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", MODE="0666", GROUP="dialout", SYMLINK+="fafu_debug_board", TAG+="uaccess"
-
-# --- FTDI ---
-SUBSYSTEM=="tty", ATTRS{idVendor}=="0403", MODE="0666", GROUP="dialout", SYMLINK+="fafu_debug_board", TAG+="uaccess"
-
-# --- CH340 / CH341 ---
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", MODE="0666", GROUP="dialout", SYMLINK+="fafu_debug_board", TAG+="uaccess"
-
-# --- Silicon Labs CP210x ---
-SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", MODE="0666", GROUP="dialout", SYMLINK+="fafu_debug_board", TAG+="uaccess"
-
-# --- Prolific PL2303 ---
-SUBSYSTEM=="tty", ATTRS{idVendor}=="067b", MODE="0666", GROUP="dialout", SYMLINK+="fafu_debug_board", TAG+="uaccess"
+# FAFU 调试板规则说明，本文件本身不授权任何串口，勿复制到 /etc/udev。
+# 旧规则按厂商 0483、0403、1a86、10c4、067b 匹配，会同时命中无关串口。
+# fafu_udev.py 按已核对的 USB 父设备 VID、PID、序列号和串口类型生成一条规则。
+# 仅为匹配的设备分配 /dev/fafu_debug_board，权限 0660，组 dialout。
+# 无序列号、身份不唯一或已有自定义规则时，请让管理员核对设备与独立串口路径。

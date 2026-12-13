@@ -26,15 +26,25 @@ module.exports = async function({evaluate, wait, run, delay, cdp, screenshot}) {
     assert.equal(await evaluate('document.getElementById("armAck").classList.contains("tone-ok")'), true);
   });
 
-  await run("old measured feedback cannot suppress a different current target",async()=>{
-    await evaluate('window.auditGoal=StationUI.snapshot().arm.q_deg.slice();auditGoal[0]+=12;StationUI.snapshot().arm.feedback_deg=auditGoal.slice();manualGoal(auditGoal);manualCommands.length=0;document.getElementById("btnSendArm").click()');
-    assert.equal(await evaluate('manualCommands.filter(command=>command.t==="arm").length'),1,"stale feedback must not be mistaken for the current pose");
+  await run("editing a joint draft without following never stops a previous goal", async()=>{
+    await evaluate('manualCommands.length=0;manualGoal([31,40,40,0,0,0]);window.dispatchEvent(new Event("blur"))');
+    assert.deepEqual(await evaluate("manualCommands"),[],"只编辑目标时失焦不能发送松手命令");
+  });
+
+  await run("invalid feedback blocks sending and display coordinates never substitute for measured pose",async()=>{
+    await evaluate('window.auditGoal=StationUI.snapshot().arm.feedback_deg.slice();auditGoal[0]+=12;manualGoal(auditGoal);manualCommands.length=0;StationUI.snapshot().arm.feedback_valid=false;document.getElementById("btnSendArm").click()');
+    assert.deepEqual(await evaluate("manualCommands"),[],"反馈失效且显示角仍存在时必须拒绝");
+    await wait('StationUI.deviceState().manual && !document.getElementById("btnSendArm").disabled');
+    await evaluate('StationUI.snapshot().arm.q_deg=auditGoal.slice();manualGoal(auditGoal);document.getElementById("btnSendArm").click()');
+    assert.equal(await evaluate('manualCommands.filter(command=>command.t==="arm").length'),1,"显示角重合不能替代真实反馈");
     await wait('!StationUI.snapshot().arm.moving && Math.abs(StationUI.snapshot().arm.feedback_deg[0]-auditGoal[0])<0.2');
   });
 
   await run("joint follow keeps the live TCP readout updating",async()=>{
+    await wait('StationUI.snapshot().arm.joint_action?.status==="confirmed" && !document.getElementById("armFollow").disabled');
     await evaluate('window.liveYaw=StationUI.snapshot().arm.feedback_deg[0]+5;document.getElementById("armFollow").click();manualGoal([liveYaw,40,40,0,0,0])');
-    await wait('Math.abs(StationUI.snapshot().arm.q_deg[0]-liveYaw)<0.2');
+    assert.equal(await evaluate('document.getElementById("armFollow").checked'),true);
+    await wait('Math.abs(StationUI.snapshot().arm.feedback_deg[0]-liveYaw)<0.2');
     await delay(350);
     assert.ok(Math.abs(Number(await evaluate('document.getElementById("tcpYaw").textContent'))-await evaluate('liveYaw'))<0.3,"RPY readout must update during joint follow");
     await evaluate('document.getElementById("armFollow").click()');
@@ -45,7 +55,7 @@ module.exports = async function({evaluate, wait, run, delay, cdp, screenshot}) {
     await evaluate('manualSpeed(40);manualGoal([30,40,40,0,0,0]);document.getElementById("btnSendArm").click()');
     await wait('!StationUI.snapshot().arm.moving && Math.abs(StationUI.snapshot().arm.feedback_deg[0]-30)<0.2');
     await evaluate('document.getElementById("btnHome").click()');
-    await wait('!StationUI.snapshot().arm.moving && StationUI.snapshot().arm.feedback_deg.every(q=>Math.abs(q)<0.1)');
+    await wait('StationUI.snapshot().arm.joint_action?.status==="confirmed" && !StationUI.snapshot().arm.moving && StationUI.snapshot().arm.feedback_deg.every(q=>Math.abs(q)<0.1)');
     await evaluate('manualGoal([0,0,0,0,0,0]);manualCommands.length=0;document.getElementById("btnSendArm").click()');
     assert.deepEqual(await evaluate('manualCommands'), []);
     await delay(200);

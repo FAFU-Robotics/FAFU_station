@@ -1,38 +1,20 @@
 @echo off
-setlocal EnableExtensions
-cd /d "%~dp0"
-chcp 65001 >nul
-
+setlocal EnableExtensions DisableDelayedExpansion
+set "SOURCE=%~dp0."
 set "DEST=%LOCALAPPDATA%\FAFUArmStation"
-echo Installing private runtime to:
-echo   %DEST%
-echo.
-echo This copy is only for this app.
-echo It does NOT add Python to PATH, does NOT use setx,
-echo and does NOT change the system's Python.
-echo.
-
-if not exist "%~dp0runtime\python310\python.exe" (
-  echo ERROR: runtime\python310\python.exe missing.
-  echo Build first: powershell -File packaging\windows\build_portable.ps1
+echo Installing the private runtime to "%DEST%".
+echo Close the station and its background service before continuing.
+echo Recordings, programs and settings in recordings will be preserved.
+if not exist "%SOURCE%\FAFUArmStation.exe" (
+  echo Launcher missing. Use an intact portable folder.
+  exit /b 1
+)
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $env:SOURCE 'FAFUArmStation.exe'))); $root=[SingleFileLauncher]::Maintain('install',$env:SOURCE); Write-Output $root"
+if errorlevel 1 (
+  echo Installation failed. Check the message above.
   pause
   exit /b 1
 )
-if not exist "%~dp0FAFUArmStation.exe" (
-  echo ERROR: FAFUArmStation.exe missing
-  pause
-  exit /b 1
-)
-
-if not exist "%DEST%" mkdir "%DEST%"
-robocopy "%~dp0." "%DEST%" /E /XD cache /NFL /NDL /NJH /NJS /nc /ns /np
-if errorlevel 8 (
-  echo Copy failed
-  pause
-  exit /b 1
-)
-
-cscript //nologo "%DEST%\install_shortcut.vbs" "%DEST%"
-echo.
+"%SystemRoot%\System32\cscript.exe" //nologo "%DEST%\install_shortcut.vbs" "%DEST%"
 start "" "%DEST%\FAFUArmStation.exe"
 exit /b 0

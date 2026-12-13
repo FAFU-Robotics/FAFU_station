@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -166,6 +167,83 @@ class SingleFileCompileTests(unittest.TestCase):
             self.assertTrue(out.is_file())
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows package output")
+class SavePackageTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fafu-package-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.work = self.root / (".fafu-pack-" + "a"*32)
+        self.work.mkdir()
+        self.image = "FAFUArmStation.exe"
+        self.report = "BUILD_MANIFEST.json"
+        self.lock = self.root / ".fafu-package.lock"
+        self.pair(self.root, b"old")
+        self.pair(self.work, b"new")
+
+    def pair(self, path, data):
+        (path / self.image).write_bytes(data)
+        manifest = {"exe": self.image, "magic": "FAFUEXE1",
+                    "exe_sha256": hashlib.sha256(data).hexdigest()}
+        (path / self.report).write_text(json.dumps(manifest), encoding="utf-8-sig")
+
+    def save(self, failure=None, *, force=True):
+        args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(PACK / "save_package.ps1"), "-Candidate", str(self.work / self.image)]
+        if force:
+            args.append("-Force")
+        result = subprocess.run(args, capture_output=True, timeout=25)
+        self.assertEqual(result.returncode == 0, failure is None, (result.stdout, result.stderr))
+        if failure is not None:
+            self.assertIn(failure.encode(), result.stderr.replace(b"\r\n", b""))
+            self.assertTrue((self.work / self.image).is_file())
+            self.assertTrue((self.work / self.report).is_file())
+            self.assertFalse(list(self.root.glob("package-previous-*")))
+
+    def assert_pair(self, path, expected):
+        data = (path / self.image).read_bytes()
+        info = json.loads((path / self.report).read_text(encoding="utf-8-sig"))
+        self.assertEqual(data, expected)
+        self.assertEqual(info["exe_sha256"], hashlib.sha256(data).hexdigest())
+
+    def test_old_pair_requires_force_and_is_retained_together(self):
+        self.save("check-output", force=False)
+        self.assert_pair(self.root, b"old")
+        self.save()
+        self.assert_pair(self.root, b"new")
+        backup, = list(self.root.glob("package-previous-*"))
+        self.assert_pair(backup, b"old")
+        self.assertFalse(self.lock.exists())
+        self.assertFalse(list(self.work.iterdir()))
+
+    def test_tampered_source_or_destination_cannot_displace_existing_files(self):
+        (self.work / self.image).write_bytes(b"wrong")
+        self.save("manifest-mismatch")
+        self.assert_pair(self.root, b"old")
+        (self.work / self.image).write_bytes(b"new")
+        (self.root / self.image).write_bytes(b"private")
+        self.save("manifest-mismatch")
+        self.assertEqual((self.root / self.image).read_bytes(), b"private")
+        self.assert_pair(self.work, b"new")
+
+    def test_lock_contention_never_removes_foreign_lock(self):
+        self.lock.write_bytes(b"other")
+        self.save("package-lock")
+        self.assertEqual(self.lock.read_bytes(), b"other")
+        self.assert_pair(self.root, b"old")
+        self.assert_pair(self.work, b"new")
+
+    def test_locked_old_or_new_manifest_rolls_back_each_move(self):
+        for path in (self.root, self.work):
+            with self.subTest(path=path):
+                # 持有只读句柄，允许核验摘要但不允许移动清单。
+                with (path / self.report).open("rb"):
+                    self.save("save-old-report" if path == self.root else "place-report")
+                self.assert_pair(self.root, b"old")
+                self.assert_pair(self.work, b"new")
+                self.assertFalse(self.lock.exists())
+
+
 @unittest.skipUnless(sys.platform == "win32", "Windows file locking")
 class InstallReplacementTests(unittest.TestCase):
     @classmethod
@@ -184,6 +262,7 @@ using System.IO;
 using System.Reflection;
 internal static class InstallerProbe {
     static int Main(string[] args) {
+        Console.OutputEncoding = new System.Text.UTF8Encoding(false);
         if (args[0] == "hold") {
             Console.WriteLine("READY"); Console.ReadLine(); return 0;
         }
@@ -191,8 +270,11 @@ internal static class InstallerProbe {
         try {
             if (args.Length > 3)
                 locked = new FileStream(args[3], FileMode.Open, FileAccess.Read, FileShare.None);
-            MethodInfo replace = typeof(SingleFileLauncher).GetMethod("ReplaceInstall", BindingFlags.Static | BindingFlags.NonPublic);
-            replace.Invoke(null, new object[] {args[1], args[2]});
+            bool retire = args[0] == "retire";
+            MethodInfo method = typeof(SingleFileLauncher).GetMethod(retire ? "RetireInstall" : "ReplaceInstall",
+                BindingFlags.Static | BindingFlags.NonPublic);
+            if (method == null) { Console.WriteLine("missing method"); return 3; }
+            method.Invoke(null, retire ? new object[] {args[2]} : new object[] {args[1], args[2]});
             Console.WriteLine("OK"); return 0;
         } catch (TargetInvocationException ex) {
             Console.WriteLine("ERROR " + ex.InnerException.Message); return 2;
@@ -217,6 +299,7 @@ internal static class InstallerProbe {
         self.native = self.install / "app/vendor/sdk/fafu_motor.cp310-win_amd64.pyd"
         for relative, body in {
             "FAFUArmStation.exe": b"old-launcher", ".bundle_sha256": b"old-stamp",
+            "app/station_desktop.py": b"old-desktop",
             "app/obsolete.py": b"old-code", "runtime/python310/python.exe": b"old-python",
             "app/vendor/sdk/fafu_motor.cp310-win_amd64.pyd": b"native-extension",
             "recordings/traj.jsonl": b"user-trajectory",
@@ -227,6 +310,7 @@ internal static class InstallerProbe {
             file.write_bytes(body)
         for relative, body in {
             "FAFUArmStation.exe": b"new-launcher", ".bundle_sha256": b"new-stamp",
+            "app/station_desktop.py": b"new-desktop", "app/BUILD_ASSETS.json": b"{}",
             "app/new.py": b"new-code", "runtime/python310/python.exe": b"new-python",
         }.items():
             file = self.staging / relative
@@ -237,11 +321,11 @@ internal static class InstallerProbe {
         return {file.relative_to(self.install).as_posix(): file.read_bytes()
                 for file in self.install.rglob("*") if file.is_file()}
 
-    def replace(self, locked=None):
-        args = [str(self.probe), "replace", str(self.staging), str(self.install)]
+    def replace(self, locked=None, *, retire=False):
+        args = [str(self.probe), "retire" if retire else "replace", str(self.staging), str(self.install)]
         if locked is not None:
             args.append(str(locked))
-        return subprocess.run(args, capture_output=True, text=True, timeout=30,
+        return subprocess.run(args, capture_output=True, text=True, encoding="utf-8", timeout=30,
                               creationflags=subprocess.CREATE_NO_WINDOW)
 
     def test_locked_native_extension_leaves_old_install_intact(self):
@@ -280,6 +364,69 @@ internal static class InstallerProbe {
             self.assertEqual(self.snapshot(), before)
         finally:
             child.communicate("\n", timeout=10)
+
+    def test_replacement_and_uninstall_only_touch_managed_entries(self):
+        folder = self.install / "operator"
+        folder.mkdir()
+        (folder / "plan.yaml").write_bytes(b"plan")
+        (self.install / "notes.txt").write_bytes(b"notes")
+        before = self.snapshot()
+        protected = {name: data for name, data in before.items()
+                     if name.startswith(("recordings/", "operator/")) or name == "notes.txt"}
+        replaced = self.replace()
+        self.assertEqual(replaced.returncode, 0, replaced.stdout + replaced.stderr)
+        self.assertEqual({k: self.snapshot().get(k) for k in protected}, protected)
+        retired = self.replace(retire=True)
+        self.assertEqual(retired.returncode, 0, retired.stdout + retired.stderr)
+        self.assertEqual(self.snapshot(), protected)
+
+    def test_locked_uninstall_changes_nothing(self):
+        before = self.snapshot()
+        result = self.replace(self.native, retire=True)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("正在使用", result.stdout)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_never_take_over_unrecognised_directory_or_legacy_private_settings(self):
+        for name in ("app/urdf/.selected", "app/configs/station.yaml", "app/recordings/lesson.jsonl"):
+            with self.subTest(name=name):
+                path = self.install / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(b"user")
+                before = self.snapshot()
+                for retire in (False, True):
+                    result = self.replace(retire=retire)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertEqual(self.snapshot(), before)
+                path.unlink()
+        (self.install / "FAFUArmStation.exe").unlink()
+        before = self.snapshot()
+        result = self.replace()
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_runtime_and_unmanaged_payload_are_rejected_before_update(self):
+        foreign = self.staging / "notes.txt"
+        foreign.write_bytes(b"unexpected")
+        before = self.snapshot()
+        rejected = self.replace()
+        self.assertEqual(rejected.returncode, 2, rejected.stdout + rejected.stderr)
+        self.assertEqual(self.snapshot(), before)
+        foreign.unlink()
+        (self.staging / "runtime/python310/python.exe").unlink()
+        incomplete = self.replace()
+        self.assertEqual(incomplete.returncode, 2, incomplete.stdout + incomplete.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_maintenance_scripts_share_the_replacement_contract(self):
+        install = (PACK / "install_user.bat").read_text(encoding="ascii")
+        remove = (PACK / "uninstall_user.bat").read_text(encoding="ascii")
+        self.assertNotIn("robocopy", install.lower())
+        self.assertNotIn("rmdir", remove.lower())
+        for script in (install, remove):
+            self.assertIn("SingleFileLauncher", script)
+            self.assertIn("Maintain", script)
+        self.assertIn("recordings", remove)
 
     def test_payload_cannot_overwrite_recordings(self):
         source = self.staging / "recordings/traj.jsonl"

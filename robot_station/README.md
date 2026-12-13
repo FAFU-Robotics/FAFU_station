@@ -1,108 +1,80 @@
 # FAFU 机械臂站控
 
-客户 **PC 本机** 运行的机械臂宿主：打开后直接进 **手动控制** 页，正中是 3D 参考臂。PC 用 USB 直连机械臂，控制页不显示相机。
+本机网页管理连接、手动控制、路点、示教轨迹及程序。网页通过本机运动进程访问机械臂。主界面的 3D 模型用于对照，不能代替实测反馈、工装检查或防碰撞验证。当前版本仅完成离线验证。
 
-当前：**默认 yaml 仍是假臂**。未设置 `STATION_ALLOW_LIVE_ARM=1` 时不会打开真机串口。真机运动还要 `arm_allow_motion: true` 或 `--allow-motion`。
+## 在开发机试用
 
-控制界面聚焦机械臂的连接、手动控制和作业。
-
-## 启动
-
-**客户（推荐）：** 使用打包好的私有运行时，不必在电脑上安装 Python。
-
-在开发机执行 `packaging\windows\build_portable.bat`，把 **`dist\FAFUArmStation.exe`**（单个文件）交给 Windows 客户。Ubuntu 客户发给 **`dist/FAFUArmStation-x86_64.AppImage`**（须在 Ubuntu 22.04 / Docker 打包，见 `packaging/linux/README.md`）。客户插上 USB，双击该文件打开控制页。该运行时只给本软件用，**不会**写入系统 PATH。
-
-开发或未打包时，默认地址仍是 `http://127.0.0.1:9400/`。
-
-| 谁 | 怎么开 | 文件 |
-|---|---|---|
-| 客户 Windows（推荐） | 插 USB 后双击收到的 `FAFUArmStation.exe` | 解到用户目录并打开控制页；后台建桌面快捷方式 |
-| 客户 Ubuntu（推荐） | 插 USB 后双击 `FAFUArmStation-x86_64.AppImage` | 独立 GTK 窗口；`chmod +x`；缺 FUSE 时 `--appimage-extract-and-run` |
-| 开发机 Windows | 双击 `启动真机.bat` | 优先私有 `runtime\python310`；源码开发可用 Python 3.12 / 3.10，须有匹配的 SDK 扩展 |
-| 开发机 Ubuntu | `bash 启动真机.sh` | 优先私有 `runtime/python310/bin/python3`；否则本机 Python 3.10 |
-| 任意平台命令行 | `python run_station.py` | 运动进程 `:9470` + 网页 `:9400` |
-| 只看总览、不控臂 | `python tools/status_panel.py` | 需站控已在本机运行 |
-
-```bat
-启动真机.bat
-```
-
-真机启动器允许串口访问和运动，但默认不自动连接或使能。在「总览与连接」选择「串口机械臂」及具体端口，点击「连接」，检查反馈后再点击顶栏「使能」。也可选择「本机仿真」后连接；切换前先断开当前目标。连接失败和 USB 插拔都不会自动切换目标。
-
-或：
+从仓库根目录按[依赖说明](../README.md)准备 Python 环境，进入 `robot_station` 目录。以下命令采用本机仿真和假相机。Windows PowerShell 使用 `$env:STATION_ALLOW_LIVE_ARM = "0"`，Linux 使用 `export STATION_ALLOW_LIVE_ARM=0`。
 
 ```bash
-python run_station.py
+python run_station.py --arm sim --camera mock
 ```
 
-手工已经在跑时再执行一次 `run_station.py`：只打印地址，不会再开一份。真要重启才加 `--replace`。
+打开[控制页](http://127.0.0.1:9400/)，在「总览与连接」核对本机仿真、设备状态及反馈，单独点击使能。使用「手动控制」或「作业」进行操作。只看状态可打开 [/lab](http://127.0.0.1:9400/lab) 或运行 `python tools/status_panel.py`。
 
-无真机先熟悉界面：在连接页选择「本机仿真」后连接，或：
+- 默认配置见 [station.example.yaml](configs/station.example.yaml)。`mock` 用于内部假臂测试。`sim` 使用本机模拟控制器。`fafu` 和 `auto` 表示串口目标，连接失败保留离线状态。USB 变化不会让串口和仿真互换。
+- 站控默认只在本机提供服务。网页使用 `127.0.0.1:9400`，运动通道使用 `127.0.0.1:9470`。页面不提供远程登录鉴权。控制频率 100 Hz 是调度目标，普通 PC 无硬实时保证。
+- `--no-browser` 不自动打开浏览器。`--service` 在站控已有实例时退出。`--web-only` 仅用于已有运动服务的情形。`--stop-idle` 只请求空闲站控退出，不启动新进程。`--replace` 需要旧服务满足退出条件。禁止依靠强杀进程、刷新页面或切换程序版本处置在途运动。
+- 如提示协议不匹配，先处理现有设备与任务，确认全部窗口退出，配套更新网页、运动服务和 SDK，再重新启动。普通命令要求两段连接支持控制协议 2，使用当前设备会话和控制窗口。急停请求不依赖普通控制权。
+
+## 设备与操作
+
+| 环节 | 使用前需要知道的行为 |
+| --- | --- |
+| 选择目标 | 选定端口，明确连接，核对当前设备及每轴实测，再单独确认使能。切换目标前需要结束任务及断开。旧会话与其他窗口的命令不能接管在途动作。 |
+| 手动运动 | 普通编辑只改变目标，按「发送位置」才启动。开启实时跟随后会连续更新，失去有效状态需重新明确开启。路点运动按本次动作编号和新反馈判断到达。 |
+| 重力与录制 | 模型、关节、工具和单位需要与实际设备一致。Gravity 使用重力补偿，Gra+Fri 还使用摩擦补偿。仿真滑条示教要先开启仿真拖动。拖臂和软件录制的控制模式不同。 |
+| 回放与作业 | 执行前验证路径、衔接、设备、速度与夹爪通道。接近起点、回放末帧、独立夹爪动作各有确认条件。程序暂停等待停止确认。是否可以继续取决于中断位置、设备和夹爪状态。详见[执行与故障处理](docs/PROGRAMMING.md#执行)。 |
+| 急停 | 软件锁存撤销普通写入，站控另行请求并核验逐轴 BRAKE。网页优先走独立急停连接，失败时尝试普通命令连接。若均不可用，界面显示待确认。受理应答不保证停止或保持负载。锁存期间不能回零。解除不会自动使能、续播或重发旧目标。 |
+| 反馈异常 | 过期、失联、部分模式确认、在途取消不确定都可能禁止继续。保留动作编号、设备状态和诊断。不要用拔线、关闭网页或驱动状态名推断机械停止及负载支撑。 |
+
+### 真机入口和限制
+
+此分支没有完成真机、负载、制动及驱动掉线响应验收。接入实物前需独立确认设备身份、限位与负载、硬件急停、支撑和现场条件。网页急停依赖软件和通信链路。
+
+源码默认关闭真机访问。`STATION_ALLOW_LIVE_ARM=1` 允许访问串口。普通运动还需要 `arm_allow_motion: true` 或 `--allow-motion` 和本次明确使能。`arm_connect_on_start` 默认关闭，明确开启也不自动使能。`启动真机.bat` 与 `启动真机.sh` 是带真机权限的启动器。离线开发使用上面的仿真命令。
+
+## SDK 自检与打包
+
+Windows x64 源码支持 Python 3.10 / 3.12，须配套 `cp310` / `cp312` 扩展和 `serial_cmake.dll`。Linux x86_64 需要对应的 `fafu_motor*.so` 和 `libserial_cmake.so`。源码优先使用同一检出的 SDK，可配置 `arm_sdk` 或 `FAFU_ARM_SDK`。便携运行时限制在安装目录内。
 
 ```bash
-python run_station.py --arm sim
+python -m robot_station.sdk_loader
 ```
 
-Windows 开发支持 Python **3.12 / 3.10**，SDK 中须有匹配的 `cp312` / `cp310`
-扩展。源码启动脚本会先检查 `STATION_PYTHON` 或当前虚拟环境，再依次尝试
-Python 3.12、3.10 和 PATH 中的 Python，只有能够导入 SDK 的解释器才会被选中。
-便携包继续使用私有 Python 3.10。
+该自检只载入 SDK 并解析配置，输出实际路径、ABI、接口与 SHA-256。当前要求 `FEEDBACK_API=3`、`CONFIG_API=3`、`CONTROL_API=6`、`SDK_API=4`，版本约束见 [sdk_contract.py](robot_station/sdk_contract.py)。含 M7 的配置必须明确声明 `gripper_max_torque_raw`。字段名错误不会回退到默认值。`start_live_arm.bat --check-python` 和 `bash 启动真机.sh --check-python` 可检查启动器选择的解释器。加载过旧模块后应退出进程再检查。
 
-在本仓库根目录为当前 Python 安装依赖并重新编译 SDK（需要 VS2022 C++ 工具和 CMake）：
+| 平台 | 构建与说明 | 目标产物 |
+| --- | --- | --- |
+| Windows x64 | [私有 Python 3.10 和单文件打包](packaging/windows/README.md) · [客户说明](docs/客户使用说明.md) | `dist/FAFUArmStation.exe` |
+| Ubuntu 22.04 x86_64 | [AppImage 构建](packaging/linux/README.md) · [客户说明](docs/客户使用说明-linux.md) | `dist/FAFUArmStation-x86_64.AppImage` |
 
-```bat
-python -m pip install -r robot_station\requirements.txt -r fafu_arm_sdk\fafu_robot_python\requirements.txt
-robot_station\scripts\rebuild_fafu_motor.bat
+## 离线验收
+
+统一入口会创建空的临时录制目录，复制六份随包模型，清除继承的设备和便携路径，关闭真机、自动重连与自动开网页。它按固定清单运行 SDK 测试，只有站控自己的 `tests` 目录使用自动发现。**不要在整个项目或 SDK 测试目录运行自动发现**，其中还包含设备调试和实际运动程序。
+
+使用同一个 Python 环境完成构建和验证。离线套件需要 NumPy、PyYAML、websockets，构建还需要 CMake、C++ 编译器和 pybind11。先到 SDK 的 `fafu_robot_cpp` 目录，Windows 执行 `.\build.ps1 -Python python -OfflineTests`，Linux 执行 `bash linux/build.sh --python python3 --offline-tests --no-examples`。构建会更新对应 ABI 的开发扩展和串口库。回到 `robot_station` 后执行以下命令。
+
+```shell
+python scripts/check_offline.py --list
+python scripts/check_offline.py
 ```
 
-`STATION_PYTHON` 可指定解释器。只检查启动脚本选中的 Python，不打开站控或连接机械臂：
+`--list` 只打印命令。完整运行依次检查 CTest、实载接口、SDK、站控和合成五步作业，任一组失败即返回非零。要单跑一组，可用 `--suite native`、`--suite sdk`、`--suite station` 或 `--suite job`。每次都会打印当前 SDK 的路径、ABI、版本和摘要。部分测试会开本机回环端口。浏览器交互需要 Node.js 和 Chrome、Edge 或 Chromium。可选依赖缺失时应核对 `skipped` 的原因，不能将它计入通过数。
 
-```bat
-cd robot_station
-start_live_arm.bat --check-python
+Windows 按 ABI 查找 `build-cp310/bin/Release` 或 `build-cp312/bin/Release`。Linux 优先查找 `build_linux/bin`。内存串口模块只用于测试，详见 [C++ 说明](../fafu_arm_sdk/fafu_robot_cpp/README.md)。若已安装 Pinocchio，可用 `python -m unittest tests.test_control_data tests.test_fafu_kin tests.test_fafu_dyn -v` 核对模型计算。
+
+### 复查五步夹爪作业
+
+构建离线测试模块后，在 `robot_station` 下执行。第一条只用临时合成轨迹。第二条读取指定录制目录及其 `workspace/programs` 中的程序，拷贝到临时目录再运行。程序名不带扩展名，保留原文件。以下示例使用 PowerShell。
+
+```powershell
+python -B -X utf8 scripts/check_gripper_job.py --offline --case all
+python -B -X utf8 scripts/check_gripper_job.py --offline --case all --recordings .\recordings --program 程序_1
 ```
 
-运行真机窗口：
+[检查脚本](scripts/check_gripper_job.py) 针对回放、开爪、等待、闭合、再回放这一顺序。两条路径须有完整平坦的 M7 采样，开合 effort 均为 300，等待至少 0.5 秒，不带独立持物要求。固定使用 `fafu_baseV2.urdf` 副本、100 Hz、六轴和 M7 内存设备，每次限时 90 秒。记录输入摘要、实载扩展、事件序列及 M7 帧，正常时检查到角确认早于第五步。故障时检查第五步未分发且后续关节目标不偏离等待起点。内存设备不模拟真实负载、制动和抓取。
 
-```bat
-启动真机.bat
-```
+省略 `--case` 只核对正常场景。单一故障可选 `offline_before`、`offline_after`、`position_only`、`stalled`、`preloaded`、`contact`、`timeout` 或 `write_error`。`--case all` 顺序执行九种场景，任一异常都会返回非零退出码。预期的故障会显示在结果的 `error` 字段。
 
-或：
-
-```bat
-set STATION_ALLOW_LIVE_ARM=1
-set FAFU_ARM_SDK=D:\fafu_arm_sdk
-py -3.10 run_station.py --replace --arm fafu --allow-motion
-```
-
-只读探测（开串口、读关节、**不使能、不动臂**）：
-
-```bat
-set STATION_ALLOW_LIVE_ARM=1
-set FAFU_ARM_SDK=D:\fafu_arm_sdk
-py -3.10 -m robot_station.adapters.fafu_arm
-```
-
-启动真机成功连上 USB 后会 `enable()`；之后页面即可下发 `move_j` / `servo_j`。急停或拔 USB 可立刻停。SDK 目录也会自动查找仓库旁的 `fafu_arm_sdk`。
-
-## 用法
-
-1. 打开后直接在机械臂页。
-2. 本机即可动臂。急停切入刹车（电机不停电、无位置保持力矩，抬着可能下沉），不是 PWM 卸力；急停后仍可点「复位」受控回零。其它运动需先解除急停。
-3. 关节：左侧可切 **关节空间** / **笛卡尔**。关节空间拖滑条后点「发送位置」，或勾选「实时跟随」（100 Hz servo）。未勾选时拖滑条只改目标，**不会**自动勾上实时跟随。勾选后的跟随速度受页面 Speed（deg/s）限制，不会一拍甩到目标。笛卡尔是末端 X/Y/Z 与姿态滑条：拖动只改目标，松手或「发送位置」后 IK + `move_j`，按 Speed 走到该位姿。键盘 WASD 仍是增量遥操作（无 pinocchio 时走站控 URDF IK；pytracik 不进入 100 Hz 写者）。复位、夹爪角度。`arm: mock` 与 `arm: sim` 的流式控制都是本拍落地；「发送位置」与笛卡尔滑条仍按界面速度。真臂且 `arm_allow_motion=false` 时命令会被拒绝。
-4. Gravity / Gra+Fri：仿真须明确勾选「启用仿真拖动」后才能用滑条示教，默认关节角只读；真机与 SDK `test_fafu_motion_interactive` 的 `[t]` 示教相同（纯 `G(q)` 力矩前馈，Gra+Fri 另加摩擦；有 pinocchio 走 `gravity_compensation_step`，否则站控 `G(q)` + MIT）。Position 位置控制不变。连续示教默认 **拖臂录制**（开始后切入 Gravity，纯 `G(q)`），也可切 **软件录制**；回放先慢速走到起点再按时间戳 `servo_j`。可选中文件删除。路点页自动保存名称和角度，选择单个路点后按设置速度前往。「作业 → 程序」提供程序树与 FAFU 简化脚本，支持路点运动、夹爪、等待、循环、条件和轨迹调用，统一在运动进程执行。
-5. 臂页正中是 3D 参考臂（100 Hz 关节数据，画面按需更新、上限 30 FPS；外观为 SDK `fafu_baseV1` 的 SolidWorks STL，自动框选进视口）。手动控制、程序和轨迹预览共用一个渲染器与 CAD 网格，预览状态独立，隐藏或静止时停止绘制。作业相机一路：启动时自动识别本机 USB（优先 RealSense D405，跳过笔记本内置摄像头）；没插作业相机时是未连接 + 假画面。可用「3D」「相机」开关。
-6. 本机状态页：`http://127.0.0.1:9400/lab`。
-
-规格：[`docs/SPEC.md`](docs/SPEC.md) · 客户说明：[`docs/客户使用说明.md`](docs/客户使用说明.md)（Windows 便携包 `app/README.md`）· [`docs/客户使用说明-linux.md`](docs/客户使用说明-linux.md)（AppImage `app/README.md`） · 交付/开发说明：[`docs/使用说明.md`](docs/使用说明.md) · 打包：[`packaging/windows/README.md`](packaging/windows/README.md) · [`packaging/linux/README.md`](packaging/linux/README.md)
-
-## 作业工作台
-
-设备连接并入总览，手动控制保持三栏；路点、示教轨迹和程序通过作业下拉进入。程序树与脚本可以相互转换，支持保存、运行、暂停、停止和单步。用法和执行语义见 [`docs/PROGRAMMING.md`](docs/PROGRAMMING.md)。
-
-## 验收
-
-```bash
-python -m unittest discover -s tests -v
-```
+更多细节见[规格](docs/SPEC.md)、[交付和维护](docs/使用说明.md)与[程序工作台](docs/PROGRAMMING.md)。日常诊断可按运行编号从录制目录的 `workspace/diagnostics/control-YYYYMMDD.jsonl` 查找。诊断队列允许丢弃，记录缺失不能证明动作未发生。

@@ -4,7 +4,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
-export STATION_ALLOW_LIVE_ARM=1
+export STATION_ALLOW_LIVE_ARM=0
 
 if [ -f "$ROOT/app/station_desktop.py" ]; then
   APP_DIR="$ROOT/app"
@@ -20,18 +20,12 @@ elif [ -d "$ROOT/urdf" ]; then
   export STATION_URDF_DIR="$ROOT/urdf"
 fi
 
-if [ -f "$APP_DIR/vendor/fafu_arm_sdk/fafu_robot_python/fafu_robot_controller.py" ]; then
-  export FAFU_ARM_SDK="$APP_DIR/vendor/fafu_arm_sdk"
-elif [ -f "$ROOT/vendor/fafu_arm_sdk/fafu_robot_python/fafu_robot_controller.py" ]; then
-  export FAFU_ARM_SDK="$ROOT/vendor/fafu_arm_sdk"
-fi
-
 supports_sdk() {
   local candidate="$1"
   [ -x "$candidate" ] || return 1
   LD_LIBRARY_PATH="${FAFU_ARM_SDK:+$FAFU_ARM_SDK/fafu_robot_python:}${LD_LIBRARY_PATH:-}" \
-    "$candidate" -c "import sys; sys.path.insert(0, sys.argv[1]); import fafu_motor; import fafu_robot_controller" \
-    "${FAFU_ARM_SDK:-}/fafu_robot_python" >/dev/null 2>&1
+    "$candidate" -B -X utf8 -c "import sys; sys.path.insert(0,sys.argv[1]); from robot_station.sdk_loader import preflight; preflight()" \
+    "$APP_DIR" >/dev/null 2>&1
 }
 
 pick_python() {
@@ -60,6 +54,8 @@ run_preflight() {
 
 if [ -x "$ROOT/runtime/python310/bin/python3" ] || [ -x "$ROOT/runtime/python310/bin/python" ]; then
   export STATION_PORTABLE=1
+  export FAFU_ARM_SDK="$APP_DIR/vendor/fafu_arm_sdk"
+  if [ ! -d "$FAFU_ARM_SDK/fafu_robot_python" ]; then export FAFU_ARM_SDK="$ROOT/vendor/fafu_arm_sdk"; fi
   export STATION_INSTALL_ROOT="$ROOT"
   export PYTHONNOUSERSITE=1
   export PIP_USER=0
@@ -73,7 +69,14 @@ if [ -x "$ROOT/runtime/python310/bin/python3" ] || [ -x "$ROOT/runtime/python310
   fi
   export PATH="$ROOT/runtime/python310/bin:$PATH"
   export LD_LIBRARY_PATH="$ROOT/runtime/python310/lib:${FAFU_ARM_SDK:+$FAFU_ARM_SDK/fafu_robot_python:}${LD_LIBRARY_PATH:-}"
-  echo "Live station: portable Python  STATION_ALLOW_LIVE_ARM=1  arm=fafu  allow-motion"
+  if supports_sdk "$PY"; then
+    if [ "${1:-}" = "--check-python" ]; then echo "$PY"; exit 0; fi
+    export STATION_ALLOW_LIVE_ARM=1
+  else
+    echo "SDK preflight failed. Only simulation is available." >&2
+    if [ "${1:-}" = "--check-python" ]; then exit 1; fi
+  fi
+  echo "Portable station: STATION_ALLOW_LIVE_ARM=$STATION_ALLOW_LIVE_ARM"
   echo "SDK=${FAFU_ARM_SDK:-}"
   echo "Private runtime in place. Does not change system PATH."
   run_preflight "$PY"
@@ -81,8 +84,8 @@ if [ -x "$ROOT/runtime/python310/bin/python3" ] || [ -x "$ROOT/runtime/python310
 fi
 
 if [ -z "${FAFU_ARM_SDK:-}" ]; then
-  for cand in "$ROOT/../fafu_arm_sdk" "$HOME/fafu_arm_sdk"; do
-    if [ -f "$cand/fafu_robot_python/fafu_robot_controller.py" ]; then
+  for cand in "$ROOT/../fafu_arm_sdk" "$APP_DIR/vendor/fafu_arm_sdk"; do
+    if [ -d "$cand/fafu_robot_python" ]; then
       export FAFU_ARM_SDK="$cand"
       break
     fi
@@ -111,10 +114,12 @@ if "$STATION_PY" -c "import pinocchio" 2>/dev/null; then
 fi
 
 export PYTHONPATH="$APP_DIR${PYTHONPATH:+:$PYTHONPATH}"
+export STATION_ALLOW_LIVE_ARM=1
+export LD_LIBRARY_PATH="${FAFU_ARM_SDK:+$FAFU_ARM_SDK/fafu_robot_python:}${LD_LIBRARY_PATH:-}"
 echo "Live station: source Python  STATION_ALLOW_LIVE_ARM=1  arm=fafu  allow-motion"
 echo "PY=$STATION_PY"
 echo "pinocchio=$PIN"
 echo "SDK=${FAFU_ARM_SDK:-}"
-echo "E-stop: page button or unplug USB. Clear the workspace before Enable."
+echo "Software stop needs feedback. Verify the hardware emergency stop before use."
 run_preflight "$STATION_PY"
 exec "$STATION_PY" -u "$DESKTOP_PY" "$@"

@@ -10,6 +10,8 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 from robot_station.config import StationConfig
@@ -23,7 +25,11 @@ from tests.test_traj import recordings_tmpdir
 class TrajectoryStationBrowserTests(unittest.TestCase):
     def test_full_station_ui_against_simulated_robot(self):
         # Bind only the loopback interface; never construct a USB controller.
-        with recordings_tmpdir() as tmp:
+        with recordings_tmpdir() as tmp, patch.dict(os.environ, {"STATION_URDF_DIR": str(tmp / "models")}):
+            models = tmp / "models"
+            models.mkdir()
+            for src, dst in (("fafu_baseV2.urdf", "fixture-A.urdf"), ("fafu_baseV1_teach.urdf", "fixture-B.urdf")):
+                shutil.copyfile(Path(__file__).parents[1] / "urdf" / src, models / dst)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
@@ -32,7 +38,6 @@ class TrajectoryStationBrowserTests(unittest.TestCase):
             stop = threading.Event()
             worker = threading.Thread(target=serve_http, args=(station, cfg, stop), daemon=True)
             station.start()
-            station.arm.set_powered(True)
             snap = station.arm.poll()
             rows = [{"t":i/100,"pos":[math.radians(q) for q in snap.q_deg],
                      "gpos":math.radians(snap.gripper_deg),"vel":[0]*6} for i in range(201)]
@@ -61,6 +66,8 @@ class TrajectoryStationBrowserTests(unittest.TestCase):
                 if "SKIP:" in result.stdout:self.skipTest(result.stdout.strip())
                 self.assertEqual(result.returncode,0,result.stdout+"\n"+result.stderr)
                 self.assertEqual(source.read_bytes(),original)
+                self.assertEqual((models / ".selected").read_text().splitlines(),
+                                 ["fixture-A.urdf", station.arm.poll().model_sha256])
                 _,edited=load_traj(tmp/"integration-edited.jsonl")
                 self.assertAlmostEqual(edited[-1]["t"],1.6)
                 scoped_header,scoped=load_traj(tmp/"integration-scoped.jsonl")
@@ -80,5 +87,10 @@ class TrajectoryStationBrowserTests(unittest.TestCase):
                 with urlopen(base+"/api/traj/download?name=integration-edited.jsonl") as response:
                     self.assertEqual(response.read(),(tmp/"integration-edited.jsonl").read_bytes())
                     self.assertIn("attachment",response.headers["Content-Disposition"])
+                with self.assertRaises(HTTPError) as rejected:
+                    urlopen(base+"/api/traj/download?name=integration-edited.jsonl&sha256="+"0"*64)
+                with rejected.exception as response:
+                    self.assertEqual(response.code, 409)
+                    self.assertIn("变化", json.load(response)["error"])
             finally:
                 stop.set();worker.join(timeout=5);station.stop()

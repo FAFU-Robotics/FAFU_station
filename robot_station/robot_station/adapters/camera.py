@@ -163,7 +163,8 @@ def list_windows_cameras() -> list[CamInfo]:
     exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
     try:
         proc = subprocess.run(
-            [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
+            [exe, "-NoProfile", "-NonInteractive", "-Command", script],
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             capture_output=True,
             timeout=3,
             check=False,
@@ -346,20 +347,34 @@ class MockCameraBank(CameraBank):
         self._stop = threading.Event()
         self._paused = threading.Event()
         self._lock = threading.Lock()
+        self._lifecycle = threading.Lock()
         self._threads: list[threading.Thread] = []
+        self._stop.set()
 
     def start(self) -> None:
-        self._stop.clear()
-        for i in range(self.count):
-            th = threading.Thread(target=self._run, args=(i,), name=f"cam-mock-{i}", daemon=True)
-            th.start()
-            self._threads.append(th)
+        with self._lifecycle:
+            if self._threads:
+                if self._stop.is_set() or not all(th.is_alive() for th in self._threads):
+                    raise RuntimeError("旧的模拟相机尚未释放")
+                return
+            self._stop.clear()
+            for i in range(self.count):
+                th = threading.Thread(target=self._run, args=(i,), name=f"cam-mock-{i}", daemon=True)
+                th.start()
+                self._threads.append(th)
 
     def stop(self) -> None:
-        self._stop.set()
-        for th in self._threads:
-            th.join(timeout=1.0)
-        self._threads.clear()
+        with self._lifecycle:
+            self._stop.set()
+            end = time.monotonic() + 1.0
+            for th in self._threads:
+                th.join(timeout=max(0.0, end - time.monotonic()))
+            if any(th.is_alive() for th in self._threads):
+                raise TimeoutError("模拟相机仍在生成画面")
+            self._threads.clear()
+            with self._lock:
+                self._png = [b""] * self.count
+                self._fps = [0.0] * self.count
 
     def set_paused(self, paused: bool) -> None:
         if paused:
@@ -371,7 +386,7 @@ class MockCameraBank(CameraBank):
         return list(range(self.count))
 
     def latest_png(self, stream_id: int) -> tuple[int, int, bytes] | None:
-        if stream_id < 0 or stream_id >= self.count:
+        if self._stop.is_set() or stream_id < 0 or stream_id >= self.count:
             return None
         with self._lock:
             blob = self._png[stream_id]
@@ -382,7 +397,7 @@ class MockCameraBank(CameraBank):
     def poll(self) -> CamSnap:
         with self._lock:
             return CamSnap(
-                online=[True] * self.count,
+                online=[not self._stop.is_set() and bool(blob) for blob in self._png],
                 fps=list(self._fps),
                 roles=list(self.roles),
                 backend="mock",
@@ -449,20 +464,40 @@ class RealSenseCameraBank(CameraBank):
         self._stop = threading.Event()
         self._paused = threading.Event()
         self._lock = threading.Lock()
+        self._lifecycle = threading.Lock()
         self._thread: threading.Thread | None = None
         self._pipeline = None
 
     def start(self) -> None:
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._run, name="cam-realsense", daemon=True)
-        self._thread.start()
+        with self._lifecycle:
+            if self._thread is not None and self._thread.is_alive():
+                if self._stop.is_set():
+                    raise RuntimeError("上一个相机线程仍在退出")
+                return
+            if self._pipeline is not None:
+                raise RuntimeError("相机管线未释放")
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, name="cam-realsense", daemon=True)
+            self._thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2.5)
-        self._thread = None
-        self._close_pipeline()
+        with self._lifecycle:
+            self._stop.set()
+            if self._thread is not None and self._thread.is_alive():
+                self._thread.join(timeout=2.5)
+                if self._thread.is_alive():
+                    raise TimeoutError("相机采集线程未退出，保留管线")
+            self._thread = None
+            self._offline()
+            self._close_pipeline()
+
+    def _offline(self, message: str = "") -> None:
+        with self._lock:
+            self._online = False
+            self._png = b""
+            self._fps = 0.0
+            if message:
+                self._err = message
 
     def set_paused(self, paused: bool) -> None:
         if paused:
@@ -477,14 +512,14 @@ class RealSenseCameraBank(CameraBank):
         if stream_id != 0:
             return None
         with self._lock:
-            blob = self._png
+            blob = self._png if self._online and not self._stop.is_set() else b""
         if not blob:
             return None
         return self.width, self.height, blob
 
     def poll(self) -> CamSnap:
         with self._lock:
-            online = self._online
+            online = self._online and not self._stop.is_set()
             fps = self._fps
             err = self._err
         return CamSnap(
@@ -497,27 +532,26 @@ class RealSenseCameraBank(CameraBank):
         )
 
     def _close_pipeline(self) -> None:
-        pipe = self._pipeline
-        self._pipeline = None
-        if pipe is None:
-            return
-        try:
-            pipe.stop()
-        except Exception:
-            pass
+        # 必须等采集线程结束或由它自行关闭，失败时允许调用方重试。
+        if self._pipeline is not None:
+            self._pipeline.stop()
+            self._pipeline = None
 
     def _open_pipeline(self):
         import pyrealsense2 as rs  # type: ignore
 
         fps_try = [15, 30, 6]
         want = int(round(self.hz))
-        if want in (6, 15, 30) and want not in fps_try:
+        if want in fps_try:
+            fps_try.remove(want)
             fps_try.insert(0, want)
         sizes = ((640, 480), (848, 480), (424, 240), (1280, 720))
         last_err: Exception | None = None
         for fps in fps_try:
             for w, h in sizes:
                 for with_depth in (False, True):
+                    if self._stop.is_set():
+                        raise InterruptedError("已取消相机启动")
                     cfg = rs.config()
                     pipe = None
                     if self.info.serial:
@@ -552,12 +586,20 @@ class RealSenseCameraBank(CameraBank):
     def _run(self) -> None:
         try:
             self._pipeline = self._open_pipeline()
+            self._read_frames()
         except Exception as exc:
-            logger.exception("打开 RealSense 失败")
-            with self._lock:
-                self._online = False
-                self._err = str(exc)
-            return
+            if not self._stop.is_set():
+                logger.exception("RealSense 采集失败")
+                self._offline(str(exc))
+        finally:
+            self._offline()
+            try:
+                self._close_pipeline()
+            except Exception as exc:
+                self._offline(str(exc))
+                logger.exception("相机管线释放失败，等待 stop 重试")
+
+    def _read_frames(self) -> None:
         period = 1.0 / min(30.0, max(5.0, self.hz))
         next_enc = time.monotonic()
         while not self._stop.is_set():
@@ -566,12 +608,15 @@ class RealSenseCameraBank(CameraBank):
                 break
             try:
                 frames = pipe.wait_for_frames(timeout_ms=1000)
-            except Exception:
-                with self._lock:
-                    self._online = False
+            except Exception as exc:
+                self._offline(str(exc))
+                self._stop.wait(.05)
                 continue
+            if self._stop.is_set():
+                break
             color = frames.get_color_frame()
             if not color:
+                self._offline("相机未返回彩色帧")
                 continue
             now = time.monotonic()
             with self._lock:
@@ -592,11 +637,11 @@ class RealSenseCameraBank(CameraBank):
                 bgr = np.ascontiguousarray(color.get_data())
                 png = _bgr_frame_to_png(bgr, self.width, self.height)
             except Exception:
+                self._offline("作业相机帧编码失败")
                 logger.exception("编码作业相机帧")
                 continue
             with self._lock:
                 self._png = png
-        self._close_pipeline()
 
 
 class AutoCameraBank(CameraBank):
@@ -609,76 +654,97 @@ class AutoCameraBank(CameraBank):
         self.hz = float(hz)
         self._inner: CameraBank = MockCameraBank(self.count, self.width, self.height, self.hz)
         self._swap_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._cancel = threading.Event()
+        self._started = False
         self._paused = False
 
     def start(self) -> None:
-        try:
-            picked = self._choose()
-        except Exception:
-            logger.exception("识别作业相机失败")
-            picked = MockCameraBank(
-                self.count, self.width, self.height, self.hz, reason="识别作业相机失败"
-            )
-        old = self._inner
-        self._inner = picked
-        picked.start()
-        picked.set_paused(self._paused)
-        if old is not picked:
+        with self._swap_lock:
+            if self._cancel.is_set():
+                raise RuntimeError("相机组已退出")
+            if self._started:
+                return
             try:
-                old.stop()
+                picked = self._choose()
             except Exception:
-                pass
+                logger.exception("识别作业相机失败")
+                picked = MockCameraBank(
+                    self.count, self.width, self.height, self.hz, reason="识别作业相机失败"
+                )
+            self._replace(picked)
+
+    @staticmethod
+    def _identity(camera: CameraBank) -> tuple:
+        info = getattr(camera, "info", None)
+        return (type(camera), getattr(camera, "device", None),
+                getattr(info, "serial", None), getattr(info, "device_id", None))
+
+    def _replace(self, picked: CameraBank) -> CameraBank:
+        # 调用者持有 _swap_lock。识别和退出都可能很慢，不占用界面读帧和暂停锁。
+        if self._cancel.is_set():
+            return self._inner
+        old = self._inner
+        if old is not picked:
+            old.stop()
+        self._started = False
+        with self._state_lock:
+            if self._cancel.is_set():
+                return old
+            self._inner = picked
+            picked.set_paused(self._paused)
+        try:
+            picked.start()
+        except Exception:
+            picked.stop()
+            if self._cancel.is_set() or old is picked:
+                raise
+            with self._state_lock:
+                self._inner = old
+                old.set_paused(self._paused)
+            old.start()
+            self._started = True
+            logger.exception("新相机启动失败，已恢复原后端")
+            return old
+        self._started = True
+        return picked
 
     def rescan(self) -> CameraBank:
-        """Re-run the pick (USB work camera plugged/unplugged) and swap the backend.
-
-        Called only when the device signature actually changed
-        (``robot_station.usb_watch``). Keeps the current pause state, so a swap
-        during teleop does not resume encoding. Never raises: on failure the
-        previous backend stays in place.
-        """
         with self._swap_lock:
-            was_paused = bool(self._paused)
+            if self._cancel.is_set():
+                return self._inner
             try:
                 picked = self._choose()
             except Exception:
                 logger.exception("重新识别作业相机失败，沿用当前后端")
                 return self._inner
-            old = self._inner
-            same = type(picked) is type(old) and (
-                getattr(picked, "device", None) == getattr(old, "device", None)
-            )
-            if same:
-                try:
-                    picked.stop()
-                except Exception:
-                    pass
-                return old
-            self._inner = picked
-            try:
-                picked.start()
-            except Exception:
-                logger.exception("新相机后端启动失败，回退旧后端")
-                self._inner = old
-                try:
-                    picked.stop()
-                except Exception:
-                    pass
-                return old
-            picked.set_paused(was_paused)
-            try:
-                old.stop()
-            except Exception:
-                logger.exception("停旧相机后端失败")
-            logger.info("作业相机已切换为 %s", getattr(picked, "device", "") or type(picked).__name__)
-            return picked
+            if self._identity(picked) == self._identity(self._inner):
+                if isinstance(self._inner, MockCameraBank):
+                    self._inner.pick_reason = picked.pick_reason
+                if isinstance(self._inner, RealSenseCameraBank):
+                    worker = self._inner._thread
+                    if worker is None or not worker.is_alive():
+                        return self._replace(picked)
+                return self._inner
+            return self._replace(picked)
+
+    def request_stop(self) -> None:
+        self._cancel.set()
 
     def stop(self) -> None:
-        self._inner.stop()
+        self.request_stop()
+        if not self._swap_lock.acquire(timeout=4.0):
+            raise TimeoutError("相机识别或交接未完成")
+        try:
+            self._inner.stop()
+            self._started = False
+        finally:
+            self._swap_lock.release()
 
     def set_paused(self, paused: bool) -> None:
-        self._paused = bool(paused)
-        self._inner.set_paused(paused)
+        with self._state_lock:
+            self._paused = bool(paused)
+            self._inner.set_paused(paused)
 
     def stream_ids(self) -> list[int]:
         return self._inner.stream_ids()

@@ -1,6 +1,7 @@
 """USB change watcher: only a settled device change may trigger a rescan."""
 from __future__ import annotations
 
+import threading
 import unittest
 
 from robot_station import usb_watch
@@ -227,11 +228,15 @@ class UsbWatcherTests(unittest.TestCase):
         self.assertIsNone(watcher._thread)
 
     def test_thread_runs_and_stops(self) -> None:
-        serial = Script(one([]))
-        watcher, _arms, _cams = self._watch(serial, interval_s=0.05)
+        seen = threading.Event()
+        watcher = UsbWatcher(serial_fn=lambda: seen.set() or one([]), interval_s=.05)
         watcher.start()
-        watcher.stop(timeout=2.0)
+        try:
+            self.assertTrue(seen.wait(1), "监视线程尚未开始探测")
+        finally:
+            watcher.stop(timeout=2.0)
         self.assertGreaterEqual(watcher.checks, 1)
+        self.assertIsNone(watcher._thread)
 
 
 class SignatureTests(unittest.TestCase):
@@ -460,7 +465,8 @@ class CliAndLauncherWiringTests(unittest.TestCase):
     def test_launcher_sets_watch_env(self) -> None:
         import station_desktop as sd
 
-        source = open(sd.__file__, encoding="utf-8").read()
+        from pathlib import Path
+        source = Path(sd.__file__).read_text(encoding="utf-8")
         self.assertIn('env["STATION_ARM_WATCH"] = "1"', source)
         self.assertIn('env["STATION_CAMERA_WATCH"] = "1"', source)
 

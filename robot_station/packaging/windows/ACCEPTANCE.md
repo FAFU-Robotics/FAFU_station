@@ -1,82 +1,38 @@
-# 单文件 exe 验收清单
+# Windows 独立包验收
 
-客户交付物是 **`dist\FAFUArmStation.exe`**（一个文件）。本清单用于开发机打包后、以及一台**未安装 Python** 的 Windows 10/11 上手测。
+对每份候选包分别记录主仓库和 SDK 提交、未提交差异、构建命令、系统版本、整包与载荷 SHA-256、实载 Python / 扩展 / 配置及验收日志。每项填写通过、失败、未执行或不适用，并附证据。以下空框是检查单。
 
-自动化测试覆盖页脚格式、C# 编译、Windows 文件占用、更新失败回滚及用户数据保留；**本文件记录端到端手测**。
+## A. 开发机离线校验
 
-## A. 开发机构建（必须先完成）
+- [ ] 按 [构建说明](README.md) 从空目录生成目录版、外层文件和 `BUILD_MANIFEST.json`。私有 Python 3.10 x64 在隔离的 PATH 中可导入站控依赖。核对 `verify_portable.ps1` 报告的实际 SDK 与包内扩展。
+- [ ] 分别核对页脚、实际 ZIP 字节、整包和 `app\BUILD_ASSETS.json`。用临时副本验证替换扩展、缺配置、修改资源、损坏载荷、错配运行目录与单文件均被拒绝。确认不含开发机录制、站点设置、用户模型、测试串口模块和凭据。
+- [ ] 在 `robot_station` 运行 `python -B -m unittest tests.test_single_exe tests.test_portable tests.test_package_assets -v`。记录编译器、文件锁、回滚和卸载用例的实际结果和跳过项。
 
-环境：能找到官方 `fafu_arm_sdk`（仓库旁 `..\fafu_arm_sdk` 或 `FAFU_ARM_SDK`），可访问互联网。
+## B. 干净 Windows 10 / 11 x64
 
-```bat
-cd robot_station
-powershell -NoProfile -ExecutionPolicy Bypass -File packaging\windows\build_portable.ps1
-```
+- [ ] 在没有开发环境和系统 Python 的独立用户配置中，先不接设备。仅复制外层 exe。核对启动器对 WebView2、VC++ 运行库与串口缺失的提示，确认没有永久写入系统 PATH。
+- [ ] 检查安装位置、快捷方式、私有进程路径、页面版本、后端身份。打开窗口不会开始作业、自动使能或自动切换 USB。第二次打开不会重复解包或创建第二个控制后端。
+- [ ] 显式选择仿真，录制、回放、编辑路点和保存程序。新开窗口时检查所有权和旧版本冲突提示。关窗再开核对作业状态，验证 `--stop-idle` 拒绝忙碌服务，空闲退出后端口释放。
 
-通过标准：
+## C. 更新、失败恢复与卸载
 
-- [ ] 生成 `dist\FAFUArmStation\`（含 `runtime\python310\python.exe`、`app\vendor\fafu_arm_sdk\fafu_robot_python\fafu_robot_controller.py`）
-- [ ] 生成 **`dist\FAFUArmStation.exe`**（不是目录里那个薄启动器）
-- [ ] 目录内无 `PUT_SDK_HERE.txt`
-- [ ] `app\VERSION` 有版本号
-- [ ] 把 exe 大小、SHA-256 记在下方「最近一次构建」
+- [ ] 使用测试资料，在操作前后核对录制、程序、路点、设置、根目录非程序文件的名称和哈希。服务仍运行、原生扩展被锁、目录不可识别、目录链接或旧版资料混入程序树时中止，不应终止设备进程。
+- [ ] 注入复制失败，确认旧版仍可用或能定位保留的备份与错误日志。更新成功后核对版本、SDK、模型以及工作资料。测试目录安装与单文件安装。
+- [ ] 空闲退出后运行 `Uninstall.bat`。取消时文件不变，确认时只移除被管理的程序和指向本安装的快捷方式。验证资料仍在并能由重装版本读取。
 
-记录 SHA-256：
+## D. 单独记录的设备验收
 
-```bat
-certutil -hashfile dist\FAFUArmStation.exe SHA256
-```
+- [ ] 真机、相机、急停和负载验证均需另行授权、具体台架与现场负责人。登记设备、固件、驱动、工具和负载。区分连接、逐轴反馈、使能、M7 独立确认、断连处理和恢复后重新授权。
+- [ ] 用设备实测记录核对动作、制动和持物结果。软件包预检、仿真窗、ACK 和旧版本记录均不能填作本版本硬件通过。
 
-## B. 干净 Windows 上安装与窗口（不要求真机）
+---
 
-把 **A 产出的那一个 exe** 拷到目标机（不要拷整个文件夹）。
+<details>
+<summary>历史证据 · v1.6.1，仅供版本追溯</summary>
 
-- [ ] 双击 exe。若 SmartScreen 提示「Windows 已保护你的电脑」：更多信息 → **仍要运行**
-- [ ] 立刻出现启动窗（第一次可能显示「正在安装…」）
-- [ ] 控制页打开（独立窗口，不是系统浏览器）
-- [ ] 桌面出现快捷方式 **FAFUArmStation**，目标为 `%LOCALAPPDATA%\FAFUArmStation\FAFUArmStation.exe`
-- [ ] 本机浏览器可打开 `http://127.0.0.1:9400/`
-- [ ] 右侧可切到 **仿真臂**，拖滑条 +「发送位置」3D 会动
-- [ ] 再双击同一个下载的 exe：不再长时间安装，直接进控制页
-- [ ] 点桌面快捷方式：同样进控制页
-- [ ] 关窗口后真机未连时站控可退出；日志 `%TEMP%\fafu-station-setup.log`、`fafu-station-app.log`
+以下内容保留当时的实测和判断。旧版 USB、后台退出与整目录删除的处理已变更。请使用上方检查单与当前卸载脚本，勿照搬旧步骤。
 
-缺 WebView2：应弹出确认框并给出安装链接。无串口：提示安装 CH340 / CP210x / FTDI，仍可进仿真。
-
-## C. 真机 USB（调试板已装驱动、设备管理器有 COM）
-
-启动**前**插上机械臂 USB。
-
-- [ ] 顶栏显示已连接（不是只开着窗口）
-- [ ] 自动 Connect 并使能；电机保持当前姿态、不自行甩臂
-- [ ] Speed 20–30 deg/s，点「发送位置」小动一轴，方向正确
-- [ ] 急停刹车；解除后可继续
-- [ ] 启动后再插 USB：臂源切到真机后需再点「使能」（不自动使能）
-
-## D. 作业相机 D405
-
-- [ ] 启动前已插 D405：画面不是假彩条，顶栏可为「真相机」
-- [ ] Windows「设置 → 隐私 → 相机」允许桌面应用
-- [ ] 启动后才插 D405：数秒内应变真画面（网页进程 USB 监视）
-
-## E. 更新
-
-- [ ] 在 `%LOCALAPPDATA%\FAFUArmStation\recordings\` 放一个假 `traj_keep.jsonl`
-- [ ] 用新版本 exe 覆盖安装
-- [ ] `recordings\traj_keep.jsonl` 仍在
-- [ ] 旧版已删除的 `app\` 文件不应残留；`app\VERSION` 为新版本
-- [ ] 控制路径变了会换 9470（`boot_rev`）
-- [ ] 旧版后台仍在运行时，列出 PID 并在修改文件前拒绝更新；不自动结束机械臂服务
-- [ ] 其他进程锁住 `.pyd` 时，更新失败后旧安装与版本戳保持完整
-- [ ] 复制新文件途中失败时，旧启动器、代码、运行时和版本戳均恢复
-- [ ] `recordings\workspace\` 内的程序、路点及轨迹历史保持不变
-
-## F. 卸载
-
-- [ ] 运行 `%LOCALAPPDATA%\FAFUArmStation\Uninstall.bat`，或删除该目录 + 桌面快捷方式
-- [ ] 不改系统 PATH、不卸载系统 Python
-
-## 最近一次构建
+### 2026-09-19 旧构建
 
 | 项 | 值 |
 |----|----|
@@ -92,7 +48,7 @@ certutil -hashfile dist\FAFUArmStation.exe SHA256
 
 未签名的 exe 在客户机上出现 SmartScreen 是预期行为，不是打包失败。
 
-## 2026-09-19 本轮验证
+### 2026-09-19 原验证记录
 
 自动化：`python -m unittest tests.test_single_exe tests.test_portable tests.test_usb_watch tests.test_station_launch -v` → **82 tests OK**。
 
@@ -143,8 +99,10 @@ certutil -hashfile dist\FAFUArmStation.exe SHA256
 
 `Uninstall.bat` 仍在便携树 `dist\FAFUArmStation\Uninstall.bat` 中，随下次双击 exe 再装回。
 
-## 对「还差三件事」的处理
+### 旧构建附注
 
 1. **干净机**：意见成立，本环境做不到。没有 Hyper-V / Windows Sandbox。`verify_portable.ps1` 只证明捆绑运行时自洽，**不能**代替未装 Python 的 Win10/11 手测。预检仍只在 `PortableLauncher.cs`，不另写一份 Python `preflight.py`（两套逻辑会漂）。
 2. **三个空文件**：已删 `robot_station/preflight.py`、`tests/test_preflight.py`；`verify_portable.ps1` 改为真实的打包后校验。
 3. **`dist/BUILD_MANIFEST.json`**：`dist/` 本身不入库。`pack_single_exe.ps1` 现在每次写出清单，且 `exe_sha256` 与 `payload_sha256` 分开；`verify_portable.ps1` 会核对清单与磁盘上的 exe 一致。
+
+</details>

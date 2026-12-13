@@ -2,55 +2,51 @@
 
 from __future__ import annotations
 
-import json
+from robot_station.control_clock import now as control_now
+
 import functools
 import logging
-import math
 import os
 import secrets
-import socket
 import threading
 import time
 from typing import Any
 
 from robot_station.adapters.arm import ArmAdapter, DisconnectedArm, build_arm
+from robot_station.adapters.fafu_arm import FafuArm
 from robot_station.adapters.camera import CameraBank
 from robot_station.config import StationConfig
-from robot_station.connection import connection_kind, target_backend, serial_endpoint, needs_session, rejected
-from robot_station.safety import Safety, SafetyGate
+from robot_station.connection import (
+    connection_kind, emergency_message, needs_session, rejected, serial_endpoint, target_backend,
+    workbench_control,
+)
+from robot_station.control_data import boolean as _boolean, gripper_effort, number as finite, six, vector
+from robot_station.control_trace import ControlTrace
+from robot_station.feedback import device_problem
+from robot_station.program_session import (
+    DeviceBinding, EndpointHold, ProgramRequest, ProgramSession, RequestHistory, dispatch_node,
+)
+from robot_station.action_evidence import at_pose, interruption_problem
+from robot_station import serial_guard
+from robot_station.safety import SafetyGate
 from robot_station.runtime import freeze_boot_code_rev
-from robot_station.telem import pack_telem
+from robot_station.motion_transport import motion_socket, serve_motion
 from robot_station.world import ArmSnap, World
-from robot_station.programs import ProgramRunner, WorkbenchStore, format_script, parse_script, validate_tree, number
+from robot_station.programs import (
+    WorkbenchStore, content_hash, format_script, import_points, number, parse_script, validate_tree,
+)
 
 logger = logging.getLogger("station.motion")
 
 # Written to cmd_err when one 100 Hz tick raises. Kept as a constant so the
 # recovery path can recognise and clear exactly this message.
-TICK_ERR_TEXT = "运动拍异常，已跳过并继续"
+TICK_ERR_TEXT = "运动拍异常，请核对控制与设备状态"
 TICK_ERR_LOG_EVERY_S = 5.0
 ENDPOINT_HOLD_TIMEOUT_S = 0.35
-ENDPOINT_TOLERANCE_DEG = 0.25
 
 
-def _is_vendor_enable_noise(text: str) -> bool:
-    low = (text or "").lower()
-    return "motor_reset" in low or "enable failed" in low or "使能失败" in (text or "")
+OWNER_TIMEOUT_S = 2.0
 
-
-def _live_joints_ok(arm: Any) -> bool:
-    if arm is None:
-        return False
-    if bool(getattr(arm, "enabled", False)):
-        return True
-    motors = getattr(arm, "motors", None) or []
-    n = 0
-    for row in motors:
-        if str(row.get("name") or "") == "夹爪":
-            continue
-        if row.get("online"):
-            n += 1
-    return n >= 6
 
 _WINMM = None
 _WINMM_REFS = 0
@@ -130,26 +126,68 @@ def _sleep_until(deadline: float) -> None:
             return
 
 
-def manual_control(fn):
+def manual_control(fn=None, *, outside_tick=False, clear=False, allow_disconnected=False):
+    """手动操作共用的准入。耗时入口显式指定在控制拍之外执行。"""
+    if fn is None:
+        return functools.partial(manual_control, outside_tick=outside_tick, clear=clear,
+                                 allow_disconnected=allow_disconnected)
+
     @functools.wraps(fn)
-    def guarded(self, *args, **kwargs):
-        if self._arm_switching:
-            return "连接操作正在进行，请等待完成"
-        with self._arm_lock:
-            if self._link_disconnected and fn.__name__ != "on_clear_estop":
-                return "设备未连接，请先连接目标设备"
-            if self.program.active:
-                return "程序占用机械臂，请先停止程序再进行手动操作"
-            self._stop_endpoint_hold()
-            return fn(self, *args, **kwargs)
+    def guarded(self, cid, *args, **kwargs):
+        busy = self._acquire_command()
+        if busy:
+            return busy
+        epoch = self.gate.epoch
+        acquired = accepted = False
+        try:
+            with self._arm_lock:
+                if self._retiring:
+                    return "站控正在退出"
+                if self._arm_switching:
+                    return "连接操作正在进行，请等待完成"
+                if self._link_disconnected and not (clear or allow_disconnected):
+                    return "设备未连接，请先连接目标设备"
+                if self.program.active and not (clear and not self.gate.motion_allowed()):
+                    return "程序占用机械臂，请先停止程序再进行手动操作"
+                if not self.gate.motion_allowed() and not clear:
+                    return "急停锁存中"
+                if self.gate.owner and self.gate.owner != cid:
+                    return "其他窗口持有控制权"
+                if self._endpoint_hold and not clear:
+                    return "请先松开末点移动按钮"
+                if self.arm.activity.stopping and not clear:
+                    return "停止确认中"
+                if clear and self.gate.motion_allowed():
+                    return None
+                unowned = not self.gate.owner
+                if not self._claim(cid, expected=epoch, allow_latched=clear):
+                    return "其他窗口持有控制权或操作已撤销"
+                acquired = unowned
+                if not outside_tick:
+                    result = fn(self, cid, *args, **kwargs)
+            if outside_tick:
+                result = fn(self, cid, *args, **kwargs)
+            if not clear and epoch != self.gate.epoch:
+                return "急停或控制权已变化，操作已撤销"
+            accepted = result is None
+            return result
+        except (TypeError, ValueError, RuntimeError, OSError) as exc:
+            return str(exc) or type(exc).__name__
+        finally:
+            # _commands 排斥其他普通请求。不能让参数错误或未使能的拒绝占住控制权，
+            # 也不能因为操作者的一次错误撤销其原有租约。
+            if acquired and not accepted and not self.program.active and not self._endpoint_hold:
+                self.gate.discard_claim(cid, epoch)
+            self._commands.release()
     return guarded
 
 
 class MotionCore:
     def __init__(self, cfg: StationConfig, camera: CameraBank | None = None) -> None:
-        self.cfg = cfg
+        self.cfg = cfg = cfg.checked_copy()
         self.world = World()
-        self.world.code_rev = freeze_boot_code_rev()
+        self._boot_config_rev = cfg.motion_hash()
+        self.world.code_rev = freeze_boot_code_rev(sdk_root=cfg.arm_sdk, cfg_path=cfg.arm_cfg)
         self.gate = SafetyGate(cfg.watchdog_s)
         self.arm: ArmAdapter = build_arm(
             cfg.arm,
@@ -162,8 +200,7 @@ class MotionCore:
             allow_motion=cfg.arm_allow_motion,
             gripper_id=cfg.arm_gripper_id,
         )
-        # Publish an honest offline snap before the first poll. The dataclass
-        # default is a connected mock arm, and telemetry sends seq 0 immediately.
+        # 第一次轮询前就可能发送 seq=0，不能先发布已连接、已使能或夹爪打开。
         n = int(cfg.arm_joints)
         self.world.arm = ArmSnap(
             online=False,
@@ -179,8 +216,8 @@ class MotionCore:
         self._stop = threading.Event()
         self._tick_th: threading.Thread | None = None
         self._cmd_hits = 0
-        self._cmd_t = time.monotonic()
-        self.clients: set[str] = set()
+        self._cmd_t = control_now()
+        self.clients: dict[str, object] = {}
         self._had_clients = False
         self._cart_dxyz = [0.0, 0.0, 0.0]
         self._cart_drpy = [0.0, 0.0, 0.0]
@@ -194,33 +231,63 @@ class MotionCore:
         self._timer_armed = False
         self._rt_armed = False
         self._arm_lock = threading.RLock()
+        self._commands = threading.RLock()
+        self._request = threading.local()
+        self._last_executed_at = None
+        self._program_session = ProgramSession()
+        self._trace = ControlTrace()
+        self._requests = RequestHistory()
         self._arm_switching = False
+        self._record_start = threading.Lock()
         self._connection_session = secrets.token_hex(12)
         self._session_required = False
+        self._retiring = False
         self._link_disconnected = False
         self._enable_required = False
         self._publish_connection("disconnected")
         self._watch: Any = None
-        self.program = ProgramRunner()
-        self._program_owner = ""
-        self._program_touch = 0.0
-        self._program_scale = 1.0
-        self._endpoint_hold: dict | None = None
+        self._endpoint_hold: EndpointHold | None = None
+
+    @property
+    def program(self):
+        return self._program_session.runner
+
+    @property
+    def _prepare_th(self):
+        return self._program_session.worker
 
     def _note_echo(self, t0: object) -> None:
         if t0 is None or t0 == "":
             return
         try:
-            self.world.echo_t0 = float(t0)
+            self.world.echo_t0 = finite(t0, "回显时间")
         except (TypeError, ValueError):
             return
 
     def start(self) -> None:
-        self._session_required = True
+        if not self._commands.acquire(blocking=False):
+            raise RuntimeError("启动或其他操作正在进行")
+        try:
+            if self._stop.is_set() or self._retiring or self._tick_th is not None:
+                raise RuntimeError("运动服务已启动或已退出")
+            self.cfg.validate()
+            self._session_required = self._arm_switching = True
+            self._start_devices()
+        finally:
+            self._arm_switching = False
+            self._commands.release()
+
+    def _start_devices(self):
         serial = self.arm_kind() == "fafu"
         if not serial or self.cfg.arm_connect_on_start:
             try:
+                self._publish_connection("connecting")
                 self.arm.start()
+                if self._stop.is_set():
+                    return
+                if not self.gate.motion_allowed():
+                    # 急停可能早于设备挂接。此时旧急停尚无设备可核验，附着后再请求一次。
+                    self.arm.emergency_stop(background=True)
                 snap = self.arm.poll()
                 if snap.online:
                     self._prepare_connection()
@@ -246,9 +313,10 @@ class MotionCore:
         except Exception:
             self.arm.stop()
             raise
-        self._stop.clear()
+        if self._stop.is_set():
+            return
+        self._trace.start()
         self._timer_armed = _win_timer_begin()
-        self._rt_armed = _linux_rt_begin()
         self._tick_th = threading.Thread(target=self._tick_loop, name="station-tick", daemon=True)
         self._tick_th.start()
         self._start_watch()
@@ -269,9 +337,10 @@ class MotionCore:
             local_camera = bool(camera_watch) and self.camera is not None
             if not (arm_watch or local_camera):
                 return
-            from robot_station.usb_watch import camera_signature
+            from robot_station.usb_watch import camera_signature, serial_signature
 
             self._watch = UsbWatcher(
+                serial_fn=lambda: serial_signature(self.cfg.arm_sdk),
                 on_arm=self._watch_arm if arm_watch else None,
                 on_camera=self._watch_camera if local_camera else None,
                 camera_fn=camera_signature if local_camera else None,
@@ -288,13 +357,9 @@ class MotionCore:
 
     def _stop_watch(self) -> None:
         watch = self._watch
-        self._watch = None
-        if watch is None:
-            return
-        try:
-            watch.stop(timeout=1.0)
-        except Exception:
-            logger.warning("USB 监视停止失败", exc_info=True)
+        if watch is not None:
+            watch.stop(timeout=4.0)
+            self._watch = None
 
     def note_device_change(self) -> None:
         """Tell the watcher to re-read now, without waiting for its interval.
@@ -315,6 +380,8 @@ class MotionCore:
 
     def _watch_camera(self, attached: bool) -> None:
         """USB camera set changed: re-run the work-camera pick and swap backend."""
+        if self._stop.is_set():
+            return
         camera = self.camera
         rescan = getattr(camera, "rescan", None)
         if not callable(rescan):
@@ -331,26 +398,65 @@ class MotionCore:
         elif attached:
             logger.debug("相机变化未产生新后端，沿用 %s", after or "假画面")
 
+    def request_shutdown(self):
+        """先关准入并撤销旧写者，再等设备启动、模式切换和线程退出。"""
+        with self._lock:
+            self._retiring = True
+            self._stop.set()
+            self._program_session.cancel.set()
+            self._enable_required = True
+        if isinstance(self.arm, FafuArm):
+            self.arm.retire_writes()
+
     def stop(self) -> None:
-        self._stop.set()
-        self._stop_watch()
+        self.request_shutdown()
+        if not self._commands.acquire(timeout=2.0):
+            raise RuntimeError("启动或普通操作尚未退出，设备引用仍保留")
+        try:
+            self._shutdown()
+        finally:
+            self._commands.release()
+
+    def _shutdown(self):
+        if self.program.active:
+            self.program.stop("控制进程正在退出")
+        if self._prepare_th is not None:
+            self._prepare_th.join(timeout=1.0)
+            if self._prepare_th.is_alive():
+                self.on_estop("轨迹准备线程未退出")
+                raise RuntimeError("轨迹准备线程仍在使用资源，保留连接")
+        if self.camera is not None and hasattr(self.camera, "request_stop"):
+            self.camera.request_stop()
+        if self._watch is not None:
+            self._watch.request_stop()
         with self._pub:
             self._pub.notify_all()
         if self._tick_th is not None:
             self._tick_th.join(timeout=1.0)
+            if self._tick_th.is_alive():
+                self.on_estop("控制线程未退出")
+                raise RuntimeError("控制线程仍在使用设备，保留连接")
+            self._tick_th = None
         if self._timer_armed:
             _win_timer_end()
             self._timer_armed = False
-        if self._rt_armed:
-            _linux_rt_end()
-            self._rt_armed = False
         try:
-            self.arm.hold()
-        except Exception:
-            logger.exception("halt on stop")
-        if self.camera is not None:
-            self.camera.stop()
-        self.arm.stop()
+            self.arm.stop()
+            self._link_disconnected = True
+            self._rotate_session()
+            self._publish_connection("disconnected")
+        finally:
+            self._trace.close()
+            # 串口释放不等待相机枚举。Windows PnP 查询本身允许占用 3 秒。
+            try:
+                self._stop_watch()
+            finally:
+                if self.camera is not None:
+                    self.camera.stop()
+
+    def boot_identity(self) -> dict[str, str]:
+        """只读启动信息，握手不等待控制锁或设备轮询。"""
+        return {"boot_rev": self.world.code_rev, "motion_config_rev": self._boot_config_rev}
 
     def arm_kind(self) -> str:
         return str(getattr(self.arm, "backend", "") or self.cfg.arm or "mock")
@@ -369,29 +475,103 @@ class MotionCore:
             except Exception:
                 logger.exception("仿真臂同步姿态失败")
 
-    def add_client(self, cid: str) -> None:
+    def begin_retirement(self) -> bool:
+        """拒绝在有操作者、后台动作或未释放真机时交出进程。与准入互斥。"""
+        if not self._commands.acquire(blocking=False):
+            return False
+        try:
+            if not self._arm_lock.acquire(blocking=False):
+                return False
+            try:
+                with self._lock:
+                    if (self.clients or self.gate.owner or self._arm_switching or self._record_start.locked()
+                            or self._endpoint_hold or self.program.active or self.world.arm.recording
+                            or self.world.arm.rec_closing or self.world.arm.moving
+                            or self._program_session.preparing
+                            or self.world.arm.interruption.get("status") in ("stopping", "unknown")):
+                        return False
+                    if self.arm_kind() == "fafu" and (not self._link_disconnected
+                            or self.arm.activity.attached):
+                        return False
+                    self._retiring = True
+                    return True
+            finally:
+                self._arm_lock.release()
+        finally:
+            self._commands.release()
+
+    def add_client(self, cid: str) -> object | None:
         with self._lock:
-            self.clients.add(cid)
+            if self._retiring:
+                return None
+            return self.clients.setdefault(cid, object())
+
+    def _acquire_command(self):
+        """网络、工作台和本地手动调用共用。录制启动回调不能借可重入锁插入第二个操作。"""
+        if self._record_start.locked():
+            return "录制正在启动，请稍候"
+        if not self._commands.acquire(blocking=False):
+            return "普通操作进行中，请等待完成"
+        return None
+
+    def _claim(self, cid, *, expected=None, allow_latched=False):
+        # 锁内同时核对设备会话和本次窗口登记。期间即使还有旁观者保持会话，
+        # 同名窗口重新登记也不能使已解码的旧操作获得控制权。
+        session = getattr(self._request, "session", None)
+        registration = getattr(self._request, "registration", None)
+        with self._lock:
+            if session is not None and (session != self._connection_session or cid not in self.clients):
+                return False
+            if registration is not None and registration is not self.clients.get(cid):
+                return False
+            return self.gate.claim(cid, expected=expected, allow_latched=allow_latched)
+
+    def _rotate_session(self):
+        with self._lock:
+            self._connection_session = secrets.token_hex(12)
+            self.world.connection["session"] = self._connection_session
+
+    def _release_owner(self, cid, reason, *, timeout_at=None):
+        if not self.gate.release(cid, timeout_at=timeout_at, reserve=True):
+            return False
+        try:
+            self._rotate_session()
+            self._program_session.cancel.set()
+            if not self._commands.acquire(blocking=False):
+                # 已进入驱动的操作必须及时撤销，不等待慢操作返回。
+                self.on_estop(reason)
+                return True
+            try:
+                with self._arm_lock:
+                    endpoint, self._endpoint_hold = self._endpoint_hold, None
+                    self._drop_cart()
+                    self._program_session.owner = ""
+                    if self.program.active:
+                        self._fault_program(reason, self.arm.poll())
+                    elif self.gate.motion_allowed() and not self._link_disconnected:
+                        if self.arm.float_writer_active() or self.arm.activity.recording:
+                            self.on_estop(reason)
+                        elif isinstance(self.arm, FafuArm) and self.arm.has_motion_target():
+                            _, error = self._interrupt_target(self.arm.poll(), endpoint.binding if endpoint else None)
+                            if error:
+                                self._set_cmd_err(error)
+                return True
+            except Exception:
+                self.on_estop("释放控制权时停止失败")
+                raise
+            finally:
+                self._commands.release()
+        finally:
+            self.gate.finish_release()
 
     def drop_client(self, cid: str) -> None:
         with self._lock:
             was_registered = cid in self.clients
-            self.clients.discard(cid)
+            self.clients.pop(cid, None)
             empty = not self.clients
-        with self._arm_lock:
-            if self._endpoint_hold and self._endpoint_hold["owner"] == cid:
-                self._stop_endpoint_hold()
-        if self.program.active and cid == self._program_owner:
-            self.program.stop("程序控制窗口已断开")
-            self.arm.hold(abort_path=True)
-        if empty:
-            with self._arm_lock:
-                self.arm.hold(abort_path=True)
-                self._drop_cart()
-                if was_registered:
-                    self._connection_session = secrets.token_hex(12)
-                    connection = self.world.connection
-                    self._publish_connection(connection.get("status", "disconnected"), connection.get("error", ""))
+        released = self._release_owner(cid, "程序控制窗口已断开")
+        if was_registered and empty and not released:
+            self._rotate_session()
 
     def _note(self) -> None:
         with self._lock:
@@ -399,38 +579,69 @@ class MotionCore:
         self.gate.note_command()
 
     def on_touch(self, cid: str) -> None:
-        if cid == self._program_owner:
-            self._program_touch = time.monotonic()
-        self._note()
+        if self.gate.touch(cid) and cid == self._program_session.owner:
+            self._program_session.touched_at = self.gate.last_touch
 
     def on_park(self, cid: str) -> None:
-        if self.program.active or self._endpoint_hold:
-            return
-        if self._cart_follow_owner == cid:
-            self._cart_follow_owner = None
+        with self._arm_lock:
+            if cid != self.gate.owner or self.program.active or self._endpoint_hold:
+                return
+            self._drop_cart_motion(cid)
+
+    def _drop_cart_motion(self, cid):
+        follow = self._cart_follow_owner == cid
+        self._drop_cart()
+        if follow:
             self.arm.hold(abort_path=True)
-            return
-        park = getattr(self.arm, "park_stream", None)
-        if callable(park):
-            park()
+        else:
+            park = getattr(self.arm, "park_stream", None)
+            if callable(park):
+                park()
 
     def on_estop(self, reason: str = "operator") -> None:
-        self._endpoint_hold = None
-        self.arm.emergency_stop()
         self.gate.estop(reason)
+        self._program_session.cancel.set()
+        arm = self.arm
+        # 此路径不获取普通操作锁和控制拍的锁。
+        try:
+            if isinstance(arm, FafuArm):
+                arm.emergency_stop(background=True)
+            else:
+                arm.emergency_stop()
+        except Exception as exc:
+            self._set_cmd_err(f"软件急停已锁存，设备制动未确认 {exc}")
+            logger.exception("制动提交失败")
+        self._enable_required = True
+        self._endpoint_hold = None
+        self._rotate_session()
+        self._drop_cart()
         if self.program.active:
             self.program.stop("急停已触发，程序停止")
+        self._program_session.owner = ""
         with self._lock:
             self.world.safety = self.gate.state.name
             self.world.safety_reason = self.gate.reason
+            self.world.connection["enable_required"] = True
+            self.world.arm.command_enabled = False
+            self.world.arm.brake_confirmed = False
 
-    @manual_control
+    @manual_control(outside_tick=True, clear=True)
     def on_clear_estop(self, cid: str) -> str | None:
-        self.gate.clear()
-        self.arm.resume_motion()
+        epoch = self.gate.epoch
+        if self.gate.motion_allowed():
+            return None
+        err = self.arm.resume_motion()
+        if err:
+            return err
+        if not self.gate.clear(epoch):
+            return "急停代次已变化，未解除"
+        self._rotate_session()
+        self._enable_required = True
         with self._lock:
             self.world.safety = self.gate.state.name
             self.world.safety_reason = self.gate.reason
+            self.world.connection["enable_required"] = True
+            self._cmd_err = ""
         return None
 
     @manual_control
@@ -445,8 +656,9 @@ class MotionCore:
             return blocked
         if self.arm_mode() in ("Gravity", "Gra+Fri"):
             return "请先切回 Position 再发送位置"
-        if self.arm_mode() == "Impedance" and self._sdk_float_active():
+        if self.arm_mode() == "Impedance" and self.arm.float_writer_active():
             return "阻抗环运行中请先切回 Position"
+        _boolean(stream, "跟随")
         self._drop_cart()
         err = self.arm.apply_targets(q_deg, speed, stream=stream)
         if err:
@@ -454,17 +666,10 @@ class MotionCore:
         self._note()
         return None
 
-    def _sdk_float_active(self) -> bool:
-        fn = getattr(self.arm, "_float_writer_active", None)
-        if callable(fn):
-            return bool(fn())
-        th = getattr(self.arm, "_grav_th", None)
-        return bool(th is not None and th.is_alive())
-
     def arm_mode(self) -> str:
-        return str(getattr(self.arm, "_ctrl_mode", None) or "Position")
+        return self.arm.activity.mode
 
-    @manual_control
+    @manual_control(outside_tick=True)
     def on_mode(self, cid: str, mode: str) -> str | None:
         if not self.gate.motion_allowed():
             return "急停锁存中"
@@ -478,14 +683,22 @@ class MotionCore:
         self._note()
         return None
 
-    @manual_control
-    def on_grav_urdf(self, cid: str, name: str) -> str | None:
+    @manual_control(outside_tick=True, allow_disconnected=True)
+    def on_grav_urdf(self, cid: str, name: str, *, expected_sha256=None) -> str | None:
+        if self._link_disconnected:
+            if self.arm.activity.attached:
+                return "原设备尚未释放，请先完成断开"
+            from robot_station.grav_urdf import persist_selected_urdf
+
+            # 只保存下一次连接使用的模型，不创建控制器，也不改变当前设备授权。
+            persist_selected_urdf(name, expected_sha256=expected_sha256)
+            return None
         if self.arm.poll().recording:
             return "录制期间不能切换重力模型，请先停止录制"
         fn = getattr(self.arm, "set_grav_urdf", None)
         if not callable(fn):
             return "此后端不支持选择 URDF"
-        err = fn(name)
+        err = fn(name, expected_sha256=expected_sha256)
         if err:
             return err
         self._note()
@@ -509,7 +722,7 @@ class MotionCore:
 
     @manual_control
     def on_cartesian(
-        self, cid: str, dxyz: list[float], drpy_deg: list[float], t0: float | None = None
+        self, cid: str, dxyz: list[float], drpy_deg: list[float], t0: float | None = None, *, speed=None
     ) -> str | None:
         self._note_echo(t0)
         if not self.gate.motion_allowed():
@@ -519,13 +732,20 @@ class MotionCore:
             return blocked
         if self.arm_mode() not in ("Position", "Impedance"):
             return "请先切回 Position 再用键盘"
-        if self.arm_mode() == "Impedance" and self._sdk_float_active():
+        if self.arm_mode() == "Impedance" and self.arm.float_writer_active():
             return "阻抗环运行中请先切回 Position"
+        dxyz = vector(dxyz, 3, "笛卡尔增量")
+        drpy_deg = vector(drpy_deg, 3, "姿态增量")
+        if speed is not None:
+            setter = getattr(self.arm, "set_teleop_speed", None)
+            if callable(setter):
+                setter(finite(speed, "手动速度", lo=.01, hi=180))
         with self._lock:
             self._cart_follow_owner = None
-            for i in range(3):
-                self._cart_dxyz[i] += float(dxyz[i]) if i < len(dxyz) else 0.0
-                self._cart_drpy[i] += float(drpy_deg[i]) if i < len(drpy_deg) else 0.0
+            xyz = vector([a+b for a,b in zip(self._cart_dxyz, dxyz)], 3, "位置增量")
+            rpy = vector([a+b for a,b in zip(self._cart_drpy, drpy_deg)], 3, "姿态增量")
+            self._cart_dxyz = xyz
+            self._cart_drpy = rpy
             self._cart_pending = True
         self._note()
         return None
@@ -548,8 +768,9 @@ class MotionCore:
             return blocked
         if self.arm_mode() not in ("Position", "Impedance"):
             return "请先切回 Position 再发送笛卡尔目标"
-        if self.arm_mode() == "Impedance" and self._sdk_float_active():
+        if self.arm_mode() == "Impedance" and self.arm.float_writer_active():
             return "阻抗环运行中请先切回 Position"
+        _boolean(stream, "跟随")
         self._drop_cart()
         err = self.arm.apply_cartesian_pose(xyz_m, rpy_deg, speed)
         if err:
@@ -603,100 +824,67 @@ class MotionCore:
         self._note()
         return None
 
-    @manual_control
-    def on_rec_start(self, cid: str, name: str | None = None, teach: str | None = None) -> str | None:
+    @manual_control(outside_tick=True)
+    def on_rec_start(self, cid: str, name: str | None = None, teach: str | None = None, *,
+                     append_from=None, include_gripper=None, expected_sha256=None) -> str | None:
         if not self.gate.motion_allowed():
             return "急停锁存中"
-        fn = getattr(self.arm, "record_start", None)
-        if not callable(fn):
-            return "此后端不支持连续录制"
-        try:
-            err = fn(name, teach=teach)
-        except TypeError:
-            err = fn(name)
-        if err:
+        with self._record_start:
+            with self._arm_lock:
+                snap = self.arm.poll()
+                if self._enable_required:
+                    return "请先使能机械臂"
+                if snap.recording or snap.replay_active or snap.moving:
+                    return "请先停止当前运动或录制"
+                self._drop_cart()
+            err = self.arm.record_start(name, teach, append_from=append_from, include_gripper=include_gripper,
+                                        expected_sha256=expected_sha256)
+            if not err:
+                self._note()
             return err
-        self._drop_cart()
-        self._note()
-        return None
 
-    def on_rec_delete(self, cid: str, path: str) -> str | None:
-        fn = getattr(self.arm, "delete_traj", None)
-        if not callable(fn):
-            from robot_station.traj import delete_recording
+    @manual_control(outside_tick=True)
+    def on_rec_delete(self, cid: str, path: str, *, expected_sha256=None) -> str | None:
+        return self.arm.delete_traj(path, expected_sha256=expected_sha256)
 
-            try:
-                delete_recording(path)
-            except FileNotFoundError as exc:
-                return str(exc)
-            except OSError as exc:
-                return f"删除失败: {exc}"
-            return None
-        return fn(path)
+    @manual_control(outside_tick=True)
+    def on_rec_rename(self, cid: str, path: str, dest: str, *, expected_sha256=None) -> str | None:
+        return self.arm.rename_traj(path, dest, expected_sha256=expected_sha256)
 
-    def on_rec_rename(self, cid: str, path: str, dest: str) -> str | None:
-        fn = getattr(self.arm, "rename_traj", None)
-        if not callable(fn):
-            from robot_station.traj import rename_recording
-
-            try:
-                rename_recording(path, dest)
-            except FileNotFoundError as exc:
-                return str(exc)
-            except FileExistsError as exc:
-                return str(exc)
-            except ValueError as exc:
-                return str(exc)
-            except OSError as exc:
-                return f"重命名失败: {exc}"
-            return None
-        return fn(path, dest)
-
+    @manual_control(outside_tick=True)
     def on_rec_stop(self, cid: str) -> str | None:
-        fn = getattr(self.arm, "record_stop", None)
-        if not callable(fn):
-            return None
-        return fn()
+        with self._arm_lock:
+            if self.arm.poll().recording:
+                self._drop_cart_motion(cid)
+        return self.arm.record_stop()
 
-    @manual_control
+    @manual_control(outside_tick=True)
     def on_replay(
         self,
         cid: str,
         path: str,
         rate: float = 1.0,
         speed: float | None = None,
+        *, expected_sha256=None, request_id=None,
     ) -> str | None:
-        if not self.gate.motion_allowed():
-            return "急停锁存中"
-        blocked = self.arm.refuse_motion()
-        if blocked:
-            return blocked
-        fn = getattr(self.arm, "replay_start", None)
-        if not callable(fn):
-            return "此后端不支持轨迹回放"
-        spd = float(speed if speed is not None else self.cfg.arm_speed_deg_s)
-        self._drop_cart()
-        err = fn(path, rate=float(rate), speed_deg_s=spd)
-        if err:
-            return err
-        self._note()
+        spd = finite(speed if speed is not None else self.cfg.arm_speed_deg_s, "接近速度", lo=5, hi=80)
+        # 单独回放也走相同的作业准备、确认、取消和代次核验。
+        self._program_control(cid, "run", {"name": "单独回放", "request_id": request_id,
+                             "expected_sha256": expected_sha256, "nodes": [
+            {"type": "replay", "file": path, "rate": rate, "speed": spd}]}, WorkbenchStore())
         return None
 
     @manual_control
     def on_home(self, cid: str, speed: float) -> str | None:
-        if self.gate.state == Safety.ESTOP_LATCHED:
-            self.gate.clear()
-            self.arm.resume_motion()
-        elif not self.gate.motion_allowed():
+        if not self.gate.motion_allowed():
             return "急停锁存中"
         blocked = self.arm.refuse_motion()
         if blocked:
             return blocked
         if self.arm_mode() not in ("Position", "Impedance"):
             return "请先切回 Position 再复位"
-        if self.arm_mode() == "Impedance" and self._sdk_float_active():
+        if self.arm_mode() == "Impedance" and self.arm.float_writer_active():
             return "阻抗环运行中请先切回 Position"
-        self._note()
         self._drop_cart()
         err = self.arm.home(speed)
         if err:
@@ -706,31 +894,37 @@ class MotionCore:
 
     @manual_control
     def on_gripper(
-        self, cid: str, open_: bool | None = None, deg: float | None = None, effort: int | None = None
+        self, cid: str, open_: bool | None = None, deg: float | None = None, effort: int | None = None,
+        *, receipt: dict | None = None,
     ) -> str | None:
         if not self.gate.motion_allowed():
             return "急停锁存中"
         blocked = self.arm.refuse_motion()
         if blocked:
             return blocked
+        if deg is not None and open_ is not None:
+            return "夹爪角度和开合不能同时指定"
         if effort is not None:
-            setter = getattr(self.arm, "set_gripper_effort", None)
-            if callable(setter):
-                err = setter(int(effort))
-                if err:
-                    return err
+            effort = gripper_effort(effort)
+        before = self.arm.submission_mark() if receipt is not None and isinstance(self.arm, FafuArm) else None
         if deg is not None:
             setter = getattr(self.arm, "set_gripper_deg", None)
-            if callable(setter):
-                err = setter(float(deg))
-                if err:
-                    return err
-            else:
-                self.arm.set_gripper_open(float(deg) >= 40.0)
+            if not callable(setter):
+                return "该后端不支持角度控制"
+            err = setter(finite(deg, "夹爪角度"), effort=effort)
         elif open_ is not None:
-            err = self.arm.set_gripper_open(bool(open_))
-            if err:
-                return err
+            value = _boolean(open_, "开合")
+            err = (self.arm.set_gripper_open(value, effort=effort) if effort is not None
+                   else self.arm.set_gripper_open(value))
+        elif effort is not None and callable(getattr(self.arm, "set_gripper_effort", None)):
+            err = self.arm.set_gripper_effort(effort)
+        else:
+            return "未指定夹爪动作或后端不支持"
+        if err:
+            return err
+        if receipt is not None and (deg is not None or open_ is not None):
+            # 在同一控制锁内取受理编号。仅调力矩不产生动作，也不返回上次动作编号。
+            receipt["grip_id"] = self.arm.gripper_receipt(after=before)["grip_id"]
         self._note()
         return None
 
@@ -755,6 +949,7 @@ class MotionCore:
                 self.world.arm.backend = self.arm_kind()
                 self.world.arm.link_err = error
 
+    @manual_control(outside_tick=True, allow_disconnected=True)
     def on_link(self, cid: str, action: str, kind: str | None = None, port: str | None = None) -> str | None:
         act = str(action or "").strip().lower()
         if act not in ("connect", "disconnect"):
@@ -778,66 +973,71 @@ class MotionCore:
                         return None
                     return "请先断开当前连接，再连接其它串口或仿真"
                 if name == "fafu":
-                    from robot_station.serial_guard import live_serial_allowed
-                    if not live_serial_allowed():
+                    if not serial_guard.live_serial_allowed():
                         return "当前进程未允许真机串口，请使用真机启动器后连接；不会改连仿真"
             else:
                 snap = self.arm.poll()
                 if snap.recording or snap.replay_active:
                     return "请先停止录制或回放，再断开设备"
-                if self._link_disconnected:
+                if self._link_disconnected and not self.arm.activity.attached:
                     return None
 
             self._arm_switching = True
             self._connection_session = secrets.token_hex(12)
             self._enable_required = True
             self._session_required = True
-            self._stop_endpoint_hold()
+            self._program_session.cancel.set()
+            self._endpoint_hold = None
             self._drop_cart()
             self._ik_err = ""
             self._cmd_err = ""
             self._link_disconnected = True
             self._publish_connection("connecting" if act == "connect" else "disconnecting")
-            try:
-                # Hold/stop run on the existing adapter before opening any new port.
-                # Disconnect preserves support; it never silently removes motor torque.
-                self.arm.hold(abort_path=True)
-                self.arm.stop()
-                if act == "disconnect":
-                    self._publish_connection("disconnected")
-                    return None
-                self.cfg.arm, self.cfg.arm_port = name, requested
-                self.arm = DisconnectedArm(name, self.cfg.arm_joints)
-                self.arm = build_arm(name, self.cfg.arm_joints, self.cfg.arm_speed_deg_s,
-                    self.cfg.arm_has_gripper, sdk=self.cfg.arm_sdk, cfg_path=self.cfg.arm_cfg,
-                    port=requested, allow_motion=name=="sim" or bool(self.cfg.arm_allow_motion),
-                    gripper_id=self.cfg.arm_gripper_id)
-                self.world.arm = ArmSnap(online=False, enabled=False, backend=name,
-                    n=self.cfg.arm_joints, ok=[False]*self.cfg.arm_joints)
-                self._publish_connection("connecting")
-                self.arm.start()
-                snap = self.arm.poll()
-                if not snap.online:
-                    raise RuntimeError(snap.link_err or "设备未响应")
-                self._prepare_connection()
-                self._link_disconnected = False
-                with self._lock:
-                    self.world.arm = snap
-                self._publish_connection("connected")
-                logger.info("已连接 %s %s，等待显式使能", name, requested)
+        epoch = self.gate.epoch
+        old = self.arm
+        try:
+            # 原连接释放失败时必须保留引用，不在异常分支重复关闭。
+            old.stop()
+            if act == "disconnect":
+                self._publish_connection("disconnected")
                 return None
-            except Exception as exc:
+            if self._stop.is_set() or self.gate.epoch != epoch or not self.gate.motion_allowed():
+                raise RuntimeError("连接操作已撤销")
+            self.cfg.arm, self.cfg.arm_port = name, requested
+            self.arm = DisconnectedArm(name, self.cfg.arm_joints)
+            self.arm = build_arm(name, self.cfg.arm_joints, self.cfg.arm_speed_deg_s,
+                self.cfg.arm_has_gripper, sdk=self.cfg.arm_sdk, cfg_path=self.cfg.arm_cfg,
+                port=requested, allow_motion=name == "sim" or self.cfg.arm_allow_motion,
+                gripper_id=self.cfg.arm_gripper_id)
+            self.world.arm = ArmSnap(online=False, enabled=False, backend=name,
+                n=self.cfg.arm_joints, ok=[False]*self.cfg.arm_joints)
+            self._publish_connection("connecting")
+            self.arm.start()
+            snap = self.arm.poll()
+            if not snap.online:
+                raise RuntimeError(snap.link_err or "设备未响应")
+            if self._stop.is_set() or self.gate.epoch != epoch or not self.gate.motion_allowed():
+                raise RuntimeError("连接期间急停或控制权变更")
+            self._prepare_connection()
+            self._link_disconnected = False
+            with self._lock:
+                self.world.arm = snap
+            self._publish_connection("connected")
+            logger.info("已连接 %s %s，等待显式使能", name, requested)
+            return None
+        except Exception as exc:
+            reason = str(exc)
+            if self.arm is not old:
                 try:
                     self.arm.stop()
-                except Exception:
-                    logger.exception("连接失败后的资源释放失败")
-                self._publish_connection("error", str(exc))
-                return str(exc)
-            finally:
-                self._arm_switching = False
-                self.note_device_change()
+                except Exception as close_error:
+                    reason += f"，连接资源未释放 {close_error}"
+            self._publish_connection("error", reason)
+            return reason
+        finally:
+            self._arm_switching = False
+            self.note_device_change()
 
-    @manual_control
     def on_script(self, cid: str, name: str) -> str | None:
         from robot_station.adapters.fafu_arm import map_script
 
@@ -845,6 +1045,10 @@ class MotionCore:
         if op == "estop":
             self.on_estop("script")
             return None
+        return self._manual_script(cid, name, op)
+
+    @manual_control
+    def _manual_script(self, cid, name, op):
         if not self.gate.motion_allowed():
             return "急停锁存中"
         blocked = self.arm.refuse_motion()
@@ -862,7 +1066,7 @@ class MotionCore:
         self._note()
         return None
 
-    @manual_control
+    @manual_control(outside_tick=True)
     def on_power(self, cid: str, on: bool) -> str | None:
         if not self.gate.motion_allowed():
             return "急停锁存中"
@@ -872,29 +1076,20 @@ class MotionCore:
         blocked = check()
         if blocked:
             return blocked
-        err = self.arm.set_powered(bool(on))
-        if err and _is_vendor_enable_noise(err):
-            try:
-                snap = self.arm.poll()
-            except Exception:
-                snap = None
-            if snap is not None and bool(snap.enabled):
-                logger.warning("使能报错已忽略（反馈确认电机已使能）: %s", err)
-                err = None
+        epoch = self.gate.epoch
+        if _boolean(on, "使能动作"):
+            err = self.arm.set_powered(True)
+        else:
+            # 和控制拍互斥地撤销排队目标。耗时的实际去使能由写者执行。
+            with self._arm_lock:
+                err = self.arm.set_powered(False)
         if err:
             return err
-        self._enable_required = not bool(on)
+        if epoch != self.gate.epoch or not self.gate.motion_allowed():
+            return "急停或控制权变化，使能已撤销"
+        self._enable_required = not on
         self._publish_connection("connected")
-        if on:
-            from robot_station.adapters.fafu_arm import ENABLE_UNCONFIRMED
-
-            if (self._cmd_err or "") == ENABLE_UNCONFIRMED:
-                self._set_cmd_err("")
-            if str(getattr(self.arm, "_writer_err", "") or "") == ENABLE_UNCONFIRMED:
-                try:
-                    self.arm._writer_err = ""
-                except Exception:
-                    pass
+        self._set_cmd_err("")
         self._note()
         return None
 
@@ -904,219 +1099,435 @@ class MotionCore:
     def snapshot(self) -> dict:
         with self._lock:
             data = self.world.as_dict()
+            serial = serial_guard.live_serial_allowed()
+            allowed = self.cfg.arm_allow_motion is True and (
+                self.arm_kind() != "fafu" or getattr(self.arm, "allow_motion", False) is True)
+            data["permissions"] = {"serial": serial, "motion": serial and allowed}
+            data["control"].update(target_hz=self.cfg.control_hz, robot_id=self.cfg.robot_id,
+                                   motion_config_rev=self._boot_config_rev)
             data["cmd_err"] = self._cmd_err
-            data["program"] = {**self.program.snapshot(), "speed_scale": self._program_scale}
+            data["connection"].update(owner=self.gate.owner, epoch=self.gate.epoch)
+            data["arm"]["command_enabled"] = bool(data["arm"]["command_enabled"]
+                                                   and self.gate.motion_allowed() and not self._enable_required)
+            data["program"] = self.program.snapshot()
+            data["control"]["trace_dropped"] = self._trace.dropped
+            data["control"]["trace_error"] = self._trace.last_error
             hold = self._endpoint_hold
-            data["trajectory"] = {"endpoint_hold_id": hold["id"] if hold else ""}
+            data["trajectory"] = {"endpoint_hold_id": hold.id if hold else ""}
             return data
 
-    def _park_endpoint_command(self) -> None:
-        """Button release: keep the in-flight joint command, drop the rest of the path."""
+    def _finish_endpoint(self, hold, *, problem=""):
         self._endpoint_hold = None
-        park = getattr(self.arm, "park_joint_path", None)
-        if callable(park):
-            park()
+        if hold.pending:
+            return
+        if problem:
+            self.arm.abort_unverified_motion(problem)
+            self._set_cmd_err(problem)
         else:
-            self.arm.hold(abort_path=True)
+            self.arm.park_joint_path()
 
-    def _stop_endpoint_hold(self) -> None:
-        if self._endpoint_hold:
-            self._endpoint_hold = None
-            self.arm.hold(abort_path=True)
+    def _endpoint_problem(self, hold, snap):
+        return hold.problem(snap, control_now(), self._binding(snap), self.gate, self.program.active)
 
-    @staticmethod
-    def _endpoint_reached(snap, target: list[float]) -> bool:
-        actual = getattr(snap, "feedback_deg", None) or snap.q_deg
-        return len(actual) == len(target) and max(abs(a-b) for a,b in zip(actual,target)) <= ENDPOINT_TOLERANCE_DEG
+    def _tick_endpoint(self, now):
+        hold = self._endpoint_hold
+        if not hold or not self.gate.motion_allowed():
+            return
+        expired = now - hold.touch >= ENDPOINT_HOLD_TIMEOUT_S
+        if hold.pending:
+            if expired:
+                self._endpoint_hold = None
+            return
+        snap = self.arm.poll()
+        problem = self._endpoint_problem(hold, snap)
+        if problem or expired or hold.reached(snap):
+            self._finish_endpoint(hold, problem=problem)
+
+    def _prepare_endpoint(self, cid, name, msg):
+        hold_id = msg.get("hold_id")
+        if not isinstance(hold_id, str) or not 1 <= len(hold_id) <= 96:
+            raise ValueError("请使用新版界面的按住移动按钮")
+        with self._arm_lock:
+            if self.program.active:
+                raise ValueError("程序占用机械臂")
+            snap = self.arm.poll()
+            self._program_ready(snap)
+            if self.gate.owner and self.gate.owner != cid:
+                raise ValueError("其他窗口持有控制权")
+            binding = self._binding(snap)
+            self._requests.remember(self._requests.check(cid, binding.session, hold_id, endpoint=True))
+        target = EndpointHold.read_target(name, snap, msg.get("source_sha256"))
+        with self._arm_lock:
+            snap = self.arm.poll()
+            self._program_ready(snap)
+            if (self.program.active or binding != self._binding(snap)
+                    or self.gate.owner not in ("", cid)):
+                raise ValueError("准备期间控制权或设备变化")
+            hold = EndpointHold(hold_id, cid, binding, target, control_now())
+            if hold.reached(snap):
+                return {"name": name, "active": False, "reached": True}
+            # 耗时解析结束后仍不发运动。操作者必须继续按住并回传本次准备生成的凭据。
+            if not self._claim(cid, expected=binding.owner_epoch):
+                raise ValueError("准备期间控制权已变化")
+            self._endpoint_hold = hold
+            return {"name": name, "active": True, "pending": True, "press": hold.press, "reached": False}
+
+    def _endpoint_input(self, cid, action, msg):
+        with self._arm_lock:
+            hold = self._endpoint_hold
+            if not hold or hold.owner != cid or hold.id != msg.get("hold_id"):
+                return {"active": False}
+            now = control_now()
+            release = action == "traj_endpoint_stop" or now - hold.touch >= ENDPOINT_HOLD_TIMEOUT_S
+            if release and hold.pending:
+                self._endpoint_hold = None
+                return {"active": False}
+            if not release and hold.press != msg.get("press"):
+                raise ValueError("按住凭据缺失或已过期")
+            snap = self.arm.poll()
+            problem = self._endpoint_problem(hold, snap)
+            if problem or release:
+                self._finish_endpoint(hold, problem=problem)
+                if problem:
+                    raise ValueError(problem)
+                return {"active": False}
+            if hold.pending:
+                self._endpoint_hold = None
+                self._program_ready(snap)
+                error = self.on_path(cid, [list(hold.target)], 10)
+                if error:
+                    raise ValueError(error)
+                hold.pending = False
+                self._endpoint_hold = hold
+            hold.touch = now
+            return {"active": True, "pending": False}
 
     def on_workbench(self, cid: str, msg: dict) -> dict:
         """Asset editing and program control share one request/response channel."""
-        reply = {"t": "ack", "op": "workbench", "request_id": msg.get("request_id")}
+        if self._session_required and workbench_control(msg) and getattr(self._request, "session", None) is None:
+            return self.handle({**msg, "cid": cid, "t": "workbench"})
+        reply = {"t": "ack", "op": "workbench", "action": msg.get("action"),
+                 "request_id": msg.get("request_id"), "session": msg.get("session")}
         try:
             store = WorkbenchStore()
             action = str(msg.get("action") or "")
             if action == "catalog":
                 result = store.catalog()
-            elif action == "points_save":
-                result = {"waypoints": store.save_points(msg.get("points"))}
+            elif action in ("points_save", "points_import"):
+                raw = import_points(msg.get("source")) if action == "points_import" else msg.get("points")
+                points = store.save_points(raw, expected_sha256=msg.get("points_sha256"))
+                result = {"waypoints": points, "points_sha256": content_hash(points)}
             elif action == "point_capture":
                 snap = self.arm.poll()
                 if not snap.online:
                     raise ValueError("请先连接机械臂或仿真臂")
-                q = (snap.target_deg if msg.get("source") == "target"
-                     else (getattr(snap, "feedback_deg", None) or snap.q_deg))
-                result = {"q": list(q)}
+                q = snap.target_deg if msg.get("source") == "target" else snap.feedback_deg
+                if q is None:
+                    raise ValueError("当前实测姿态未知，无法记录路点")
+                result = {"q": six(q, "捕获姿态")}
             elif action == "parse":
                 nodes = parse_script(msg.get("script", "")) if "script" in msg else validate_tree(msg.get("nodes"))
                 result = {"nodes": nodes, "script": format_script(nodes)}
             elif action == "save":
-                result = store.save(msg.get("name"), msg.get("nodes"))
+                result = store.save(msg.get("name"), msg.get("nodes"),
+                                    expected_sha256=msg.get("program_sha256"))
             elif action == "load":
                 result = store.load(msg.get("name"))
             elif action == "delete":
-                store.delete(msg.get("name"))
+                store.delete(msg.get("name"), expected_sha256=msg.get("program_sha256"))
                 result = store.catalog()
+            elif workbench_control(msg):
+                busy = self._acquire_command()
+                if busy:
+                    raise ValueError(busy)
+                try:
+                    if action.startswith("traj_"):
+                        result = self._trajectory_action(cid, action, msg)
+                    else:
+                        result = self._program_control(cid, action, msg, store)
+                finally:
+                    self._commands.release()
             elif action.startswith("traj_"):
                 result = self._trajectory_action(cid, action, msg)
             else:
-                with self._arm_lock:
-                    result = self._program_control(cid, action, msg, store)
+                raise ValueError(f"未知工作台操作 {action}")
             return {**reply, "ok": True, "data": result}
-        except (ValueError, OSError, TypeError, KeyError) as exc:
+        except (ValueError, OSError, TypeError, KeyError, RuntimeError, RecursionError) as exc:
             return {**reply, "ok": False, "error": str(exc)}
 
     def _trajectory_action(self, cid: str, action: str, msg: dict) -> dict:
-        from robot_station.trajectory_workspace import process_trajectory, validate_frames
-        from robot_station.traj import load_traj, resolve_traj_path
+        from robot_station.trajectory_workspace import migrate_joints, process_trajectory
 
         name = str(msg.get("file") or "")
-        frames = None
-        if action in ("traj_execute", "traj_endpoint"):
-            _, raw = load_traj(resolve_traj_path(name))
-            frames = validate_frames(raw)
+        if self._session_required:
+            editing = action == "traj_process" and ("operations" in msg or msg.get("save"))
+            versioned = (action in ("traj_delete", "traj_rename", "traj_execute", "traj_endpoint") or
+                         (action == "traj_record" and name) or editing)
+            if versioned and not msg.get("source_sha256"):
+                raise ValueError("缺少录制文件版本，请重新预览")
+            if editing and msg.get("save"):
+                for steps in (msg.get("operations", []), msg.get("future", [])):
+                    if not isinstance(steps, list):
+                        raise ValueError("编辑历史格式无效")
+                    if any(isinstance(op, dict) and op.get("type") == "merge" and not op.get("merge_sha256")
+                           for op in steps):
+                        raise ValueError("缺少追加轨迹版本，请重新预览")
+        if action == "traj_execute":
+            error = self.on_replay(cid, name, number(msg.get("rate", 0.5), 0.5, 1, "回放倍率"),
+                                   number(msg.get("speed", 10), 5, 30, "起点速度"),
+                                   expected_sha256=msg.get("source_sha256"), request_id=msg.get("request_id"))
+            if error:
+                raise ValueError(error)
+            return {**self.program.snapshot(), "name": name}
+        if action == "traj_migrate":
+            return migrate_joints(name, msg.get("source_sha256"), msg.get("confirm_joints_only"))
+        if action in ("traj_record", "traj_record_stop"):
+            error = (self.on_rec_stop(cid) if action == "traj_record_stop" else
+                     self.on_rec_start(cid, msg.get("name"), msg.get("teach"),
+                                       append_from=name or None, include_gripper=msg.get("include_gripper"),
+                                       expected_sha256=msg.get("source_sha256")))
+            if error:
+                raise ValueError(error)
+            snap = self.arm.poll()
+            return {"name": snap.traj_file, "channel": snap.rec_channel}
+        if action == "traj_endpoint":
+            return self._prepare_endpoint(cid, name, msg)
+        if action in ("traj_endpoint_touch", "traj_endpoint_stop"):
+            return self._endpoint_input(cid, action, msg)
         with self._arm_lock:
             snap = self.arm.poll()
-            if action in ("traj_endpoint_touch", "traj_endpoint_stop"):
-                hold = self._endpoint_hold
-                matches = bool(hold and hold["owner"] == cid and hold["id"] == msg.get("hold_id"))
-                if matches:
-                    stopping = action == "traj_endpoint_stop" or time.monotonic() - hold["touch"] >= ENDPOINT_HOLD_TIMEOUT_S
-                    if stopping:
-                        self._park_endpoint_command()
-                    else:
-                        hold["touch"] = time.monotonic()
-                return {"active": bool(matches and self._endpoint_hold)}
-            if action == "traj_record_stop":
-                error = self.on_rec_stop(cid)
-                if error:
-                    raise ValueError(error)
-                return {"name": self.arm.poll().traj_file}
             busy = snap.recording or snap.replay_active or self.program.active or self._endpoint_hold
             if busy:
                 raise ValueError("请先停止录制、回放或程序，再操作轨迹文件")
-            if action == "traj_record":
-                if not self.gate.motion_allowed():
-                    raise ValueError("急停锁存中")
-                if snap.moving or bool(getattr(self.arm, "is_homing", False)):
-                    raise ValueError("请先停止当前运动")
-                if name:
-                    error = self.arm.record_start(msg.get("name"), teach=msg.get("teach"), append_from=name)
-                else:
-                    error = self.on_rec_start(cid, msg.get("name"), msg.get("teach"))
-                if error:
-                    raise ValueError(error)
-                self._drop_cart()
-                return {"name": self.arm.poll().traj_file}
-            if action == "traj_execute":
-                if snap.moving or bool(getattr(self.arm, "is_homing", False)):
-                    raise ValueError("请先停止当前运动")
-                error = self.on_replay(cid, name, number(msg.get("rate", 0.5), 0.5, 1, "回放倍率"),
-                                       number(msg.get("speed", 10), 5, 30, "起点速度"))
-                if error:
-                    raise ValueError(error)
-                return {"name": name}
-            if action == "traj_endpoint":
-                hold_id = msg.get("hold_id")
-                if not isinstance(hold_id, str) or not 1 <= len(hold_id) <= 96:
-                    raise ValueError("请使用新版界面的按住移动按钮")
-                if snap.moving or bool(getattr(self.arm, "is_homing", False)):
-                    raise ValueError("请先停止当前运动")
-                target = [math.degrees(x) for x in frames[-1]["pos"]]
-                if self._endpoint_reached(snap, target):
-                    return {"name": name, "active": False, "reached": True}
-                error = self.on_path(cid, [target], 10)
-                if error:
-                    raise ValueError(error)
-                self._endpoint_hold = {"id": hold_id, "owner": cid, "touch": time.monotonic(), "target": target}
-                return {"name": name, "active": True, "reached": False}
+        # 校验文件哈希和编辑可能很慢，绝不持有控制拍的锁。
+        if action in ("traj_rename", "traj_delete"):
+            expected = msg.get("source_sha256")
             if action == "traj_rename":
-                error = self.on_rec_rename(cid, name, str(msg.get("name") or ""))
-                if error:
-                    raise ValueError(error)
+                error = self.on_rec_rename(cid, name, str(msg.get("name") or ""), expected_sha256=expected)
+            else:
+                error = self.on_rec_delete(cid, name, expected_sha256=expected)
+            if error:
+                raise ValueError(error)
+            if action == "traj_rename":
                 from robot_station.traj import sanitize_traj_name
                 return {"name": sanitize_traj_name(msg.get("name"))}
-            if action == "traj_delete":
-                error = self.on_rec_delete(cid, name)
-                if error:
-                    raise ValueError(error)
-                return {}
-            if action != "traj_process":
-                raise ValueError("未知轨迹操作")
-        # Editing is CPU/file work: keep it off the 100 Hz motion lock.
-        return process_trajectory(name, msg.get("operations"), save=bool(msg.get("save")),
-                                  dest=str(msg.get("name") or ""), future=msg.get("future"))
+            return {}
+        if action != "traj_process":
+            raise ValueError("未知轨迹操作")
+        return process_trajectory(name, msg.get("operations"), save=_boolean(msg.get("save", False), "保存"),
+                                  dest=str(msg.get("name") or ""), future=msg.get("future"),
+                                  expected_sha256=msg.get("source_sha256"))
 
-    def _program_control(self, cid: str, action: str, msg: dict, store: WorkbenchStore) -> dict:
-        if action == "stop":
-            self._stop_endpoint_hold()
-            self.program.stop()
-            self._program_owner = ""
-            if self.arm.poll().recording:
-                self.arm.record_stop()
-            self.arm.hold(abort_path=True)
+    def _binding(self, snap):
+        return DeviceBinding.capture(self._connection_session, self.gate.epoch, snap)
+
+    def _program_ready(self, snap):
+        if self._arm_switching or self._link_disconnected or not self.gate.motion_allowed():
+            raise ValueError("连接变化或急停锁存")
+        if self._endpoint_hold or snap.recording or self._record_start.locked():
+            raise ValueError("请先结束末点移动或示教录制")
+        if snap.ctrl_mode != "Position":
+            raise ValueError("程序需要 Position 模式")
+        err = device_problem(snap, control_now())
+        if err:
+            raise ValueError(err)
+        if not snap.command_enabled or self._enable_required:
+            raise ValueError(self.arm.refuse_motion() or "请先连接并使能机械臂")
+        if (snap.moving or snap.replay_active or snap.joint_path_active or snap.motion_target
+                or snap.gripper_action.get("status") in ("queued", "sending", "sent")
+                or snap.interruption.get("status") in ("stopping", "unknown")):
+            raise ValueError("请先停止当前动作并确认状态")
+
+    def _program_control(self, cid, action, msg, store):
+        with self._arm_lock:
+            running = self.program
+            self._program_session.require_access(cid, action, msg, strict=self._session_required,
+                                                 owner=self.gate.owner)
+            if action in ("stop", "pause"):
+                return self._request_program_stop(cid, pause=action == "pause")
+            if action not in ("run", "step", "resume"):
+                raise ValueError(f"未知工作台操作 {action}")
+            key = self._requests.check(cid, self._connection_session, msg.get("request_id"))
+            if not self.gate.motion_allowed():
+                raise ValueError("急停锁存中")
+            epoch = self.gate.epoch
+            snap = self.arm.poll()
+            if running.status == "paused" and action in ("resume", "step"):
+                self._validate_binding(snap)
+                if not self._claim(cid, expected=epoch):
+                    raise ValueError("无法取得控制权")
+                try:
+                    running.resume(snap, control_now(), self._dispatch_program_node, single=action == "step")
+                except Exception as exc:
+                    # 恢复前的检查失败仍保持暂停。已进入运行态时必须撤销可能排队的目标。
+                    if running.status == "running":
+                        self._fault_program(exc, snap)
+                    raise
+                self._program_session.touched_at = control_now()
+                self._requests.remember(key)
+                self._note()
+                return running.snapshot()
+            if action == "resume":
+                raise ValueError("没有可继续的暂停程序")
+            if running.active or self._program_session.preparing:
+                raise ValueError("请先停止当前动作或程序，等待旧准备退出")
+            self._program_ready(snap)
+            spec = self.arm.path_spec()
+            binding = self._binding(snap)
+            start = tuple(six([snap.samples[i].degrees for i in range(1, 7)], "程序起点"))
+            request = ProgramRequest.parse(msg)
+            if not self._claim(cid, expected=epoch):
+                raise ValueError("无法取得控制权")
             self._drop_cart()
-        elif action == "pause":
-            self.program.pause()
-            if self.program.active:
-                self.arm.hold(abort_path=True)
-        elif action in ("run", "step", "resume"):
-            if self._endpoint_hold:
-                raise ValueError("请先松开移动到末点按钮")
-            snap = self.arm.poll()
-            blocked = self.arm.refuse_motion()
-            if not self.gate.motion_allowed() or blocked:
-                raise ValueError(blocked or "请先解除急停")
-            if not snap.online or not snap.enabled:
-                raise ValueError("请先连接并使能机械臂")
-            if self.arm_mode() != "Position":
-                raise ValueError("程序需要 Position 模式")
-            if snap.recording:
-                raise ValueError("请先停止示教录制")
-            if self.program.status == "paused" and action in ("step", "resume"):
-                if cid != self._program_owner:
-                    raise ValueError("请在启动程序的窗口中继续")
-                self.program.resume(single=action == "step")
-            else:
-                if self.program.active or snap.moving or snap.replay_active or bool(getattr(self.arm, "is_homing", False)):
-                    raise ValueError("请先停止当前动作或程序")
-                self._program_scale = number(msg.get("speed_scale", 1), 0.1, 1, "速度倍率")
-                prepared = ProgramRunner()
-                prepared.start(str(msg.get("name") or "未命名程序"), msg.get("nodes"),
-                               store.points(), snap.limits, single=action == "step")
-                self.arm.hold(abort_path=True)
-                self._drop_cart()
-                self.program = prepared
-                self._program_owner = cid
-            self._program_touch = time.monotonic()
+            # 与急停的会话撤销排序。检查与发布之间不得丢掉针对新实例的撤销。
+            with self._lock:
+                if (not self.gate.motion_allowed() or self.gate.owner != cid
+                        or not binding.same_session(self._connection_session, self.gate.epoch)):
+                    raise ValueError("开始前会话已变化，已取消")
+                session = ProgramSession.start(request, cid, control_now(), single=action == "step", trace=self._trace)
+                self._program_session = session
             self._note()
-        else:
-            raise ValueError(f"未知工作台操作：{action}")
-        return self.program.snapshot()
+            self._requests.remember(key)
+            session.runner.log("preparing", session.touched_at, snap)
 
-    def _dispatch_program_node(self, node: dict) -> str | None:
-        if not self.gate.motion_allowed():
-            return "急停已锁存"
-        kind = node["type"]
-        speed = max(5, float(node.get("speed", 20)) * self._program_scale)
-        if kind == "movej":
-            return self.arm.run_path([node["q"]], speed)
-        if kind == "gripper":
-            snap = self.arm.poll()
-            if not snap.has_gripper or any(m.get("name") == "夹爪" and not m.get("online") for m in snap.motors):
-                return "夹爪未连接，程序已停止"
-            setter = getattr(self.arm, "set_gripper_effort", None)
-            if callable(setter):
-                error = setter(node["effort"])
-                if error:
-                    return error
-            return self.arm.set_gripper_open(node["open"])
-        if kind == "replay":
-            return self.arm.replay_start(node["file"], node["rate"], speed)
-        return None
+        def accept(plan):
+            with self._arm_lock:
+                if not self._may_activate(session):
+                    return
+                current = self.arm.poll()
+                self._program_ready(current)
+                if self._binding(current) != binding or self.gate.owner != cid:
+                    raise ValueError("预检期间设备、控制权或模型已变化")
+                if not at_pose(current.samples, start):
+                    raise ValueError("预检期间实测起点已变化，请重新预检")
+                session.runner.activate(plan, current, control_now(), binding)
+                self._set_cmd_err("")
+
+        def fail(reason):
+            with self._arm_lock:
+                if self._may_activate(session):
+                    session.runner.stop(reason)
+                    self._set_cmd_err(session.runner.error)
+
+        return session.prepare(request, store, spec, start, accept=accept, fail=fail)
+
+    def _may_activate(self, session):
+        return (session is self._program_session and session.runner.status == "preparing"
+                and not self._stop.is_set() and not session.cancel.is_set())
+
+    def _validate_binding(self, snap):
+        self._program_session.require_device(self._binding(snap), self.gate)
+
+    def _stop_snapshot(self):
+        try:
+            return self.arm.poll()
+        except Exception as exc:
+            # 很可能仍有普通目标。缺少中断依据时，退出普通控制路径并明确标记制动未确认。
+            reason = f"停止未确认，无法获取停止快照 {exc}"
+            self.on_estop(reason)
+            raise ValueError(reason) from exc
+
+    def _interrupt_target(self, snap, binding, *, gripper=False, pause=False, fault=""):
+        """在运动锁内复查设备、发起停止并核对回执。停止到位由后续控制拍独立确认。"""
+        try:
+            problem = device_problem(snap, control_now(), gripper=gripper)
+            if binding is not None and not binding.same_device(snap):
+                problem = problem or "设备或反馈来源已变化"
+            if self._link_disconnected or not snap.command_enabled:
+                problem = problem or "已失去写入授权"
+            if problem:
+                if self.arm.has_motion_target() or self.arm.has_pending_motion() or gripper:
+                    self.arm.abort_unverified_motion(fault or problem, require_gripper=gripper)
+                return self.arm.poll(), problem
+            if fault and not self.arm.has_motion_target():
+                return self.arm.poll(), None
+            try:
+                error = self.arm.interrupt(pause=pause, require_gripper=gripper)
+            except Exception as exc:
+                error = f"停止未确认，中断操作异常 {exc}"
+            after = self.arm.poll()
+            error = error or interruption_problem(snap.interruption, after.interruption,
+                                                  pause=pause, gripper=gripper)
+            if error and (self.arm.has_motion_target() or after.interruption.get("status") == "stopping"):
+                self.arm.abort_unverified_motion(error, require_gripper=gripper)
+                after = self.arm.poll()
+                if self.arm.has_motion_target() and after.command_enabled:
+                    raise RuntimeError("无法撤销原运动目标")
+            return after, error
+        except Exception as exc:
+            reason = f"停止未确认，中断复核失败 {exc}"
+            self.on_estop(reason)
+            raise ValueError(reason) from exc
+
+    def _request_program_stop(self, cid, *, pause):
+        job = self.program
+        if job.status == "preparing" and not pause:
+            self._program_session.cancel.set()
+            job.stop()
+            return job.snapshot()
+        if pause and job.status != "running":
+            raise ValueError("没有可暂停的运行实例")
+        if not isinstance(self.arm, FafuArm) or self._link_disconnected:
+            raise ValueError("设备未连接")
+        snap = self._stop_snapshot()
+        if snap.recording:
+            raise ValueError("请在录制面板停止录制")
+        if job.status == "stopping":
+            return job.snapshot()
+        if not job.active:
+            if snap.interruption.get("status") == "unknown":
+                raise ValueError(snap.interruption.get("reason") or "停止未确认")
+            if snap.interruption.get("status") == "stopping":
+                return {**job.snapshot(), "interruption": dict(snap.interruption)}
+            if not (self._endpoint_hold or self._cart_pending or self.arm.has_motion_target()):
+                raise ValueError("当前没有可停止的程序或手动动作")
+        if not self.gate.motion_allowed() or not self._claim(cid):
+            raise ValueError("急停锁存或控制权已变化")
+        self._program_session.touched_at = control_now()
+        self._drop_cart()
+        endpoint, self._endpoint_hold = self._endpoint_hold, None
+        if endpoint and endpoint.pending and not job.active:
+            return {**job.snapshot(), "interruption": dict(snap.interruption)}
+        binding = job.binding if job.active else (endpoint.binding if endpoint else None)
+        after, reason = self._interrupt_target(snap, binding, gripper=job.active and job.needs_grip, pause=pause)
+        if reason:
+            reason = self._stop_reason(reason, after.writer_error)
+            if job.active:
+                job.stop(reason, arm=after)
+            self._set_cmd_err(reason)
+            raise ValueError(reason)
+        if job.active:
+            job.request_stop(snap, self._program_session.touched_at, after.interruption["id"], pause=pause)
+        return {**job.snapshot(), "interruption": after.interruption}
+
+    def _dispatch_program_node(self, node, operation, resume):
+        if not self.gate.motion_allowed() or self.program.status != "running":
+            raise ValueError("急停或作业已中止")
+        return dispatch_node(self.arm, node, operation, resume)
+
+    @staticmethod
+    def _stop_reason(reason, error):
+        if not error or error in reason:
+            return reason
+        return error if reason in error else f"{reason}，{error}"
+
+    def _fault_program(self, exc, snap):
+        self._program_session.cancel.set()
+        reason = str(exc) or type(exc).__name__
+        job = self.program
+        try:
+            if self.gate.motion_allowed() and job.status != "preparing":
+                snap, error = self._interrupt_target(snap, job.binding, gripper=job.needs_grip, fault=reason)
+                reason = self._stop_reason(self._stop_reason(reason, error), snap.writer_error)
+        finally:
+            # 在同一份终态上发布原始故障和中断结果，不能先写日志再改错误文本。
+            job.stop(reason, arm=snap)
+            self._set_cmd_err(job.error or reason)
+        return snap
 
     def wait_snap(self, last_seq: int, timeout_s: float = 0.25) -> tuple[int, dict]:
         """Block until world.seq moves past last_seq, then return (seq, snapshot)."""
-        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        deadline = control_now() + max(0.0, float(timeout_s))
         seq = last_seq
         with self._pub:
             while not self._stop.is_set():
@@ -1124,40 +1535,95 @@ class MotionCore:
                     seq = int(self.world.seq)
                 if seq != last_seq:
                     break
-                remaining = deadline - time.monotonic()
+                remaining = deadline - control_now()
                 if remaining <= 0:
                     break
                 self._pub.wait(remaining)
         return seq, self.snapshot()
 
     def _set_cmd_err(self, err: str | None) -> None:
-        text = err or ""
-        if text and _is_vendor_enable_noise(text) and _live_joints_ok(self.world.arm):
-            text = ""
         with self._lock:
-            self._cmd_err = text
+            self._cmd_err = str(err or "")
 
-    def handle(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+    def handle(self, msg: dict[str, Any], *, registration=None) -> dict[str, Any] | None:
+        """网络请求在实际出队后再核对会话，急停和保活不等待普通 RPC。"""
+        if not isinstance(msg, dict):
+            return rejected({}, "命令必须是对象")
+        lock = False
+        session = getattr(self._request, "session", None)
+        previous = getattr(self._request, "registration", None)
         try:
+            self._request.session = self._request.registration = None
+            if emergency_message(msg):
+                self.on_estop(str(msg.get("reason") or "operator")[:128])
+                return {"t": "ack", "op": "e", "ok": True, "accepted": True}
+            kind = msg.get("t")
+            if registration is not None:
+                with self._lock:
+                    if self.clients.get(msg.get("cid")) is not registration:
+                        return rejected(msg, "窗口已断开或重新登记")
+            self._request.registration = registration
             if needs_session(msg):
-                if self._arm_switching:
+                if kind != "touch":
+                    busy = self._acquire_command()
+                    if busy:
+                        return rejected(msg, busy)
+                    lock = True
+                if self._retiring:
+                    return rejected(msg, "站控正在退出")
+                if self._arm_switching and kind != "touch":
                     return rejected(msg, "连接操作正在进行，请等待完成")
-                with self._arm_lock:
-                    if self._session_required and msg.get("session") != self._connection_session:
-                        if msg.get("t") in ("touch", "park"):
-                            return None
-                        return rejected(msg, "连接会话已变化，请等待最新设备状态后重试；旧指令未执行")
-                    return self._handle(msg)
-            return self._handle(msg)
+                if self._session_required and msg.get("session") != self._connection_session:
+                    if kind in ("touch", "park"):
+                        return None
+                    return rejected(msg, "连接会话已变化，请等待最新设备状态后重试，旧指令未执行")
+                if kind not in ("clear", "touch", "release") and not self.gate.motion_allowed():
+                    self._set_cmd_err("急停锁存中")
+                    return rejected(msg, "急停锁存中")
+                if not msg.get("cid"):
+                    return rejected(msg, "缺少控制客户端")
+                if self._session_required:
+                    with self._lock:
+                        current = self.clients.get(msg["cid"])
+                        if current is None or (registration is not None and registration is not current):
+                            return rejected(msg, "控制客户端未注册或已断开")
+                        self._request.registration = current
+                    if kind == "grav_urdf" and not msg.get("source_sha256"):
+                        return rejected(msg, "缺少模型版本，请刷新并核对重力 URDF")
+                    if kind in ("rec_delete", "rec_rename", "replay") and not msg.get("source_sha256"):
+                        return rejected(msg, "缺少录制文件版本，请重新预览")
+                    self._request.session = msg["session"]
+            discrete = kind in ("path", "home") or (kind in ("arm", "cart_go") and not msg.get("stream"))
+            arm = self.arm
+            before = arm.submission_mark() if discrete and isinstance(arm, FafuArm) else None
+            result = self._handle(msg)
+            # 在普通指令独占区内核对提交来源，界面按编号关联稍后到达的状态。
+            if before is not None and result and result.get("ok") is True:
+                if arm is not self.arm:
+                    raise ValueError("关节目标所属设备已变化")
+                result["data"] = {"joint_id": arm.joint_receipt(after=before)["joint_id"]}
+            if result is not None and "request_id" in msg:
+                result["request_id"] = msg["request_id"]
+            return result
+        except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
+            return rejected(msg, str(exc) or "命令格式不正确")
         except Exception as exc:
             logger.exception("运动指令失败")
-            return {"t": "ack", "ok": False, "error": str(exc), "op": str(msg.get("t") or "")}
+            return rejected(msg, str(exc))
+        finally:
+            self._request.session, self._request.registration = session, previous
+            if lock:
+                self._commands.release()
 
     def _handle(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         kind = msg.get("t")
         cid = str(msg.get("cid") or "")
         if self._arm_switching and kind not in ("add", "drop", "touch", "rtt", "e", "park", "arm_src"):
             return {"t": "ack", "ok": False, "error": "连接操作正在进行", "op": str(kind or "")}
+        if kind == "release":
+            released = self._release_owner(cid, "已释放控制权")
+            return {"t": "ack", "ok": released, "op": "release",
+                    "error": None if released else "当前窗口没有控制权"}
         if kind == "add":
             if cid:
                 self.add_client(cid)
@@ -1181,15 +1647,15 @@ class MotionCore:
             return {"t": "ack", "ok": err is None, "error": err, "op": "clear"}
         elif kind == "arm":
             q = msg.get("q") or []
-            speed = float(msg.get("speed") or self.cfg.arm_speed_deg_s)
-            stream = bool(msg.get("stream"))
+            speed = finite(msg.get("speed", self.cfg.arm_speed_deg_s), "速度", lo=.01, hi=180)
+            stream = _boolean(msg.get("stream", False), "跟随")
             err = self.on_arm_targets(
-                cid, [float(x) for x in q], speed, stream=stream, t0=msg.get("t0")
+                cid, six(q), speed, stream=stream, t0=msg.get("t0")
             )
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "arm"}
         elif kind == "home":
-            speed = float(msg.get("speed") or self.cfg.arm_speed_deg_s)
+            speed = finite(msg.get("speed", self.cfg.arm_speed_deg_s), "速度", lo=.01, hi=180)
             err = self.on_home(cid, speed)
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "home"}
@@ -1197,55 +1663,55 @@ class MotionCore:
             deg = msg.get("deg")
             effort = msg.get("effort")
             open_raw = msg.get("open")
+            receipt = {}
             err = self.on_gripper(
                 cid,
-                None if open_raw is None else bool(open_raw),
-                None if deg is None else float(deg),
-                None if effort is None else int(effort),
+                None if open_raw is None else _boolean(open_raw, "夹爪开合"),
+                None if deg is None else finite(deg, "夹爪角度"),
+                None if effort is None else gripper_effort(effort),
+                receipt=receipt,
             )
             self._set_cmd_err(err)
-            return {"t": "ack", "ok": err is None, "error": err, "op": "grip"}
+            return {"t": "ack", "ok": err is None, "error": err, "op": "grip", **(receipt if err is None else {})}
         elif kind == "mode":
-            err = self.on_mode(cid, str(msg.get("mode") or "Position"))
+            err = self.on_mode(cid, msg.get("mode"))
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "mode"}
         elif kind == "grav_urdf":
-            err = self.on_grav_urdf(cid, str(msg.get("name") or msg.get("urdf") or ""))
+            err = self.on_grav_urdf(cid, str(msg.get("name") or msg.get("urdf") or ""),
+                                    expected_sha256=msg.get("source_sha256"))
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "grav_urdf"}
         elif kind == "teach":
             q = msg.get("q") or []
-            err = self.on_teach(cid, [float(x) for x in q], t0=msg.get("t0"))
+            err = self.on_teach(cid, six(q), t0=msg.get("t0"))
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "teach"}
         elif kind == "cart":
-            dxyz = [float(x) for x in (msg.get("dxyz") or [0, 0, 0])]
-            drpy = [float(x) for x in (msg.get("drpy") or [0, 0, 0])]
-            if msg.get("speed") is not None:
-                setter = getattr(self.arm, "set_teleop_speed", None)
-                if callable(setter):
-                    setter(float(msg.get("speed")))
-            err = self.on_cartesian(cid, dxyz, drpy, t0=msg.get("t0"))
+            dxyz = vector(msg.get("dxyz", [0, 0, 0]), 3, "笛卡尔增量")
+            drpy = vector(msg.get("drpy", [0, 0, 0]), 3, "姿态增量")
+            err = self.on_cartesian(cid, dxyz, drpy, t0=msg.get("t0"), speed=msg.get("speed"))
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "cart"}
         elif kind == "cart_go":
-            xyz = [float(x) for x in (msg.get("xyz") or [0, 0, 0])]
-            rpy = [float(x) for x in (msg.get("rpy") or [0, 0, 0])]
-            speed = float(msg.get("speed") or self.cfg.arm_speed_deg_s)
-            err = self.on_cartesian_pose(cid, xyz, rpy, speed, t0=msg.get("t0"), stream=bool(msg.get("stream")))
+            xyz = vector(msg.get("xyz"), 3, "xyz")
+            rpy = vector(msg.get("rpy"), 3, "rpy")
+            speed = finite(msg.get("speed", self.cfg.arm_speed_deg_s), "速度", lo=.01, hi=180)
+            err = self.on_cartesian_pose(cid, xyz, rpy, speed, t0=msg.get("t0"), stream=_boolean(msg.get("stream", False), "跟随"))
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "cart_go"}
         elif kind == "path":
             raw = msg.get("q") or []
-            speed = float(msg.get("speed") or self.cfg.arm_speed_deg_s)
-            wps = [[float(x) for x in row] for row in raw]
+            speed = finite(msg.get("speed", self.cfg.arm_speed_deg_s), "速度", lo=.01, hi=180)
+            wps = [six(row, "路径目标") for row in raw]
             dt_raw = msg.get("dt")
-            durations = [float(x) for x in dt_raw] if dt_raw else None
+            durations = vector(dt_raw, len(wps), "分段时间") if dt_raw is not None else None
             err = self.on_path(cid, wps, speed, durations=durations)
             return {"t": "ack", "ok": err is None, "error": err, "op": "path"}
         elif kind == "rec_start":
             teach = msg.get("teach")
-            err = self.on_rec_start(cid, msg.get("name"), None if teach is None else str(teach))
+            err = self.on_rec_start(cid, msg.get("name"), None if teach is None else str(teach),
+                                    include_gripper=msg.get("include_gripper"))
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "rec_start"}
         elif kind == "rec_stop":
@@ -1253,7 +1719,8 @@ class MotionCore:
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "rec_stop"}
         elif kind == "rec_delete":
-            err = self.on_rec_delete(cid, str(msg.get("file") or msg.get("path") or ""))
+            err = self.on_rec_delete(cid, str(msg.get("file") or msg.get("path") or ""),
+                                     expected_sha256=msg.get("source_sha256"))
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "rec_delete"}
         elif kind == "rec_rename":
@@ -1261,6 +1728,7 @@ class MotionCore:
                 cid,
                 str(msg.get("file") or msg.get("path") or ""),
                 str(msg.get("name") or msg.get("to") or msg.get("dest") or ""),
+                expected_sha256=msg.get("source_sha256"),
             )
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "rec_rename"}
@@ -1268,8 +1736,8 @@ class MotionCore:
             err = self.on_replay(
                 cid,
                 str(msg.get("file") or msg.get("path") or ""),
-                float(msg.get("rate") or 1.0),
-                msg.get("speed"),
+                finite(msg.get("rate", 1.0), "回放倍率", lo=.5, hi=1.0),
+                msg.get("speed"), expected_sha256=msg.get("source_sha256"), request_id=msg.get("request_id"),
             )
             self._set_cmd_err(err)
             return {"t": "ack", "ok": err is None, "error": err, "op": "replay"}
@@ -1280,14 +1748,26 @@ class MotionCore:
             err = self.on_script(cid, str(msg.get("name") or ""))
             return {"t": "ack", "ok": err is None, "error": err, "op": "script"}
         elif kind == "power":
-            err = self.on_power(cid, bool(msg.get("on", True)))
+            err = self.on_power(cid, _boolean(msg.get("on"), "使能动作"))
             return {"t": "ack", "ok": err is None, "error": err, "op": "power"}
         elif kind == "rtt":
-            self.note_rtt_ms(float(msg.get("ms") or 0))
+            self.note_rtt_ms(finite(msg.get("ms", 0), "延时", lo=0))
+        else:
+            return rejected(msg, "不支持的操作")
         return None
 
     def _tick_loop(self) -> None:
-        period = 1.0 / max(1, self.cfg.control_hz)
+        # Linux 的 pid=0 作用于调用线程。启动线程和停止线程不能代替控制线程设置调度。
+        self._rt_armed = _linux_rt_begin()
+        try:
+            self._run_ticks()
+        finally:
+            if self._rt_armed:
+                _linux_rt_end()
+                self._rt_armed = False
+
+    def _run_ticks(self):
+        period = 1.0 / self.cfg.control_hz
         next_tick = time.perf_counter()
         last = next_tick
         while not self._stop.is_set():
@@ -1295,12 +1775,12 @@ class MotionCore:
             dt = now_pc - last
             last = now_pc
             try:
-                self._step(time.monotonic(), dt)
+                self._step(control_now(), dt)
             except Exception:
                 self._note_tick_error()
-            next_tick += period
-            if next_tick < now_pc - period:
-                next_tick = now_pc + period
+            # 正常时沿用绝对期限。唤醒或执行过晚时重新排期，不能紧挨着连发旧拍。
+            # 预留下半个周期。下一拍仍按两次实际开始的间隔推进，不虚构经过时间。
+            next_tick = max(next_tick + period, time.perf_counter() + .5 * period)
             _sleep_until(next_tick)
 
     def _note_tick_error(self) -> None:
@@ -1310,29 +1790,26 @@ class MotionCore:
         to move, and a persistent failure would freeze the page with no error.
         Logging is rate limited so a 100 Hz failure cannot flood the host log.
         """
-        now = time.monotonic()
-        with self._arm_lock:
-            self._stop_endpoint_hold()
-        if self.program.active:
-            self.program.stop("运动拍异常，程序已停止")
-            try:
-                self.arm.hold(abort_path=True)
-            except Exception:
-                logger.exception("程序异常后的保持失败")
+        now = control_now()
+        # 设备状态未知时，旧的手动、轨迹或示教任务都不能在下一拍自动恢复。
+        if self.gate.motion_allowed() and (
+                self.program.active or self._endpoint_hold or self._cart_pending or self._cart_follow_owner
+                or (isinstance(self.arm, FafuArm) and self.arm.has_pending_motion())):
+            self.on_estop("运动拍异常，已撤销普通写入")
         self._tick_err_count += 1
         if now - self._tick_err_last_log >= TICK_ERR_LOG_EVERY_S:
             self._tick_err_last_log = now
             if self._tick_err_count == 1:
-                logger.exception("100 Hz tick 异常，本拍跳过并继续")
+                logger.exception("控制拍异常，已跳过本拍")
             else:
                 logger.error(
-                    "100 Hz tick 仍在异常（连续 %d 次），本拍跳过并继续",
+                    "控制拍仍在异常（累计 %d 次），已跳过本拍",
                     self._tick_err_count,
                 )
         with self._lock:
             self._cmd_err = TICK_ERR_TEXT
             self.world.seq += 1
-            self.world.t_mono = now
+            self.world.skipped_ticks += 1
         with self._pub:
             self._pub.notify_all()
 
@@ -1347,10 +1824,15 @@ class MotionCore:
                 self._cmd_t = now
             moving = bool(self.world.arm.moving)
         got = self._arm_lock.acquire(blocking=False)
-        if not got:
+        if not got or self._arm_switching:
+            if got:
+                self._arm_lock.release()
             with self._lock:
+                self.world.skipped_ticks += 1
+                if not got:
+                    self.world.lock_misses += 1
                 self.world.seq += 1
-                self.world.t_mono = now
+                # 本次没有采集新反馈，不得刷新设备采样时间。
             with self._pub:
                 self._pub.notify_all()
             return
@@ -1360,43 +1842,18 @@ class MotionCore:
             self._arm_lock.release()
 
     def _step_arm(self, now: float, dt: float, ncli: int, moving: bool) -> None:
-        hold = self._endpoint_hold
-        if hold:
-            expired = now - hold["touch"] >= ENDPOINT_HOLD_TIMEOUT_S
-            arrived = self._endpoint_reached(self.arm.poll(), hold["target"])
-            if not self.gate.motion_allowed():
-                self._stop_endpoint_hold()
-            elif expired or arrived:
-                self._park_endpoint_command()
-        if self.program.active and now - self._program_touch > 2.0:
-            self.program.stop("程序控制连接超时")
-            self.arm.hold(abort_path=True)
-        if self.program.status == "running":
-            self.gate.note_command()
-        homing = bool(getattr(self.arm, "is_homing", False))
-        parked = bool(getattr(self.arm, "_parked", False))
-        streaming = bool(getattr(self.arm, "_servoing", False))
-        if homing:
-            self.gate.note_command()
-        # Gravity is a background writer; 0.2s UI watchdog would immediately
-        # abort a float mode with no 100 Hz command stream. ESTOP latches
-        # brake and must not be turned back into a position hold.
-        # Parked hold-stream and homing must not be treated as a runaway
-        # teleop: hold() used to servo_end and clear the home path.
-        force_hold = not self.gate.motion_allowed()
-        if streaming and not parked and not homing:
-            force_hold = self.gate.tick_watchdog(now, moving) or force_hold
-        if ncli == 0:
-            if self.gate.state == Safety.OPERATING:
-                self.gate.state = Safety.IDLE
-            if self._had_clients:
-                self.arm.hold(abort_path=True)
-                self._drop_cart()
+        if self.gate.owner and (ncli or self._had_clients):
+            self._release_owner(self.gate.owner, "操作者保活超时", timeout_at=now-OWNER_TIMEOUT_S)
+        self._tick_endpoint(now)
+        if self.program.active and now - self._program_session.touched_at > OWNER_TIMEOUT_S:
+            self._fault_program("程序控制连接超时", self.arm.poll())
         self._had_clients = ncli > 0
-        if self.gate.state == Safety.ESTOP_LATCHED:
-            self.arm.emergency_stop()
+        if not self.gate.motion_allowed():
             self._drop_cart()
-        elif force_hold:
+            if self.program.active:
+                self.program.stop("急停已触发，程序停止")
+        elif (self.arm.activity.manual_stream and not self.program.active
+              and self.gate.tick_watchdog(now, moving)):
             self.arm.hold()
             self._drop_cart()
         else:
@@ -1404,14 +1861,35 @@ class MotionCore:
                 self._flush_cart()
             except Exception as exc:
                 logger.exception("笛卡尔增量失败")
-                self._ik_err = f"笛卡尔失败: {exc}"
+                self._ik_err = f"笛卡尔失败 {exc}"
+        if self.program.active and self.program.status != "preparing" and self.gate.motion_allowed():
+            before = self.arm.poll()
+            try:
+                self._validate_binding(before)
+                self.program.check_health(before, control_now())
+            except (ValueError, RuntimeError) as exc:
+                self._fault_program(exc, before)
         self.arm.servo(dt)
-        writer_err = str(getattr(self.arm, "_writer_err", "") or "")
+        executed = control_now()
+        with self._lock:
+            self.world.executed_ticks += 1
+            if self._last_executed_at is not None:
+                interval = (executed-self._last_executed_at)*1000
+                self.world.last_interval_ms = interval
+                peak = self.world.max_interval_ms
+                if peak is None or interval > peak:
+                    self.world.max_interval_ms = interval
+                # 一次长间隔可能跨过多拍，也可能包含抢锁失败。两个计数不可相加。
+                if interval >= 2000 / self.cfg.control_hz:
+                    self.world.late_intervals += 1
+            self._last_executed_at = executed
         arm = self.arm.poll()
+        writer_err = arm.writer_error
         if self._link_disconnected:
             arm.online = arm.enabled = arm.moving = False
         elif not arm.online and self.world.connection.get("status") == "connected":
-            self._connection_session = secrets.token_hex(12)
+            self._rotate_session()
+            self._program_session.cancel.set()
             self._enable_required = True
             self._link_disconnected = True
             self._drop_cart()
@@ -1421,29 +1899,19 @@ class MotionCore:
             self._publish_connection("error", arm.link_err or "设备连接已断开，请检查后重新连接")
         if self.world.connection.get("status") == "connected":
             self._publish_connection("connected")
-        if self.program.status == "running":
-            if writer_err or not arm.online or not arm.enabled:
-                self.program.stop(writer_err or "机械臂连接或使能状态丢失")
-            else:
-                self.program.tick(now, arm, self._dispatch_program_node, self._program_scale)
-            if self.program.status in ("error", "completed"):
-                self.arm.hold(abort_path=True)
-            if self.program.error:
-                self._set_cmd_err(self.program.error)
-        if writer_err and _is_vendor_enable_noise(writer_err) and _live_joints_ok(arm):
+        if self.program.active and self.program.status != "preparing" and self.gate.motion_allowed():
             try:
-                self.arm._writer_err = ""
-            except Exception:
-                pass
-            writer_err = ""
+                self._validate_binding(arm)
+                if self.program.tick(control_now(), arm, self._dispatch_program_node) == "pause":
+                    self._request_program_stop(self._program_session.owner, pause=True)
+            except Exception as exc:
+                arm = self._fault_program(exc, arm)
         if writer_err:
             self._set_cmd_err(writer_err)
-        else:
-            stale = self._cmd_err or ""
-            if stale == TICK_ERR_TEXT:
-                self._set_cmd_err("")
-            elif _live_joints_ok(arm) and _is_vendor_enable_noise(stale):
-                self._set_cmd_err("")
+            if not arm.command_enabled:
+                self._enable_required = True
+        elif self._cmd_err == TICK_ERR_TEXT:
+            self._set_cmd_err("")
         if self._ik_err:
             arm.ik_err = self._ik_err
         cam = self.camera.poll() if self.camera is not None else self.world.camera
@@ -1453,6 +1921,8 @@ class MotionCore:
             self.world.safety = self.gate.state.name
             self.world.safety_reason = self.gate.reason
             self.world.clients = ncli
+            if not self.gate.motion_allowed():
+                arm.command_enabled = False
             self.world.arm = arm
             self.world.camera = cam
         with self._pub:
@@ -1460,231 +1930,51 @@ class MotionCore:
         self._tick_err_count = 0
 
 
-def encode_line(obj: dict) -> bytes:
-    return (json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
-
-
-class _Conn:
-    def __init__(self, sock: socket.socket) -> None:
-        self.sock = sock
-        self.lock = threading.Lock()
-        self.cids: set[str] = set()
-        self.alive = True
-
-    def send(self, obj: dict) -> None:
-        data = encode_line(obj)
-        with self.lock:
-            self.sock.sendall(data)
-
-    def send_raw(self, data: bytes) -> None:
-        with self.lock:
-            self.sock.sendall(data)
-
-
-def serve_motion(
-    core: MotionCore,
-    host: str,
-    port: int,
-    stop: threading.Event,
-    srv: socket.socket | None = None,
-    *,
-    already_listening: bool = False,
-) -> None:
-    if srv is None:
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind((host, int(port)))
-        already_listening = False
-    if not already_listening:
-        srv.listen(8)
-    srv.settimeout(0.3)
-    conns: list[_Conn] = []
-    conns_lock = threading.Lock()
-    logger.info("运动进程听 %s:%s", host, port)
-
-    def _drop(dead: list[_Conn]) -> None:
-        if not dead:
-            return
-        with conns_lock:
-            for conn in dead:
-                conn.alive = False
-                if conn in conns:
-                    conns.remove(conn)
-                try:
-                    conn.sock.close()
-                except OSError:
-                    pass
-                for cid in list(conn.cids):
-                    core.drop_client(cid)
-
-    def broadcast(obj: dict) -> None:
-        with conns_lock:
-            targets = list(conns)
-        dead: list[_Conn] = []
-        for conn in targets:
-            try:
-                conn.send(obj)
-            except OSError:
-                dead.append(conn)
-        _drop(dead)
-
-    def broadcast_raw(data: bytes) -> None:
-        with conns_lock:
-            targets = list(conns)
-        dead: list[_Conn] = []
-        for conn in targets:
-            try:
-                conn.send_raw(data)
-            except OSError:
-                dead.append(conn)
-        _drop(dead)
-
-    def telemetry() -> None:
-        last_seq = -1
-        last_hud = 0.0
-        while not stop.is_set():
-            seq, data = core.wait_snap(last_seq, 0.25)
-            if seq == last_seq:
-                continue
-            last_seq = seq
-            try:
-                broadcast_raw(pack_telem(data))
-                now = time.monotonic()
-                if now - last_hud >= 0.1:
-                    broadcast({"t": "snap", "d": data})
-                    last_hud = now
-            except Exception:
-                logger.exception("遥测发送失败")
-
-    tel = threading.Thread(target=telemetry, name="motion-tel", daemon=True)
-    tel.start()
-
-    def client_loop(conn: _Conn) -> None:
-        buf = b""
-        try:
-            conn.send({"t": "ready", "arm": getattr(core.arm, "backend", "?")})
-            while not stop.is_set() and conn.alive:
-                try:
-                    chunk = conn.sock.recv(16384)
-                except socket.timeout:
-                    continue
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buf += chunk
-                while b"\n" in buf:
-                    raw, buf = buf.split(b"\n", 1)
-                    if not raw.strip():
-                        continue
-                    try:
-                        msg = json.loads(raw.decode("utf-8"))
-                    except (json.JSONDecodeError, UnicodeDecodeError):
-                        continue
-                    if not isinstance(msg, dict):
-                        continue
-                    cid = str(msg.get("cid") or "")
-                    if msg.get("t") == "add" and cid:
-                        conn.cids.add(cid)
-                    if msg.get("t") == "drop" and cid:
-                        conn.cids.discard(cid)
-                    ack = core.handle(msg)
-                    if ack is None:
-                        continue
-                    has_req = "req" in msg
-                    if has_req:
-                        ack["req"] = msg["req"]
-                    if has_req or not ack.get("ok", True):
-                        try:
-                            conn.send(ack)
-                        except OSError:
-                            return
-        finally:
-            conn.alive = False
-            with conns_lock:
-                if conn in conns:
-                    conns.remove(conn)
-            for cid in list(conn.cids):
-                core.drop_client(cid)
-            try:
-                conn.sock.close()
-            except OSError:
-                pass
-
-    try:
-        while not stop.is_set():
-            try:
-                sock, _addr = srv.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            sock.settimeout(0.5)
-            try:
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except OSError:
-                pass
-            conn = _Conn(sock)
-            with conns_lock:
-                conns.append(conn)
-            threading.Thread(target=client_loop, args=(conn,), name="motion-cli", daemon=True).start()
-    finally:
-        stop.set()
-        with conns_lock:
-            leftover = list(conns)
-            conns.clear()
-        for conn in leftover:
-            try:
-                conn.sock.close()
-            except OSError:
-                pass
-        try:
-            srv.close()
-        except OSError:
-            pass
-        tel.join(timeout=1.0)
-
-
 def run_motion_process(cfg: StationConfig, stop: threading.Event) -> None:
     from robot_station.lock import ExclusiveLock, MOTION_LOCK
+    from robot_station.maintenance import ServiceLease
 
     lock = ExclusiveLock(MOTION_LOCK)
     lock.acquire()
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv = None
     core: MotionCore | None = None
     boot: threading.Thread | None = None
     try:
         try:
-            srv.bind(("127.0.0.1", int(cfg.motion_port)))
-            srv.listen(8)
+            srv = motion_socket(cfg.motion_host, cfg.motion_port)
         except OSError as exc:
             raise RuntimeError(
                 f"运动端口 {cfg.motion_port} 绑不上：{exc}。"
                 "已有一份站控在跑就不要再开；确认没人用可加 --replace。"
             ) from exc
         core = MotionCore(cfg, camera=None)
+        core._session_required = core._arm_switching = True
+        startup_errors = []
 
         def _boot() -> None:
             try:
                 core.start()
-            except Exception:
-                logger.exception("运动核启动失败，9470 继续听")
+            except Exception as exc:
+                logger.exception("运动服务未能完成启动")
+                startup_errors.append(exc)
+                stop.set()
 
         boot = threading.Thread(target=_boot, name="motion-boot", daemon=True)
         boot.start()
-        serve_motion(
-            core,
-            "127.0.0.1",
-            cfg.motion_port,
-            stop,
-            srv=srv,
-            already_listening=True,
-        )
-        srv = None
+        def retire():
+            return not boot.is_alive() and core.begin_retirement()
+
+        with ServiceLease("motion", cfg.motion_port, stop, retire):
+            serve_motion(core, cfg.motion_host, cfg.motion_port, stop, srv=srv, already_listening=True)
+            srv = None
+        if startup_errors:
+            raise RuntimeError("运动进程启动失败") from startup_errors[0]
     finally:
+        if core is not None:
+            core.request_shutdown()
         if boot is not None and boot.is_alive():
-            boot.join(timeout=8.0)
+            # 控制器构造可能仍在回传设备句柄。保留进程锁和设备引用直到交接结束。
+            boot.join()
         if core is not None:
             core.stop()
         if srv is not None:

@@ -64,10 +64,16 @@ class TcpRttTests(unittest.TestCase):
 
     def test_station_motion_link_is_already_tcp_nodelay(self) -> None:
         bridge = (ROOT / "robot_station" / "bridge.py").read_text(encoding="utf-8")
-        motion = (ROOT / "robot_station" / "motion.py").read_text(encoding="utf-8")
+        motion = (ROOT / "robot_station" / "motion_transport.py").read_text(encoding="utf-8")
         self.assertIn("TCP_NODELAY", bridge)
         self.assertIn("TCP_NODELAY", motion)
-        self.assertIn("127.0.0.1", motion)
+        from robot_station.motion_transport import motion_socket
+        with self.assertRaises(ValueError):
+            motion_socket("0.0.0.0", 0)
+        with motion_socket("127.0.0.1", 0) as listener:
+            self.assertEqual(listener.getsockname()[0], "127.0.0.1")
+            with self.assertRaises(OSError):
+                motion_socket(*listener.getsockname())
 
     def test_sdk_arm_transport_is_usb_serial_not_tcp(self) -> None:
         spec = (ROOT / "docs" / "SPEC.md").read_text(encoding="utf-8")

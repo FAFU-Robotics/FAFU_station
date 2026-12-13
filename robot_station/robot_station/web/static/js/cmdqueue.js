@@ -1,160 +1,103 @@
-/* FAFU station · command queue for a temporarily closed /ws/cmd socket.
- *
- * Pure logic: the clock, the sender and the drop callback are injected, so this
- * module has no DOM or WebSocket dependency and can be tested under Node.
- * app.js owns the socket and all UI side effects.
- *
- * Rules:
- *  - 100 Hz teleop traffic (arm stream / cart / teach / touch / rtt / ping) is
- *    never queued; it is stale by definition.
- *  - Discrete commands are queued for at most ttlMs, then cancelled.
- *  - Manual position/home targets replace older pending manual targets.
- *    Explicit waypoint paths and program steps retain their ordering.
- *  - Estop is special: enqueueing it cancels every other pending command and
- *    it is always flushed first, so a queued "home" can never run before it.
- */
-(function (root, factory) {
-  if (typeof module === "object" && module.exports) {
-    module.exports = factory();
-  } else {
-    root.CmdQueue = factory();
-  }
-})(typeof self !== "undefined" ? self : this, function () {
+/* 断开连接只保留一项软件急停请求。普通操作须在新会话中由操作者再次发起。 */
+((root,factory)=>{
+  const result=factory();
+  if(typeof module==="object" && module.exports)module.exports=result;
+  else root.CmdQueue=result;
+})(globalThis,()=>{
   "use strict";
-
-  var DEFAULTS = { ttlMs: 3000, maxItems: 16 };
-
-  function shouldDrop(obj) {
-    if (!obj || !obj.t) return false;
-    var t = obj.t;
-    if (t === "cart" || t === "teach" || t === "touch" || t === "rtt" || t === "ping") return true;
-    return (t === "arm" || t === "cart_go") && !!obj.stream;
-  }
-
-  function isManualTarget(obj) {
-    return obj.t === "home" || obj.t === "cart_go" || (obj.t === "arm" && !obj.stream);
-  }
-
-  function create(opts) {
-    opts = opts || {};
-    var ttlMs = Number.isFinite(opts.ttlMs) && opts.ttlMs >= 0 ? opts.ttlMs : DEFAULTS.ttlMs;
-    var maxItems = Number.isInteger(opts.maxItems) && opts.maxItems > 0 ? opts.maxItems : DEFAULTS.maxItems;
-    var now = typeof opts.now === "function"
-      ? opts.now
-      : function () {
-          return (typeof performance !== "undefined" && performance.now)
-            ? performance.now()
-            : Date.now();
-        };
-    var items = [];
-
-    function safeDrop(onDrop, obj, reason) {
-      if (typeof onDrop !== "function") return;
-      try {
-        onDrop(obj, reason);
-      } catch (e) {
-        /* a UI callback must never break the queue */
-      }
+  const shouldDrop=message=>message?.t!=="e";
+  function create(){
+    let pending=false;
+    function enqueue(message){
+      if(shouldDrop(message)||pending)return false;
+      pending=true;
+      return true;
     }
+    function flush(send){
+      if(!pending)return true;
+      // 只发送固定请求，丢弃旧会话及附加参数。发送失败保留下一次重试。
+      try{if(send({t:"e"})!==true)return false;}
+      catch{return false;}
+      pending=false;
+      return true;
+    }
+    return {enqueue,flush,size:()=>pending?1:0,confirmed:()=>{pending=false;}};
+  }
 
-    function removeOldestNonEstop(onDrop, reason) {
-      for (var i = 0; i < items.length; i += 1) {
-        if (items[i].obj.t !== "e") {
-          var gone = items.splice(i, 1)[0];
-          safeDrop(onDrop, gone.obj, reason);
+  // 一次点击对应一个待核实的请求。只有急停可以跨连接保留，每个可写连接最多成功发送一次。
+  function createStopDelivery(routes, {now=Date.now, setTimer=setTimeout, cancelTimer=clearTimeout}={}) {
+    const queue=create();
+    // 两个通道均逐个处理急停，固定的请求没有编号。按连接计数，旧回执不能撤销新点击的补发。
+    const outstanding=new WeakMap();
+    let request=null, timer=null;
+    function cancelRetry(){
+      if(timer!==null)cancelTimer(timer);
+      timer=null;
+    }
+    function retryAfter(ms,handler){
+      cancelRetry();
+      const active=request;
+      timer=setTimer(()=>{
+        timer=null;
+        if(request===active)handler();
+      },ms);
+    }
+    function flush(){
+      if(!request || !queue.size())return;
+      const active=request;
+      let failed=false;
+      queue.flush(message=>{
+        for(const socket of routes()){
+          if(socket?.readyState!==1 || active.sent.has(socket))continue;
+          const at=now();
+          try{socket.send(JSON.stringify(message));}
+          catch{failed=true;continue;}
+          active.sent.add(socket);
+          outstanding.set(socket,(outstanding.get(socket) || 0)+1);
+          active.last=socket;
+          active.sentAt??=at;
+          // 连接保持打开也可能没有应答。切换到尚未尝试的通道，不在两个通道间循环重发。
+          retryAfter(1200,()=>retry(socket));
           return true;
         }
-      }
-      return false;
+        return false;
+      });
+      if(failed && queue.size())retryAfter(250,flush);
     }
-
-    function enqueue(obj, onDrop) {
-      if (!obj || typeof obj !== "object" || shouldDrop(obj)) return false;
-      var at = now();
-      if (obj.t === "e") {
-        if (items.some(function (it) { return it.obj.t === "e"; })) return false;
-        var cancelled = items.splice(0, items.length);
-        cancelled.forEach(function (it) {
-          safeDrop(onDrop, it.obj, "急停优先，已取消");
-        });
-        items.push({ obj: obj, at: at });
-        return true;
-      }
-      if (isManualTarget(obj)) {
-        for (var i = items.length - 1; i >= 0; i -= 1) {
-          if (isManualTarget(items[i].obj)) {
-            var replaced = items.splice(i, 1)[0];
-            safeDrop(onDrop, replaced.obj, "已由新的手动目标替换");
-          }
-        }
-      }
-      items.push({ obj: obj, at: at });
-      if (items.length > maxItems) {
-        removeOldestNonEstop(onDrop, "排队过多，已丢弃最旧指令");
-      }
+    function retry(socket){
+      if(!socket || request?.last!==socket)return;
+      cancelRetry();
+      request.last=null;
+      queue.enqueue({t:"e"});
+      flush();
+    }
+    function send(session){
+      cancelRetry();
+      request={session,sent:new WeakSet(),last:null,sentAt:null};
+      queue.enqueue({t:"e"});
+      flush();
+      return request.sentAt!==null;
+    }
+    function reply(socket,ack){
+      const count=outstanding.get(socket);
+      if(!count || ack?.t!=="ack" || ack.op!=="e" || typeof ack.ok!=="boolean")return false;
+      outstanding.set(socket,count-1);
+      if(count>1 || request?.last!==socket)return false;
+      if(ack.ok)cancelRetry();
+      else retry(socket);
       return true;
     }
-
-    function sweep(onDrop) {
-      var t = now();
-      for (var i = items.length - 1; i >= 0; i -= 1) {
-        var it = items[i];
-        if (it.obj.t !== "e" && t - it.at > ttlMs) {
-          items.splice(i, 1);
-          safeDrop(onDrop, it.obj, "连接未恢复，已取消");
-        }
-      }
+    function observe(data,delay){
+      // 运动服务每次锁存都会更新会话。回执、旧会话持续上报与发送前积压的帧不能替代本次锁存。
+      const session=data?.connection?.session;
+      if(request?.sentAt==null || !session || session===request.session ||
+          data.safety!=="ESTOP_LATCHED" || !Number.isFinite(data.sample_time) ||
+          !(data.sample_time*1000>request.sentAt) || !Number.isFinite(delay) || delay<0 || delay>=1000)return;
+      cancelRetry();
+      request=null;
+      queue.confirmed();
     }
-
-    function flush(send, onDrop) {
-      if (!items.length) return true;
-      var ordered = [];
-      items.forEach(function (it) { if (it.obj.t === "e") ordered.push(it); });
-      items.forEach(function (it) { if (it.obj.t !== "e") ordered.push(it); });
-      items.length = 0;
-      var t = now();
-      for (var i = 0; i < ordered.length; i += 1) {
-        var it = ordered[i];
-        if (it.obj.t !== "e" && t - it.at > ttlMs) {
-          safeDrop(onDrop, it.obj, "连接未恢复，已取消");
-          continue;
-        }
-        var ok = false;
-        try {
-          ok = !!send(it.obj);
-        } catch (e) {
-          ok = false;
-        }
-        if (!ok) {
-          items.push(it);
-          for (var j = i + 1; j < ordered.length; j += 1) items.push(ordered[j]);
-          return false;
-        }
-      }
-      return true;
-    }
-
-    function size() {
-      return items.length;
-    }
-
-    function hasEstop() {
-      return items.some(function (it) { return it.obj.t === "e"; });
-    }
-
-    function snapshot() {
-      return items.map(function (it) { return { t: it.obj.t, at: it.at }; });
-    }
-
-    return {
-      enqueue: enqueue,
-      sweep: sweep,
-      flush: flush,
-      size: size,
-      hasEstop: hasEstop,
-      snapshot: snapshot
-    };
+    return {send,flush,closed:retry,reply,observe,pending:()=>request!==null};
   }
-
-  return { create: create, shouldDrop: shouldDrop, DEFAULTS: DEFAULTS };
+  return {create,shouldDrop,createStopDelivery};
 });

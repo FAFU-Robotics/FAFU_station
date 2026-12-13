@@ -1,64 +1,43 @@
-# Windows 私有运行时打包
+# Windows 私有运行时与单文件包
 
-给客户**一个 exe**：双击后解到本用户目录并打开控制窗口。运行时是私有 Python 3.10，只给本软件用。
+目标平台为 x64 Windows。外层 `FAFUArmStation.exe` 含启动器、ZIP 和 48 字节页脚（载荷 SHA-256、长度、魔数 `FAFUEXE1`）。安装目标为 `%LOCALAPPDATA%\FAFUArmStation`。内层同名文件负责启动私有 Python，需要与整个目录一起使用。
 
-**不会：** 安装系统 Python、写 PATH、`setx`、改注册表、往客户的 pip 用户目录装包。  
-**客户不必：** 解压 zip、打开文件夹、寻找 `.bat`。
+## 从源码构建
 
-## 在开发机上打包
+在 `robot_station` 目录运行。使用匹配的 `fafu_arm_sdk` 子模块、CPython 3.10 x64 原生扩展和 Windows .NET Framework 编译器。首次下载嵌入式 Python、get-pip 和依赖需要网络或预置缓存。显式设置 `FAFU_ARM_SDK` 时必须指向完整 SDK 根目录。先按 [SDK 说明](../../../fafu_arm_sdk/README.md) 重建并核对扩展。
 
-1. 建议本机已能访问互联网（下载 embeddable Python 与 get-pip）。
-2. 将官方 `fafu_arm_sdk` 放到仓库旁、`vendor\fafu_arm_sdk`，或设置 `FAFU_ARM_SDK`。没有 SDK 时**不会**生成发给客户的单个 exe。
-3. 默认**不**打 pinocchio。重力走站控 `G(q)` + SDK `apply_compensation_torque`。若打包机有 conda-forge pinocchio，可加 `-WithPinocchio`。
-4. 双击 `build_portable.bat`，或：
-
-```bat
-powershell -ExecutionPolicy Bypass -File packaging\windows\build_portable.ps1
+```powershell
+$dest = Join-Path $PWD ("dist\local-" + [guid]::NewGuid().ToString("N") + "\FAFUArmStation")
+.\packaging\windows\build_portable.ps1 -OutDir $dest
+if (-not $?) { throw "构建失败" }
+$outer = Join-Path (Split-Path $dest) "FAFUArmStation.exe"
+.\packaging\windows\verify_portable.ps1 -SourceDir $dest -Exe $outer
 ```
 
-只打便携目录、不打单个 exe：加 `-SkipSingleExe`。已有目录时只打单个 exe：
+- 默认输出到 `dist\FAFUArmStation`。使用独立空目录，父目录只放本次构建的安装包和清单。`-Force` 将识别到且没有根级录制目录的旧构建改名留存。若已有外层安装包，只有它与同目录清单一致时才会一起备份到 `package-previous-*`。安装目录和工作资料目录不能作为构建输出。
+- `-SkipSingleExe` 只构建便携目录。`-SkipSdk` 用于仿真目录，缺 SDK 时不生成真机单文件包。若指定的 SDK 缺文件、扩展版本不匹配或 `robot.cfg` 无效，排除问题后重新构建。
+- 默认使用站控动力学和 SDK 力矩接口。可用 `-WithPinocchio` 打入匹配 Python 3.10 的 conda-forge 环境。模型、工具、限位和数值检查同样适用，验收时需记录实际后端。
 
-```bat
-powershell -ExecutionPolicy Bypass -File packaging\windows\pack_single_exe.ps1
-```
-
-| 路径 | 作用 |
+| 相对输出位置 | 内容和核对事项 |
 |---|---|
-| **`dist\FAFUArmStation.exe`** | **发给客户的唯一文件** |
-| `dist\BUILD_MANIFEST.json` | 打包脚本写出的版本/SHA（`exe_sha256` 与 zip 的 `payload_sha256` 必须不同） |
-| `dist\FAFUArmStation\` | 构建中间物（U 盘/调试可就地运行） |
-| 目录内薄 `FAFUArmStation.exe` | 就地启动器；也是解压后用户目录里的日常启动器 |
-| `runtime\python310\` | 私有 CPython 3.10 + 本软件依赖 |
-| `app\` | 站控源码（更新时覆盖用户目录里的这一份） |
-| `app\README.md` | 客户使用说明（源文件 `docs/客户使用说明.md`） |
-| `app\urdf\` | 重力补偿 URDF |
-| `app\vendor\fafu_arm_sdk\` | 私有 SDK |
-| `Install.bat` / `Uninstall.bat` | 从已解压目录拷到用户目录 / 卸载 |
+| `FAFUArmStation.exe`（目录外） | 候选安装包，校验整文件和内嵌 ZIP |
+| `BUILD_MANIFEST.json` | 整包、载荷和资源清单的独立 SHA-256，连同构建日志保留 |
+| `FAFUArmStation\runtime\python310` | 私有解释器和依赖，启动时只改变进程环境 |
+| `FAFUArmStation\app` | 站控、[用户说明](../../docs/客户使用说明.md)、随包模型、资源清单 `BUILD_ASSETS.json` |
+| `app\vendor\fafu_arm_sdk` | 包内 SDK，核对实际载入的模块、配置路径和哈希 |
+| `Install.bat`、`Uninstall.bat` | 便携目录安装与本用户卸载，使用同一套文件检查 |
 
-单个 exe 的格式：`SingleFileLauncher` 外壳 + zip 载荷 + 48 字节页脚（SHA-256、长度、魔数 `FAFUEXE1`）。第一次双击解压到 `%LOCALAPPDATA%\FAFUArmStation`，以后校验戳相同则直接启动。新版本先检查后台进程及文件占用，再备份并替换程序文件；失败时恢复旧文件。`recordings\` 及其中的程序、路点和轨迹历史不参与替换。
+单文件打包结束会调用 [verify_portable.ps1](verify_portable.ps1)。同时提供便携目录和单文件时，它会在受限 PATH 下运行私有 Python，加载包内 SDK 并核对接口版本、源码与配置摘要，逐文件读取 ZIP 并与整个目录对照，包括启动器和私有运行时。只提供单文件和清单时只能检查外层哈希、载荷及页脚。封装使用独立的临时目录，检查通过后才放入输出位置。若移动旧文件或新文件失败，脚本尝试恢复原先的一对文件。另按 [验收单](ACCEPTANCE.md) 核实干净系统、窗口和升级。文件哈希用来发现变更，发布者身份应单独核实。
 
-薄启动器启动前检测 WebView2、VC++ 运行库、串口；缺项会弹窗说明。
+## 使用、升级和卸载
 
-打包后会自动跑 [`verify_portable.ps1`](verify_portable.ps1)：检查页脚、SDK、清单哈希，并用**捆绑** Python 在剥离 PATH 后 import 依赖。这是开发机构建校验，**不能**代替干净 Windows 手测。
+1. 外层文件首次运行会解包并创建桌面快捷方式。内层启动器预检 WebView2、VC++ 运行库和串口。驱动和系统运行库按目标机环境核实。无需把私有 Python 写进系统 PATH。
+2. 在「总览与连接」明确选择本机仿真或指定串口。连接、逐轴使能、夹爪授权和启动运动分别确认。硬件验收另行安排。
+3. 更新前备份用户数据，结束作业和录制，确认设备状态并断开。关窗后服务可能仍在运行。可从安装目录执行以下空闲退出请求，若被拒绝先查明原因。
 
-手测清单：[`ACCEPTANCE.md`](ACCEPTANCE.md)
+```powershell
+.\runtime\python310\python.exe .\app\run_station.py --stop-idle
+```
 
-## 交给客户
-
-只发送 **`dist\FAFUArmStation.exe`**。客户：
-
-1. 插上机械臂 USB
-2. 双击该 exe
-
-第一次会看到「正在安装…」，随后打开控制页，并在桌面建立快捷方式。在「总览与连接」选择串口并点击「连接」，检查反馈后再点击「使能」。连接不会自动使能。操作说明在安装后的 `app\README.md`。
-
-更新：确认机械臂停止并可靠支撑后，关闭旧版窗口及后台站控服务，再双击新 exe。关闭窗口会保留机械臂后台服务；如果仍有占用，安装程序会列出相关 PID，安装文件保持原样，也不会自动结束机械臂进程。解除占用后重试即可；v1.7.0 更新中断造成的程序文件缺失也可用新安装包恢复。
-
-卸载：运行用户目录里的 `Uninstall.bat`，或删除 `%LOCALAPPDATA%\FAFUArmStation` 和桌面快捷方式。
-
-## 隔离边界
-
-- **关在安装目录里：** Python 3.10、websockets / PyYAML / pywebview / numpy / pyrealsense2、站控代码、SDK
-- **无法隔离：** USB 串口驱动、已安装的 Edge/WebView2、（若 `.pyd` 需要且未私有携带）VC++ 运行库
-
-不要把 `runtime\python310` 加到客户的系统 PATH。启动器已经在进程内临时前置该目录。
+4. 确认服务已退出后运行新外层文件。安装器检查进程、占用、目录链接与程序目录中混入的旧用户资料。替换失败时尝试回滚。若提示恢复失败，保留列出的 `FAFUArmStation-previous-…` 路径及 `%TEMP%\fafu-station-setup.log` 再排查。
+5. 卸载使用安装目录内 `Uninstall.bat`，确认后仅移除受管理的程序项及指向它的桌面快捷方式。保留 `recordings` 中的作业、轨迹、路点和设置。整目录删除会丢失这些资料。

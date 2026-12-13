@@ -17,6 +17,18 @@ from robot_station.web import server
 
 
 class TelemetryBackpressureTests(unittest.IsolatedAsyncioTestCase):
+    async def test_silent_streams_and_idle_video_exit_when_client_leaves(self):
+        closed = asyncio.Event()
+        socket = SimpleNamespace(wait_closed=closed.wait)
+        station = SimpleNamespace(camera=SimpleNamespace(stream_ids=lambda: []),
+                                  wait_snap=lambda seq, *_: (time.sleep(.02) or seq, {}))
+        tasks = [asyncio.create_task(server._until_closed(socket, stream(socket, station, StationConfig())))
+                 for stream in (server._video, server._telem)]
+        await asyncio.sleep(.05)
+        self.assertTrue(all(not task.done() for task in tasks))
+        closed.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), .5)
+
     async def test_latest_pose_does_not_discard_an_unsent_full_status(self):
         frames = queue.Queue()
         consumed = {2: threading.Event(), 3: threading.Event()}
@@ -82,6 +94,46 @@ class TelemetryBackpressureTests(unittest.IsolatedAsyncioTestCase):
             with contextlib.suppress(asyncio.CancelledError):
                 await task
             fake_time.stop()
+
+    async def test_split_service_delivers_final_status_even_if_pose_arrived_first(self):
+        frames = queue.Queue()
+        class Station:
+            def wait_snap(self, last_seq, *_args):
+                try:
+                    return frames.get(timeout=.01)
+                except queue.Empty:
+                    return last_seq, {}
+
+            @staticmethod
+            def _decorate(data):
+                return data
+
+        class Socket:
+            def __init__(self):
+                self.sent = []
+                self.done = asyncio.Event()
+
+            async def send(self, payload):
+                if isinstance(payload, str):
+                    self.sent.append(json.loads(payload)["d"]["hud_seq"])
+                else:
+                    self.done.set()
+
+        frames.put((1, {"seq": 11, "hud_seq": 10, "arm": {}}))
+        socket = Socket()
+        clock = SimpleNamespace(monotonic=lambda: 1.)
+        with patch.object(server, "time", clock):
+            task = asyncio.create_task(_telem(socket, Station(), StationConfig()))
+            try:
+                await asyncio.wait_for(socket.done.wait(), 1)
+                socket.done.clear()
+                frames.put((2, {"seq": 11, "hud_seq": 11, "arm": {}, "program":{"status":"error"}}))
+                await asyncio.wait_for(socket.done.wait(), 1)
+                self.assertEqual(socket.sent, [10, 11])
+            finally:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
     async def test_joint_follow_still_receives_orientation_and_measured_feedback(self):
         class Station:

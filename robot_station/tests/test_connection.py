@@ -27,6 +27,7 @@ class ConnectionTests(unittest.TestCase):
 
     def core(self,kind="sim",**kwargs):
         core=MotionCore(StationConfig(arm=kind,open_browser=False,control_hz=50,**kwargs))
+        core.add_client("operator")
         self.cores.append(core)
         return core
 
@@ -163,7 +164,7 @@ class ConnectionTests(unittest.TestCase):
 
     def test_failed_enable_is_not_success_just_because_motors_are_online(self):
         core=self.core();core.start()
-        core.arm._ensure_enabled=Mock(return_value="使能失败：模拟驱动拒绝使能")
+        core.arm._request_enable=Mock(return_value="使能失败：模拟驱动拒绝使能")
         result=self.command(core,t="power",on=True)
         self.assertFalse(result["ok"])
         self.assertTrue(core.snapshot()["connection"]["enable_required"])
@@ -192,22 +193,6 @@ class ConnectionTests(unittest.TestCase):
         for method in ("enable","disable","servo_start","servo_j"):
             self.assertNotIn(method,robot.calls)
 
-    def test_preserve_close_only_stops_polling_and_closes_transport(self):
-        from robot_station.adapters.fafu_arm import import_fafu_sdk
-        _motor,controller=import_fafu_sdk()
-        robot=controller.__new__(controller)
-        robot._servo_active=False
-        robot._ht=Mock()
-        robot._ht.is_polling.return_value=True
-        robot._ht.is_async_rx.return_value=True
-        robot._set_state=Mock()
-        robot.close_connection(joint_release="preserve")
-        robot._ht.stop_state_polling.assert_called_once()
-        robot._ht.disable_async_rx.assert_called_once()
-        robot._ht.close.assert_called_once()
-        for method in ("stop","brake","set_motor_mode"):
-            getattr(robot._ht,method).assert_not_called()
-
     def test_unplug_invalidates_commands_without_switching_backend(self):
         core=self.core();core.start()
         old=core.snapshot()["connection"]["session"]
@@ -219,6 +204,43 @@ class ConnectionTests(unittest.TestCase):
         self.assertEqual(core.snapshot()["connection"]["status"],"error")
         self.assertNotEqual(core.snapshot()["connection"]["session"],old)
         self.assertFalse(core.program.active)
+
+    def test_grip_ack_identifies_only_the_requested_motion(self):
+        core = self.core()
+        core.start()
+        self.assertTrue(self.command(core, t="power", on=True)["ok"])
+        previous = 0
+        for request, fields in (("user-a", {"open": False}), ("user-b", {"deg": 42.})):
+            reply = self.command(core, t="grip", request_id=request, **fields)
+            self.assertTrue(reply["ok"], reply)
+            self.assertEqual(reply["request_id"], request)
+            self.assertEqual(reply.get("grip_id"), core.arm.poll().gripper_action["id"])
+            self.assertGreater(reply["grip_id"], previous)
+            previous = reply["grip_id"]
+        for fields in ({"effort": 130}, {"deg": 1e6}):
+            reply = self.command(core, t="grip", **fields)
+            self.assertNotIn("grip_id", reply)
+            self.assertEqual(core.arm.poll().gripper_action["id"], previous)
+
+    def test_record_start_blocks_reentrant_direct_and_network_commands(self):
+        core = self.core()
+        core.start()
+        self.assertTrue(self.command(core, t="power", on=True)["ok"])
+        results = []
+
+        def preparing(*args, **kwargs):
+            results.append(core.on_gripper("operator", False))
+            results.append(self.command(core, t="grip", open=False).get("error"))
+            results.append(self.command(core, t="rec_stop").get("error"))
+            return "测试结束"
+
+        with patch.object(core.arm, "record_start", side_effect=preparing):
+            reply = self.command(core, t="rec_start", teach="soft")
+        self.assertIn("测试结束", reply.get("error", ""))
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all("录制正在启动" in (text or "") for text in results), results)
+        self.assertFalse(core.arm.poll().gripper_action)
+        self.assertTrue(self.command(core, t="grip", open=False)["ok"])
 
     def test_usb_enumeration_never_connects(self):
         core=self.core(arm_watch=True)

@@ -8,22 +8,35 @@
   const metric = (label, value, detail, tone = "") => `<div class="metric"><div class="k">${escape(label)}</div><div class="v ${tone}">${escape(value)}</div><div class="s">${escape(detail)}</div></div>`;
   const row = (label, value) => `<dt>${escape(label)}</dt><dd>${value}</dd>`;
   const status = (ok, text) => `<span class="${ok ? "tone-ok" : "tone-warn"}">${escape(text)}</span>`;
-  const states = {idle:"未运行", running:"运行中", paused:"已暂停", completed:"已完成", stopped:"已停止", error:"执行失败"};
+  const states=window.StationControl.phases;
+
+  // 执行统计只取运动进程的完整快照。断流后不要沿用旧值或把缺省字段显示成零。
+  function timingRows(control, fresh) {
+    if (!fresh || !control) return row("控制拍", fresh ? "暂无统计" : "等待最新状态");
+    const count = n => Number.isSafeInteger(n) && n >= 0 ? n+" 次" : "未知";
+    const ms = n => Number.isFinite(n) && n >= 0 ? n.toFixed(2)+" ms" : "未知";
+    const hz = Number.isFinite(control.target_hz) && control.target_hz > 0 ? control.target_hz+" Hz" : "未知";
+    return row("控制拍", "目标 "+hz+" · 已执行 "+count(control.ticks)+" · 跳过 "+count(control.skipped)+
+        "（其中锁冲突 "+count(control.lock_misses)+"）") +
+      row("执行间隔", "最近 "+ms(control.interval_ms)+" · 最长 "+ms(control.max_interval_ms)) +
+      row("间隔 ≥ 2 个周期", count(control.late_intervals));
+  }
 
   function paint() {
     if (ui.page() !== "home") return;
     const d = snapshot || {}, a = d.arm || {}, p = d.program || {};
-    const {connected,fresh,online,kind}=ui.deviceState(), enabled = online && a.enabled;
+    const state=ui.deviceState();
+    const {connected,fresh,online,kind,enabled}=state;
     const simulated = kind === "simulation";
     const estop = d.safety === "ESTOP_LATCHED";
-    const motors = a.motors || [], good = motors.filter(m => m.online && m.ok !== false && !m.fault).length;
-    const task = ["running", "paused", "error"].includes(p.status) ? (states[p.status] || p.status)
-      : a.recording ? "录制中" : a.replay_active ? "回放中" : a.moving ? "手动运动" : "空闲";
+    const motors = a.motors || [], good = motors.filter(m => window.StationControl.available(m,state.hudAge) && m.ok===true && m.fault===0).length;
+    const task = (state.busy || p.status==="error") ? (states[p.status] || p.status)
+      : a.recording ? "录制中" : a.replay_active ? "回放中" : !state.knownAxes || typeof a.moving!=="boolean" ? "运动未知" : a.moving ? "手动运动" : "空闲";
     const latency = d.rtt_ms == null ? "等待测量" : Number(d.rtt_ms).toFixed(1) + " ms";
     $("homeMetrics").innerHTML =
       metric("设备连接", online ? "已连接" : fresh ? "未连接" : "状态未知", online ? (simulated ? "本机仿真" : a.serial_port || "串口机械臂") : fresh ? "在下方选择目标并连接" : "等待最新状态", online ? "tone-ok" : "tone-warn") +
-      metric("电机与使能", online ? (enabled ? "已使能" : "未使能") : "—", online ? (enabled && d.connection?.enable_required ? "等待确认使能，再接管当前姿态" : motors.length ? `${good}/${motors.length} 轴在线正常` : simulated ? "仿真后端" : "等待电机反馈") : "连接后读取各轴反馈", enabled ? "tone-ok" : "tone-warn") +
-      metric("急停状态", fresh ? (estop ? "已锁存" : "未触发") : "—", fresh ? (d.safety_reason || (estop ? "需解除急停" : "运动前仍需确认连接与使能")) : "等待安全状态", estop ? "tone-bad" : "") +
+      metric("电机与使能", online ? state.powerText : "—", online ? (state.motorEnabled && d.connection?.enable_required ? "等待确认使能，再接管当前姿态" : motors.length ? `${good}/${motors.length} 轴在线正常` : simulated ? "仿真后端" : "等待电机反馈") : "连接后读取各轴反馈", enabled ? "tone-ok" : "tone-warn") +
+      metric("急停状态", fresh && state.safetyKnown ? (estop ? "已锁存" : "未触发") : "—", fresh && state.safetyKnown ? (d.safety_reason || (estop ? "需解除急停" : "运动前仍需确认连接与使能")) : "等待安全状态", estop ? "tone-bad" : "") +
       metric("当前任务", fresh ? task : "—", fresh ? (p.name || a.traj_file || (enabled ? a.ctrl_mode || "Position" : "等待使能")) : "等待任务状态", p.status === "error" ? "tone-bad" : "") +
       metric("通信", fresh ? latency : connected ? "状态超时" : "已断开", fresh ? "设备状态实时更新" : "设备状态暂未更新", fresh ? "" : "tone-warn");
 
@@ -33,11 +46,17 @@
       if (online && simulated) notes.push("当前为仿真设备，操作只作用于模拟机械臂。");
       if (!online) notes.push(d.connection?.status === "error" ? d.connection.error || a.link_err || "连接失败，请检查所选设备。" : "设备未连接，请在左侧选择串口机械臂或本机仿真后连接。");
       else if (a.link_err) notes.push(a.link_err);
-      if (estop) notes.push("急停已锁存；确认现场状态后再解除。");
+      if (state.locked) notes.push(window.StationControl.stopMessage(state,a));
+      if (state.role==="observer") notes.push("当前为观察窗口，其他窗口持有控制权。");
+      if (a.writer_error) notes.push(a.writer_error);
+      if (a.interruption?.status==="unknown") notes.push(a.interruption.reason || "停止未确认");
+      if (d.control?.trace_error || d.control?.trace_dropped)
+        notes.push("诊断记录有缺失，已丢弃 "+(d.control?.trace_dropped || 0)+" 条。"+(d.control?.trace_error || ""));
       if (online && motors.length && good < motors.length) notes.push(`${motors.length - good} 个轴离线或有故障，详情见电机状态。`);
-      if (online && !a.enabled) notes.push("设备未使能，检查各轴后按需使能。");
+      if (online && !state.knownAxes) notes.push("六轴反馈不完整或已过期，等待重新确认。");
+      if (online && state.knownAxes && !a.enabled && !estop) notes.push("设备未使能，检查各轴后按需使能。");
       if (p.error) notes.push("程序：" + p.error);
-      else if (["running", "paused"].includes(p.status)) notes.push(`程序${states[p.status]}，手动运动接口由程序占用。`);
+      else if (state.busy) notes.push(`程序${states[p.status]}，手动运动接口由程序占用。`);
       if (!notes.length) notes.push("连接与电机状态正常，可进入手动控制或选择作业功能。");
     }
     $("homeNotices").innerHTML = notes.map(note => `<li>${escape(note)}</li>`).join("");
@@ -45,6 +64,7 @@
       online && a.serial_port ? "机械臂当前连接：" + a.serial_port : "选择下方已识别的串口，或在左侧手动输入端口；也可选择本机仿真。";
     let checks = row("网页服务", status(true, "已响应") + escape(location.origin));
     checks += row("控制通道", status(fresh, fresh ? "在线" : connected ? "等待最新状态" : "已断开"));
+    checks += timingRows(d.control, fresh);
     if (diagnostics) {
       const motion = diagnostics.motion;
       checks += row("运动进程", status(motion.connected && fresh, !fresh ? "状态未更新" : motion.mode === "in_process" ? "同进程服务" : motion.connected ? "已连接" : "未连接") +
@@ -52,7 +72,9 @@
       checks += row("SDK", status(diagnostics.serial.sdk_loaded, diagnostics.serial.sdk_loaded ? "已加载" : "未就绪"));
       const serialPort = a.serial_port || diagnostics.serial.active_port;
       checks += row("设备串口", escape(!online ? "未连接设备" : simulated ? "本机仿真，无需串口" : serialPort || "设备未报告端口"));
-      checks += row("串口访问", status(!!diagnostics.permissions?.serial, diagnostics.permissions?.serial ? "已开放" : "此进程未开放，需通过「启动真机」启动站控"));
+      const serial=fresh?d.permissions?.serial:null;
+      checks += row("串口访问", status(serial===true, serial===true ? "已开放" :
+        serial===false ? "运动进程未开放，需通过「启动真机」启动站控" : "权限未知"));
     }
     if (checkError) checks += row("检查结果", status(false, checkError));
     $("connectionChecksList").innerHTML = checks;
@@ -96,6 +118,7 @@
   window.addEventListener("station:snapshot", ev => {
     snapshot = ev.detail; paint();
   });
+  window.addEventListener("station:feedback-age",paint);
   setInterval(paint, 1000);
   enterHome();
 })();

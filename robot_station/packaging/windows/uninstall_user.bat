@@ -1,25 +1,22 @@
 @echo off
-setlocal EnableExtensions
-set "DEST=%LOCALAPPDATA%\FAFUArmStation"
-set "LNK=%USERPROFILE%\Desktop\FAFUArmStation.lnk"
-
-echo Uninstall private runtime:
-echo   %DEST%
-echo Shortcut:
-echo   %LNK%
-echo.
-echo This does not change system PATH or other Python installs.
-echo Close FAFUArmStation before continuing.
-pause
-
-cd /d "%TEMP%"
-if exist "%LNK%" del /f /q "%LNK%" >nul 2>&1
-if exist "%DEST%" rmdir /s /q "%DEST%"
-if exist "%DEST%" (
-  echo Could not delete %DEST% - close the app and retry.
+setlocal EnableExtensions DisableDelayedExpansion
+set "SOURCE=%~dp0."
+echo Remove only the station private runtime in "%LOCALAPPDATA%\FAFUArmStation".
+echo The recordings folder with trajectories, programs and model settings is kept.
+echo Close the station AND its background service first.
+choice /C YN /N /M "Uninstall FAFUArmStation? [Y/N] "
+if not "%ERRORLEVEL%"=="1" exit /b 0
+cd /d "%TEMP%" || exit /b 1
+REM Read the assembly into memory so the installed launcher is not locked.
+REM Parse the whole block before removing the installed copy of this script.
+(
+  "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "$ErrorActionPreference='Stop'; [void][Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $env:SOURCE 'FAFUArmStation.exe'))); $root=[SingleFileLauncher]::Maintain('uninstall',$env:SOURCE); $w=New-Object -ComObject WScript.Shell; $lnk=Join-Path $w.SpecialFolders.Item('Desktop') 'FAFUArmStation.lnk'; if ((Test-Path -LiteralPath $lnk -PathType Leaf) -and $w.CreateShortcut($lnk).TargetPath -eq (Join-Path $root 'FAFUArmStation.exe')) { Remove-Item -LiteralPath $lnk }"
+  if errorlevel 1 (
+    echo Could not finish uninstalling. Check the message above.
+    pause
+    exit /b 1
+  )
+  echo Uninstalled. Your recordings and other personal data were kept.
   pause
-  exit /b 1
+  exit /b 0
 )
-echo Removed.
-pause
-exit /b 0

@@ -7,27 +7,50 @@
   const state = {files:[], file:"", data:null, ops:[], redo:[], savedOps:[], savedRedo:[], arm:{}, program:{}, working:false,
     playing:false, previewSelection:false, selection:{start:0,end:0}, time:0, previous:0, raf:0, generation:0, loaded:false, initialized:false};
   const pending = new Map();
+  const Control=window.StationControl, device=()=>window.StationUI.deviceState();
+  const labels={none:"仅关节",legacy_none:"旧轨迹，仅关节",flat:"夹爪恒定，不发送夹爪动作",motion:"含夹爪动作",ambiguous:"夹爪通道含义不明"};
+  let sessionVersion=0, pendingSavedFile="";
+  function resolved() {
+    return state.data && ["none","legacy_none","flat","motion"].includes(state.data.channel) &&
+      /^[a-f0-9]{64}$/.test(state.data.file_sha256);
+  }
   const PREVIEW_FRAME_MS = 1000 / 30;
-  const EDITOR_VERSION = 3;
+  const EDITOR_VERSION = 4;
   const UPDATE_EDITOR = "运动服务仍为旧版，请重启站控加载新版轨迹编辑服务，再刷新页面。";
   let serial = 0, libraryAt = 0, refreshGeneration = 0, libraryMarkup = "", historyMarkup = "";
   let numericSelectionBefore=null,keySelectionBefore=null;
-  let endpointHold=null;
+  let endpointHold=null, paintedControls="";
   const dirty = () => JSON.stringify(state.ops) !== JSON.stringify(state.savedOps);
   const motionOps = ops => ops.filter(op=>op.type!=="select");
   const dataDirty = () => JSON.stringify(motionOps(state.ops))!==JSON.stringify(motionOps(state.savedOps));
-  const editorReady = () => Number(state.data?.editor_version)>=EDITOR_VERSION;
+  const editorReady = () => Number(state.data?.editor_version)>=EDITOR_VERSION && resolved();
   function requireEditor(data=state.data) {
     if(Number(data?.editor_version)<EDITOR_VERSION||!Number.isFinite(Number(data?.editor_version)))throw new Error(UPDATE_EDITOR);
   }
-  const taskActive = () => state.arm.recording || state.arm.replay_active || ["running","paused"].includes(state.program.status);
+  const taskActive = () => state.arm.recording || state.arm.rec_closing || state.arm.replay_active || Control.active(state.program);
   const locked = () => state.working || taskActive() || !!endpointHold;
-  function endpointPose() {
-    const end=state.data?.frames?.at(-1),q=state.arm.feedback_deg||state.arm.q_deg;
-    if(!end||!q?.length)return {known:false,reached:false,ready:false};
+  function endpointPose(d=device()) {
+    const end=state.data?.frames?.at(-1),q=Control.measured(state.arm);
+    if(!end || !resolved() || !q || !d.knownAxes || typeof state.arm.moving!=="boolean")return {known:false,reached:false,ready:false};
     const joint=Math.max(...end.pos.map((value,i)=>Math.abs(value*180/Math.PI-q[i])));
-    const grip=end.gpos==null?0:state.arm.gripper_deg==null?Infinity:Math.abs(end.gpos*180/Math.PI-state.arm.gripper_deg);
-    return {known:true,reached:joint<=0.25,ready:joint<=3&&grip<=3,joint,grip};
+    const withGrip=state.data.channel==="motion";
+    const grip=withGrip && d.gripReady && Number.isFinite(end.gpos) && Number.isFinite(state.arm.gripper_deg)
+      ? Math.abs(end.gpos*180/Math.PI-state.arm.gripper_deg) : null;
+    const reached=joint<=0.25 && state.arm.moving===false;
+    const ready=reached && (!withGrip || (grip!==null && state.arm.gripper_moving===false && grip<=1.5));
+    return {known:true,reached,ready,joint,grip};
+  }
+  function manualReady(d) {
+    return d.manual && (!state.arm.ctrl_mode || state.arm.ctrl_mode==="Position");
+  }
+  function canUseFile(d) {
+    return editorReady() && !dataDirty() && !taskActive() && !endpointHold &&
+      d.control && !d.locked && d.knownAxes && d.positionsFresh && manualReady(d) &&
+      (state.data.channel!=="motion" || d.gripReady);
+  }
+  function canStartEndpoint(pose,d) {
+    return editorReady() && !dataDirty() && !state.working && !taskActive() &&
+      state.data?.endpoint_hold===true && manualReady(d) && pose.known && !pose.reached;
   }
   const duration = () => state.data?.duration || 0;
   const visible = () => $("page-trajectories").classList.contains("on");
@@ -91,6 +114,11 @@
   };
   function request(action, data = {}) {
     return new Promise((resolve, reject) => {
+      if(data.file && data.file===state.file && state.data?.file_sha256 &&
+          (["traj_record","traj_endpoint","traj_execute","traj_migrate","traj_rename","traj_delete"].includes(action) ||
+           (action==="traj_process" && data.operations))) {
+        data={...data,source_sha256:state.data.file_sha256};
+      }
       const request_id = "traj-" + (++serial);
       const timer = setTimeout(() => {pending.delete(request_id); reject(new Error("轨迹请求超时，请检查站控连接"));}, 15000);
       pending.set(request_id, {resolve,reject,timer});
@@ -106,8 +134,13 @@
   });
   const handle = fn => async event => {
     if (state.working) return;
-    state.working = true; paint();
-    try { await fn(event); } catch (error) {notice(error.message || String(error), false);}
+    state.working = true;
+    try {
+      // 先检查本次事件和发起请求。重绘列表及历史不能占用点击到复核之间的反馈有效期。
+      const operation=fn(event);
+      paint();
+      await operation;
+    } catch (error) {notice(error.message || String(error), false);}
     finally {state.working = false;paint();}
   };
   async function discard() {
@@ -140,8 +173,8 @@
     if (window.StationUI.connected()) state.initialized = true;
     paint();
   }
-  async function select(file, confirm = true) {
-    if (file === state.file && state.data) return;
+  async function select(file, confirm = true, reload = false) {
+    if (file === state.file && state.data && !reload) return;
     if (confirm && !await discard()) return;
     pause();
     const generation = ++state.generation;
@@ -153,17 +186,21 @@
     $("trajLibraryName").value = stem(file);
     $("trajSaveName").value = stem(file) + "_编辑";
     setData(data); notice(data.history_warning || "已载入轨迹，可在 3D 中预览或编辑。", !data.history_warning);
-    if(!editorReady())notice(UPDATE_EDITOR,false);
+    if(!editorReady() && data.channel!=="ambiguous")notice(UPDATE_EDITOR,false);
   }
   let viewer = null;
+  function paintRecording(){
+    const q=Control.measured(state.arm);
+    if(viewer)viewer.setPose(device().positionsFresh?q:null,device().gripAngleFresh?state.arm.gripper_deg:null);
+  }
   function initViewer() {
     if (!visible() || viewer || !window.Arm3D?.create) return;
     viewer = window.Arm3D.create("traj3dHost", "traj3dOverlay");
-    viewer.setActive(true);
+    viewer.setActive(true);viewer.setModel(state.arm);
     if (state.data) viewer.setPath(state.data.frames);
     // Data and recording feedback can arrive before the workspace is shown.
     if (state.arm.gripper_limits?.length===2) viewer.setGripRange(...state.arm.gripper_limits);
-    if (state.arm.recording) viewer.setPose(state.arm.q_deg,state.arm.gripper_deg,state.arm.gripper_open);
+    if (state.arm.recording) paintRecording();
     else seek(state.time);
   }
   function setData(data) {
@@ -175,6 +212,12 @@
     $("trajScrub").max = String(duration());$("trajScrub").value = "0";
     if (viewer) viewer.setPath(data.frames);
     seek(0);paint();
+  }
+  async function openSavedRecording(){
+    const name=pendingSavedFile;
+    if(!name)return;
+    pendingSavedFile="";
+    await refresh(name);
   }
   function showRecording(name) {
     pause(); state.file=name;state.data=null;state.ops=[];state.redo=[];state.savedOps=[];
@@ -194,6 +237,7 @@
     $("trajClock").textContent = state.time.toFixed(2) + " / " + duration().toFixed(2) + " s";
     $("trajTimelinePlayhead").style.left=(duration()?state.time/duration()*100:0)+"%";
     const pose=sample(state.time);
+    if (viewer && !pose && !state.arm.recording) viewer.setPose(null,null);
     if (viewer && pose) viewer.setPose(pose.pos.map(q=>q*180/Math.PI),pose.gpos==null?null:pose.gpos*180/Math.PI);
     chart();
   }
@@ -290,11 +334,31 @@
     requireEditor();
     const data=await request("traj_process",{file:state.file,operations:ops});
     requireEditor(data);
-    state.ops=ops;state.redo=redo;setData(data);notice("草稿已更新，先预览，再保存。");
+    // 服务器会给 merge 补上它实际看到的文件摘要，后续步骤必须沿用同一份预览。
+    state.ops=data.operations;state.redo=redo;setData(data);notice("草稿已更新，先预览，再保存。");
+  }
+  // 文件列表允许限频刷新。操作权限、末点和模式一旦变化必须跟随本次快照。
+  function controlState(d,endpoint) {
+    const a=state.arm;
+    return [d.manual,d.control,d.locked,d.gripReady,a.ctrl_mode,a.has_gripper,a.rec_closing,
+      a.recording,a.replay_active,a.rec_error,state.program.status,endpoint.known,endpoint.reached,
+      endpoint.ready,!!endpointHold,endpointHold?.started].join("|");
+  }
+  function canRecord(d,needsGrip) {
+    return !endpointHold && !taskActive() && d.control && d.manual && (!needsGrip || d.gripReady);
   }
   function paint() {
     const has=!!state.data,busy=locked(),arm=state.arm,recording=!!arm.recording;
-    $("trajActivity").textContent=recording?"● 录制中":arm.replay_active?"执行中":state.working?"处理中…":state.playing?"3D 预览中":"就绪";
+    const d=device(), unsafe=!manualReady(d),endpoint=endpointPose(d);
+    paintedControls=controlState(d,endpoint);
+    const migrate=state.data?.channel==="ambiguous";
+    const executing=arm.replay_active||Control.active(state.program);
+    const ready=!state.working&&canUseFile(d);
+    $("btnTrajMigrate").hidden=!migrate;
+    $("btnTrajMigrate").disabled=!migrate||busy;
+    $("trajChannel").textContent=has?labels[state.data.channel]||"通道未知，不能执行":"";
+    $("trajChannel").classList.toggle("tone-warn",!!migrate);
+    $("trajActivity").textContent=arm.rec_closing?"正在保存":recording?"● 录制中":arm.replay_active?"执行中":state.working?"处理中…":state.playing?"3D 预览中":"就绪";
     $("trajActivity").classList.toggle("recording",recording);
     $("trajSelectedTitle").textContent=recording?stem(arm.traj_file)+" · 正在录制":has?stem(state.file)+(dataDirty()?" · 编辑草稿":dirty()?" · 选区历史":""):"选择轨迹，开始预览";
     $("trajMeta").textContent=recording?"显示当前机械臂姿态 · "+Number(arm.rec_s||0).toFixed(1)+" s · "+(arm.rec_frames||0)+" 帧":has?duration().toFixed(2)+" s · "+state.data.count+" 帧 · 峰值 "+state.data.max_speed_deg_s.toFixed(1)+"°/s"+(state.data.preview_stride>1?" · 预览已抽样，保存保留全部帧":""):"3D 预览仅在屏幕中播放";
@@ -309,25 +373,39 @@
     if(renderedHistory!==historyMarkup){$("trajHistory").innerHTML=renderedHistory;historyMarkup=renderedHistory;}
     $("btnRecStart").textContent=recording?"■ 停止并保存":"● 开始录制";
     $("btnRecStart").classList.toggle("recording",recording);
-    $("btnRecStart").disabled=state.working||(!recording&&taskActive());
+    const recordGrip=$("trajRecordGrip");
+    recordGrip.disabled=!!busy||!arm.has_gripper;
+    const needsGrip=recordGrip.checked && arm.has_gripper;
+    $("btnRecStart").disabled=!!(state.working||arm.rec_closing||!d.control||(!recording&&!canRecord(d,needsGrip)));
+    $("btnRecStart").title=!recording&&needsGrip&&!d.gripReady?"夹爪实测未就绪，可明确选择仅录关节":"";
     $("trajRecordName").disabled=busy;$("trajInputMode").disabled=busy;
-    $("trajRecordStatus").textContent=recording?"正在录制 · "+Number(arm.rec_s||0).toFixed(1)+" s · "+(arm.rec_frames||0)+" 帧 · "+(arm.traj_file||""):"准备好后开始，停止时自动保存。";
-    $("trajInputHint").textContent=$("trajInputMode").value==="drag"?"开始后进入重力补偿，请扶稳机械臂，再用手引导动作。":"使用手动控制中的关节或笛卡尔操作录制。换页后会继续采集。";
-    $("trajExecutionHint").textContent=dataDirty()?"当前显示编辑草稿，请先保存后执行。":"执行整条已保存文件："+(state.file||"请先选择轨迹");
+    $("trajRecordStatus").textContent=recording?"正在录制 · "+Number(arm.rec_s||0).toFixed(1)+" s · "+(arm.rec_frames||0)+" 帧 · "+(arm.traj_file||""):arm.rec_error||("新建录制 · "+(needsGrip?"六轴及夹爪实测":"仅六轴关节")+"。停止时自动保存。");
+    $("trajInputHint").textContent=$("trajInputMode").value==="drag"?"将请求重力补偿，请先核实模型、负载与支撑，等待模式回读。":"使用手动控制中的关节或笛卡尔操作录制。换页后会继续采集。";
+    $("trajExecutionHint").textContent=migrate?"旧文件未声明夹爪通道且记录全空，请核查后另存仅关节副本。":dataDirty()?"当前显示编辑草稿，请先保存后执行。":"执行整条已保存文件："+(state.file||"请先选择轨迹");
     ["btnRecRename","btnRecDelete","btnTrajCopy","trajLibraryName","btnTrajEndpoint","btnTrajContinue","btnTrajExport"].forEach(id=>$(id).disabled=!has||busy||dataDirty());
-    const endpoint=endpointPose(),holdSupported=state.data?.endpoint_hold===true;
-    $("btnTrajEndpoint").disabled=!has||dataDirty()||state.working||taskActive()||!holdSupported||!arm.online||!arm.enabled||endpoint.reached;
+    for (const id of ["btnRecRename","btnRecDelete"]) {
+      $(id).disabled=!!(!has||busy||dataDirty()||!d.control||d.locked||!state.data?.file_sha256);
+    }
+    const holdSupported=state.data?.endpoint_hold===true;
+    $("btnTrajExport").disabled=!!(!has||busy||dataDirty()||!state.data?.file_sha256);
+    $("btnTrajCopy").disabled=busy||!editorReady()||dataDirty();
+    $("btnTrajEndpoint").disabled=!canStartEndpoint(endpoint,d);
     $("btnTrajEndpoint").classList.toggle("reached",endpoint.reached);
     $("btnTrajEndpoint").setAttribute("aria-pressed",String(!!endpointHold));
-    $("trajEndpointLabel").textContent=endpoint.reached?"关节已到末点":endpointHold?"正在移动 · 松开停止":"按住移动到末点";
-    $("btnTrajContinue").disabled=!has||busy||dataDirty()||!arm.online||!arm.enabled||!endpoint.ready;
-    $("trajEndpointStatus").textContent=!has?"选择轨迹后，可将机械臂移动到末点。":!holdSupported?"运动服务需重启，才能使用按住移动。":dataDirty()?"先保存当前编辑，再移动到末点。":!arm.online||!arm.enabled?"请先连接并使能机械臂。":endpointHold?"机械臂正在运动；松开、移出按钮或切换窗口即停止。":endpoint.ready?"已接近末点，可以继续录制轨迹。":endpoint.reached?"关节已到末点，请在手动控制中对齐夹爪。":"按住时机械臂以 10°/s 运动，松开立即停止。";
+    $("trajEndpointLabel").textContent=endpoint.reached?"关节已到末点":endpointHold?(endpointHold.started?"正在移动 · 松开请求停止":"准备末点 · 请持续按住"):"按住移动到末点";
+    $("btnTrajContinue").disabled=!ready||!endpoint.ready;
+    $("trajEndpointStatus").textContent=!has?"选择轨迹后，可将机械臂移动到末点。":migrate?"请先处理旧夹爪通道。":
+      !holdSupported?"运动服务需重启，才能使用按住移动。":dataDirty()?"先保存当前编辑，再移动到末点。":
+      !endpoint.known?"缺少最新实测，无法确认末点。":unsafe?"请核对控制权、使能和位置模式。":
+      endpointHold?(endpointHold.started?"持续按住以移动，松开请求停止。":"正在核对轨迹和设备，请保持按住。"):
+      endpoint.ready?"姿态已对齐，可续录。":endpoint.reached?"关节已到末点，请核对夹爪反馈和开度。":"按住以 10°/s 移动，松开请求停止。";
     ["btnTrajTrim","btnTrajCut","btnTrajApply","btnTrajSave","trajIn","trajOut","btnTrajMarkIn","btnTrajMarkOut","trajEditTool","trajSaveName"].forEach(id=>$(id).disabled=!editorReady()||busy);
     $("btnTrajUndo").disabled=!editorReady()||!state.ops.length||busy;$("btnTrajRedo").disabled=!editorReady()||!state.redo.length||busy;
     $("btnTrajRestoreSaved").disabled=!editorReady()||!dirty()||busy;
-    $("btnTrajExecute").disabled=!has||busy||dataDirty();
-    $("btnTrajExecute").hidden=!!arm.replay_active;$("btnTrajStop").hidden=!arm.replay_active;
-    $("btnTrajStop").disabled=state.working;
+    $("btnTrajExecute").disabled=!ready;
+    $("btnTrajExecute").hidden=!!executing;$("btnTrajStop").hidden=!executing;
+    $("btnTrajStop").disabled=state.working||!d.control||d.locked||state.program.status==="stopping";
+    $("btnTrajStop").textContent=state.program.status==="stopping"?"正在确认停止":arm.replay_active?"停止回放":"停止程序";
     $("btnTrajPreview").disabled=!has||state.working||recording;$("btnTrajRewind").disabled=!has;
     $("trajScrub").disabled=!has||recording;
     $("btnTrajNew").disabled=busy;$("btnTrajRefresh").disabled=state.working;
@@ -338,41 +416,122 @@
   }
   $("trajLibrary").onclick=handle(async event=>{const button=event.target.closest("[data-file]");if(button)await select(button.dataset.file);});
   $("trajSearch").oninput=library;
-  $("btnTrajRefresh").onclick=handle(()=>refresh());
+  $("btnTrajRefresh").onclick=handle(async()=>{
+    await refresh();
+    if(state.file && state.data && !taskActive())await select(state.file,true,true);
+  });
   $("btnTrajNew").onclick=handle(async()=>{if(!await discard())return;state.initialized=true;state.ops=[];state.redo=[];state.savedOps=[];state.file="";state.data=null;pause();viewer?.setPath([]);$("trajLibraryName").value="";$("trajRecordName").value="";$("trajRecordKind").textContent="新建录制";$("trajRecordName").focus();seek(0);notice("填写名称和输入方式，然后开始录制。");});
   $("btnRecStart").onclick=handle(async()=>{
     pause();
-    if(state.arm.recording){const data=await request("traj_record_stop");state.arm={...state.arm,recording:false};state.data=null;await refresh(data.name);notice("录制已保存。");}
-    else {if(!await discard())return;window.StationUI.releaseManual();const data=await request("traj_record",{name:$("trajRecordName").value,teach:$("trajInputMode").value});state.arm={...state.arm,recording:true,traj_file:data.name,rec_frames:0,rec_s:0};showRecording(data.name);$("trajRecordKind").textContent="新建录制";notice("开始录制，停止时自动保存。");refresh().catch(error=>notice(error.message,false));}
+    if(state.arm.recording){
+      const data=await request("traj_record_stop");
+      // 发布文件与 HUD 刷新异步发生。保留刚保存的文件名直至收到非录制快照。
+      state.data=null;pendingSavedFile=data.name;
+      if(!state.arm.recording&&!state.arm.rec_closing)await openSavedRecording();
+      notice("录制已保存。");
+      return;
+    }
+    const version=sessionVersion, epoch=state.arm.control_epoch;
+    if(!await discard())return;
+    const include_gripper=!!(state.arm.has_gripper && $("trajRecordGrip").checked);
+    if(version!==sessionVersion || epoch!==state.arm.control_epoch || !canRecord(device(),include_gripper))
+      throw new Error("控制状态已变化，请重新操作");
+    window.StationUI.releaseManual();
+    const data=await request("traj_record",{name:$("trajRecordName").value,teach:$("trajInputMode").value,include_gripper});
+    state.arm={...state.arm,recording:true,traj_file:data.name,rec_frames:0,rec_s:0};
+    showRecording(data.name);$("trajRecordKind").textContent="新建录制";notice("开始录制，停止时自动保存。");
+    refresh().catch(error=>notice(error.message,false));
+  });
+  $("trajRecordGrip").onchange=paint;
+  $("btnTrajMigrate").onclick=handle(async()=>{
+    const file=state.file, source_sha256=state.data?.file_sha256;
+    if(!await window.StationDialog.confirm({title:"另存仅关节轨迹？",message:"「"+file+"」的夹爪采样全空，无法还原夹爪动作。副本只含关节运动，原文件保留。",confirmText:"另存仅关节副本"}))return;
+    const data=await request("traj_migrate",{file,source_sha256,confirm_joints_only:true});
+    await refresh(data.name);notice("已另存仅关节副本，原文件保留。");
   });
   $("trajInputMode").onchange=paint;
   $("btnRecRename").onclick=handle(async()=>{const name=$("trajLibraryName").value.trim();if(!name)throw new Error("请输入文件名");const data=await request("traj_rename",{file:state.file,name});state.file=data.name;await refresh();notice("轨迹已重命名。");});
-  $("btnRecDelete").onclick=handle(async()=>{if(!await window.StationDialog.confirm({title:"删除轨迹？",message:"将永久删除「"+state.file+"」。引用它的程序也将无法回放该文件。",confirmText:"删除文件",destructive:true}))return;await request("traj_delete",{file:state.file});state.file="";state.data=null;state.ops=[];state.redo=[];state.savedOps=[];pause();viewer?.setPath([]);seek(0);await refresh();notice("轨迹已删除。");});
+  $("btnRecDelete").onclick=handle(async()=>{
+    const file=state.file, version=state.data?.file_sha256, session=sessionVersion;
+    if(!await window.StationDialog.confirm({title:"删除轨迹？",message:"将永久删除「"+file+"」。引用它的程序也将无法回放该文件。",confirmText:"删除文件",destructive:true}))return;
+    if(!version||version!==state.data?.file_sha256||file!==state.file||session!==sessionVersion)
+      throw new Error("录制或连接已变化，请重新预览后再删除");
+    await request("traj_delete",{file,source_sha256:version});
+    state.file="";state.data=null;state.ops=[];state.redo=[];state.savedOps=[];pause();
+    viewer?.setPath([]);seek(0);await refresh();notice("轨迹已删除。");
+  });
   $("btnTrajCopy").onclick=handle(async()=>{requireEditor();const data=await request("traj_process",{file:state.file,operations:state.ops,future:state.redo.slice().reverse(),save:true,name:stem(state.file)+"_副本"});requireEditor(data);state.data=null;await refresh(data.name);notice("已创建完整副本。");});
-  $("btnTrajContinue").onclick=handle(async()=>{pause();window.StationUI.releaseManual();const data=await request("traj_record",{file:state.file,teach:$("trajInputMode").value,name:stem(state.file)+"_续录"});state.arm={...state.arm,recording:true,traj_file:data.name};showRecording(data.name);$("trajRecordKind").textContent="从末尾续录";notice("正在续录，原始轨迹保留。");refresh().catch(error=>notice(error.message,false));});
+  $("btnTrajContinue").onclick=handle(async()=>{
+    const d=device();
+    if(!canUseFile(d)||!endpointPose(d).ready)
+      throw new Error("控制状态或末点姿态已变化，请确认反馈后重新续录。");
+    pause();
+    window.StationUI.releaseManual();
+    const data=await request("traj_record",{file:state.file,teach:$("trajInputMode").value,name:stem(state.file)+"_续录"});
+    state.arm={...state.arm,recording:true,traj_file:data.name};
+    showRecording(data.name);
+    $("trajRecordKind").textContent="从末尾续录";
+    notice("正在续录，原始轨迹保留。");
+    refresh().catch(error=>notice(error.message,false));
+  });
   function stopEndpoint() {
     const hold=endpointHold;
     if(!hold)return;
-    endpointHold=null;clearInterval(hold.timer);paint();
+    endpointHold=null;clearInterval(hold.timer);
+    // 松开、失焦和反馈丢失共用这一出口。先发停止，列表和历史重绘排在后面。
     request("traj_endpoint_stop",{hold_id:hold.id}).catch(error=>notice(error.message,false));
+    paint();
+  }
+  function renewEndpoint(hold) {
+    if(endpointHold!==hold||!hold.ready||hold.pending)return;
+    const now=performance.now(), d=device();
+    if(now-hold.sentAt<80)return;
+    // 准备阶段还未发运动。等新快照才可回传凭据，过期的浏览器定时器无权续约。
+    const pose=endpointPose();
+    if(pose.reached){stopEndpoint();return;}
+    if(!manualReady(d) || !pose.known){
+      if(!hold.started && d.online && d.control && !d.locked && !d.knownAxes &&
+         !state.arm.writer_error && now-hold.readyAt<300)return;
+      stopEndpoint();
+      notice("末点移动已中断，请核实设备与实测反馈后重新按住。",false);
+      return;
+    }
+    hold.sentAt=now;
+    hold.pending=true;
+    request("traj_endpoint_touch",{hold_id:hold.id,press:hold.press}).then(data=>{
+      if(endpointHold!==hold)return;
+      if(!data.active){
+        const started=hold.started;
+        stopEndpoint();
+        if(!started)notice("本次按住确认已失效，未开始运动。请检查连接与反馈后重新按住。",false);
+        return;
+      }
+      hold.started=true;
+    }).catch(error=>{
+      if(endpointHold===hold){stopEndpoint();notice(error.message,false);}
+    }).finally(()=>{hold.pending=false;});
   }
   function startEndpoint(event,key=null) {
     const button=$("btnTrajEndpoint");
     if(button.disabled||endpointHold)return;
-    event.preventDefault();pause();window.StationUI.releaseManual();
-    const hold={id:"endpoint-"+Date.now()+"-"+(++serial),key,pointer:key?null:event.pointerId,timer:0,ready:false,pending:false};
+    event.preventDefault();
+    // 布局刷新和按下不在同一时刻。反馈过期时不申请凭据，恢复后须重新按下。
+    if(!canStartEndpoint(endpointPose(),device())){
+      paint();notice("设备状态已变化，未请求移动。请核实实测反馈后重新按住。",false);return;
+    }
+    pause();window.StationUI.releaseManual();
+    const hold={id:"endpoint-"+Date.now()+"-"+(++serial),key,pointer:key?null:event.pointerId,timer:0,ready:false,pending:false,started:false,sentAt:performance.now()};
     endpointHold=hold;
     if(!key)button.setPointerCapture(event.pointerId);
     request("traj_endpoint",{file:state.file,hold_id:hold.id}).then(data=>{
       if(endpointHold!==hold){request("traj_endpoint_stop",{hold_id:hold.id}).catch(()=>{});return;}
       if(!data.active){stopEndpoint();return;}
+      if(!data.pending||!data.press)throw new Error("末点移动需要新版运动服务，请重启站控");
+      hold.press=data.press;
+      hold.readyAt=performance.now();
       hold.ready=true;
     }).catch(error=>{if(endpointHold===hold){stopEndpoint();notice(error.message,false);}});
-    hold.timer=setInterval(()=>{
-      if(endpointHold!==hold||!hold.ready||hold.pending)return;
-      hold.pending=true;
-      request("traj_endpoint_touch",{hold_id:hold.id}).then(data=>{if(!data.active&&endpointHold===hold)stopEndpoint();}).catch(error=>{if(endpointHold===hold){stopEndpoint();notice(error.message,false);}}).finally(()=>{hold.pending=false;});
-    },100);
+    hold.timer=setInterval(()=>renewEndpoint(hold),80);
     paint();
   }
   const endpointButton=$("btnTrajEndpoint");
@@ -388,12 +547,19 @@
   window.addEventListener("keyup",event=>{if(endpointHold?.key===event.code)stopEndpoint();});
   for(const type of ["pointerup","pointercancel"])window.addEventListener(type,event=>{if(endpointHold?.pointer===event.pointerId)stopEndpoint();});
   window.addEventListener("blur",stopEndpoint);
+  window.addEventListener("station:feedback-lost",stopEndpoint);
   window.addEventListener("pagehide",stopEndpoint);
   window.addEventListener("hashchange",stopEndpoint);
   document.addEventListener("visibilitychange",()=>{if(document.hidden)stopEndpoint();});
   window.addEventListener("beforeunload",stopEndpoint);
-  $("btnTrajExecute").onclick=handle(async()=>{pause();window.StationUI.releaseManual();await request("traj_execute",{file:state.file,rate:Number($("trajRobotRate").value),speed:Number($("trajApproachSpeed").value)});state.arm={...state.arm,replay_active:true};notice("正在执行已保存轨迹。");});
-  $("btnTrajStop").onclick=handle(async()=>{await request("stop");state.arm={...state.arm,replay_active:false};notice("机械臂执行已停止。");});
+  $("btnTrajExecute").onclick=handle(async()=>{
+    if(!canUseFile(device()))throw new Error("控制状态或文件已变化，请确认后重新执行。");
+    pause();
+    window.StationUI.releaseManual();
+    await request("traj_execute",{file:state.file,rate:Number($("trajRobotRate").value),speed:Number($("trajApproachSpeed").value)});
+    notice("已受理，等待轨迹预检与执行反馈。");
+  });
+  $("btnTrajStop").onclick=handle(async()=>{await request("stop",{run_id:state.program.run_id});notice("已请求停止，请核对停止结果。");});
   $("btnTrajPreview").onclick=()=>playPreview();
   $("btnTrajPreviewSelection").onclick=()=>{try{playPreview(true);}catch(error){notice(error.message,false);}};
   $("btnTrajRewind").onclick=()=>{pause();seek(0);paint();};
@@ -432,7 +598,16 @@
   $("trajHistory").onclick=handle(event=>{const button=event.target.closest("[data-traj-restore]");if(!button)return;const timeline=[...state.ops,...state.redo.slice().reverse()],index=Number(button.dataset.trajRestore);return apply(timeline.slice(0,index),timeline.slice(index).reverse());});
   $("btnTrajRestoreSaved").onclick=handle(()=>apply(JSON.parse(JSON.stringify(state.savedOps)),JSON.parse(JSON.stringify(state.savedRedo))));
   $("btnTrajSave").onclick=handle(async()=>{requireEditor();const data=await request("traj_process",{file:state.file,operations:state.ops,future:state.redo.slice().reverse(),save:true,name:$("trajSaveName").value.trim()});requireEditor(data);state.ops=[];state.redo=[];state.savedOps=[];state.data=null;await refresh(data.name);notice("已保存新轨迹及编辑历史，重新打开后仍可撤销或恢复。");});
-  $("btnTrajExport").onclick=()=>{const link=document.createElement("a");link.href="/api/traj/download?name="+encodeURIComponent(state.file);link.download=state.file;link.click();};
+  $("btnTrajExport").onclick=handle(async()=>{
+    const file=state.file, sha=state.data?.file_sha256;
+    if(!file || !sha)throw new Error("请重新预览，核对导出版本。");
+    const response=await fetch("/api/traj/download?"+new URLSearchParams({name:file,sha256:sha}),{cache:"no-store"});
+    if(!response.ok)throw new Error((await response.json()).error||"轨迹下载失败");
+    const link=document.createElement("a");
+    const url=URL.createObjectURL(await response.blob());
+    link.href=url;link.download=file;link.click();
+    setTimeout(()=>URL.revokeObjectURL(url),1000);
+  });
   let selectionDrag=null;
   function pointerTime(event,surface) {
     const box=surface.getBoundingClientRect(),plot=surface.id==="trajChart";
@@ -505,24 +680,57 @@
     }
     if(event.code==="KeyI"||event.code==="KeyO"){event.preventDefault();$(event.code==="KeyI"?"btnTrajMarkIn":"btnTrajMarkOut").click();}
   });
+  window.addEventListener("station:reset",()=>{
+    sessionVersion++;refreshGeneration++;state.generation++;pendingSavedFile="";
+    if(endpointHold)clearInterval(endpointHold.timer);
+    endpointHold=null;
+    for(const task of pending.values()){
+      clearTimeout(task.timer);task.reject(new Error("站控连接已变化，原操作结果未知"));
+    }
+    pending.clear();paint();
+  });
+  window.addEventListener("station:feedback-age",()=>{
+    if(!visible())return;
+    if(state.arm.recording)paintRecording();
+    paint();
+  });
   window.addEventListener("station:snapshot",event=>{
+    const prev=state.program;
+    const next=event.detail.program;
+    if (visible()&&Control.active(prev)&&next&&!Control.active(next)){
+      if(next.status==="error")notice(next.error||"执行出错",false);
+      else if(next.status==="stopped"||next.status==="completed")notice("程序"+Control.phases[next.status]);
+    }
     const wasRecording=state.arm.recording,wasPlaying=state.arm.replay_active;
     state.arm=event.detail.arm||{};state.program=event.detail.program||{};
-    // HUD data may lag the start ACK across the motion/web bridge. Lease
-    // status comes from its own heartbeat; pose/connection failures stop here.
-    if(endpointHold?.ready&&(endpointPose().reached||!state.arm.online||!state.arm.enabled))stopEndpoint();
-    if(!wasRecording&&state.arm.recording)showRecording(state.arm.traj_file);
-    if(viewer&&state.arm.gripper_limits?.length===2)viewer.setGripRange(...state.arm.gripper_limits);
-    if(state.arm.recording){pause();if(viewer&&visible())viewer.setPose(state.arm.q_deg,state.arm.gripper_deg,state.arm.gripper_open);}
-    if((wasRecording&&!state.arm.recording)||(wasPlaying&&!state.arm.replay_active)) {
-      if(wasRecording){state.data=null;state.ops=[];state.redo=[];state.savedOps=[];}
-      refresh(wasRecording?state.arm.traj_file:undefined).catch(error=>notice(error.message,false));
+    // 准备应答与反馈走不同连接。未启动时可等待新鲜反馈，但不能提前发续按。
+    if(endpointHold?.ready){
+      const endpoint=endpointPose();
+      if(endpoint.reached || (endpointHold.started && !endpoint.known))stopEndpoint();
+      else renewEndpoint(endpointHold);
     }
-    if(visible()&&performance.now()-libraryAt>200){libraryAt=performance.now();paint();}
+    if(!wasRecording&&state.arm.recording)showRecording(state.arm.traj_file);
+    viewer?.setModel(state.arm);
+    if(viewer&&state.arm.gripper_limits?.length===2)viewer.setGripRange(...state.arm.gripper_limits);
+    if(state.arm.recording){pause();if(viewer&&visible())paintRecording();}
+    if(wasRecording&&!state.arm.recording){
+      state.data=null;state.ops=[];state.redo=[];state.savedOps=[];
+      pendingSavedFile=state.arm.traj_file||"";
+      if(state.arm.rec_error)notice(state.arm.rec_error,false);
+    }
+    if(pendingSavedFile&&!taskActive()){
+      openSavedRecording().catch(error=>notice(error.message,false));
+    }else if(wasPlaying&&!state.arm.replay_active)refresh().catch(error=>notice(error.message,false));
+    if(visible()){
+      const d=device();
+      if(controlState(d,endpointPose(d))!==paintedControls || (state.arm.recording && performance.now()-libraryAt>200)){
+        libraryAt=performance.now();paint();
+      }
+    }
     if((!state.loaded||!state.initialized)&&visible()&&!state.working)handle(()=>refresh())();
   });
   window.addEventListener("station:trajectories",event=>{if(!state.working)refresh(event.detail?.prefer).catch(error=>notice(error.message,false));});
-  window.addEventListener("hashchange",()=>{initViewer();viewer?.setActive(visible());if(!visible())pause();else{viewer?.resize();chart();if(!state.loaded)refresh().catch(error=>notice(error.message,false));}});
+  window.addEventListener("hashchange",()=>{initViewer();viewer?.setActive(visible());if(!visible())pause();else{viewer?.resize();chart();paint();if(!state.loaded)refresh().catch(error=>notice(error.message,false));}});
   window.addEventListener("station:theme",()=>{chartCache=null;chartPalette=null;chart();});
   document.addEventListener("visibilitychange",()=>{if(document.hidden)pause();else if(visible()){chart();paint();}});
   window.addEventListener("beforeunload",event=>{if(dirty()){event.preventDefault();event.returnValue="";}});

@@ -23,7 +23,9 @@ KEYS = (
     "fafu_motor.so was not produced",
     "python3 missing",
     "OS Support seems wrong",
-    "linuxdeploy failed",
+    "QtWebEngineProcess",
+    "Qt WebEngine",
+    "manifest mismatch",
 )
 
 

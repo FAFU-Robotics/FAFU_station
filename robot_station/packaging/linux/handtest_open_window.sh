@@ -1,204 +1,55 @@
 #!/usr/bin/env bash
-# ACCEPTANCE B helper: real x86 Ubuntu desktop (Live USB is OK).
-# Refuses WSL / headless SSH. Does not replace the 仿真臂 slider check.
+# 在实际桌面验收独立窗口。使用仿真臂和模拟相机，无需 USB。
 set -euo pipefail
-
 die() { echo "FAIL: $*" >&2; exit 1; }
 skip() { echo "NOT B: $*" >&2; exit 2; }
-note() { echo "handtest: $*"; }
-
-usage() {
-  cat <<'EOF'
-Usage: bash packaging/linux/handtest_open_window.sh /path/to/FAFUArmStation-x86_64.AppImage
-
-Run on Ubuntu 22.04 or 24.04 x86_64 desktop. A Live USB session is OK.
-WSL is rejected and must not be treated as customer click-acceptance.
-
-The script checks bundled WebKit, launches the AppImage, and looks for the
-independent GTK window. After the window appears, switch to 仿真臂, drag
-sliders, and send a pose. Close the window when finished.
-EOF
-}
-
-IMAGE="${1:-}"
-if [ -z "$IMAGE" ] || [ "$IMAGE" = "-h" ] || [ "$IMAGE" = "--help" ]; then
-  usage
-  if [ -z "$IMAGE" ]; then
-    exit 1
-  fi
-  exit 0
+if [[ $# -ne 1 || "$1" == "-h" || "$1" == "--help" ]]; then
+  echo "bash packaging/linux/handtest_open_window.sh ./FAFUArmStation-x86_64.AppImage"
+  exit 2
 fi
-
-if grep -qiE 'microsoft|wsl' /proc/version 2>/dev/null \
-  || [ -d /run/WSL ] \
-  || [ -n "${WSL_DISTRO_NAME:-}" ] \
-  || [ -n "${WSL_INTEROP:-}" ]; then
+if grep -qiE 'microsoft|wsl' /proc/version || [ -d /run/WSL ] || [ -n "${WSL_DISTRO_NAME:-}" ]; then
   skip "WSL is not ACCEPTANCE B. Use a physical Ubuntu desktop or Live USB."
 fi
-
-arch="$(uname -m)"
-[ "$arch" = "x86_64" ] || skip "need x86_64, got $arch"
-
-display="${DISPLAY:-}${WAYLAND_DISPLAY:-}"
-[ -n "$display" ] || skip "no DISPLAY/WAYLAND_DISPLAY; boot a desktop session (Live USB is OK)"
-
-[ -f "$IMAGE" ] || die "AppImage not found: $IMAGE"
-IMAGE="$(cd "$(dirname "$IMAGE")" && pwd)/$(basename "$IMAGE")"
-chmod +x "$IMAGE"
-note "image $IMAGE ($(wc -c < "$IMAGE") bytes)"
-
-WORKDIR="$(mktemp -d /tmp/fafu-handtest.XXXXXX)"
-APPDIR=""
-PID=""
-cleanup() {
-  if [ -n "${PID:-}" ] && kill -0 "$PID" 2>/dev/null; then
-    note "leaving station pid $PID running so you can finish 仿真臂"
-  fi
-}
-trap cleanup EXIT
-
-cd "$WORKDIR"
-note "extracting squashfs (WebKit presence)"
-if ! "$IMAGE" --appimage-extract >/dev/null; then
-  die "could not extract AppImage (try: sudo apt install libfuse2, or this file is corrupt)"
-fi
-APPDIR="$WORKDIR/squashfs-root"
-[ -x "$APPDIR/AppRun" ] || die "extracted AppDir has no AppRun"
-
-webkit_so="$(find "$APPDIR/usr" -name 'libwebkit2gtk-4.0.so*' 2>/dev/null | head -n1 || true)"
-jsc_so="$(find "$APPDIR/usr" -name 'libjavascriptcoregtk-4.0.so*' 2>/dev/null | head -n1 || true)"
-[ -n "$webkit_so" ] || die "libwebkit2gtk-4.0.so missing; do not send this package"
-[ -n "$jsc_so" ] || die "libjavascriptcoregtk-4.0.so missing; do not send this package"
-note "webkit $webkit_so"
-note "javascriptcore $jsc_so"
-
-LIB_DIRS=()
-for d in \
-  "$APPDIR/usr/lib" \
-  "$APPDIR/usr/lib/x86_64-linux-gnu" \
-  "$APPDIR/usr/lib64" \
-  "$APPDIR/runtime/python310/lib" \
-  "$APPDIR/app/vendor/fafu_arm_sdk/fafu_robot_python"
-do
-  [ -d "$d" ] && LIB_DIRS+=("$d")
-done
-joined=""
-if [ "${#LIB_DIRS[@]}" -gt 0 ]; then
-  joined="$(IFS=:; echo "${LIB_DIRS[*]}")"
-fi
-GI_DIRS=()
-for d in \
-  "$APPDIR/usr/lib/girepository-1.0" \
-  "$APPDIR/usr/lib/x86_64-linux-gnu/girepository-1.0"
-do
-  [ -d "$d" ] && GI_DIRS+=("$d")
-done
-gi_joined=""
-if [ "${#GI_DIRS[@]}" -gt 0 ]; then
-  gi_joined="$(IFS=:; echo "${GI_DIRS[*]}")"
-fi
-
-PY="$APPDIR/runtime/python310/bin/python3"
-[ -x "$PY" ] || PY="$APPDIR/runtime/python310/bin/python"
-[ -x "$PY" ] || die "bundled python3 missing"
-
-man="$(dirname "$IMAGE")/BUILD_MANIFEST.json"
+[ "$(uname -m)" = x86_64 ] && [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || skip "需要 x86_64 图形桌面"
+[ "$(id -u)" -ne 0 ] || skip "请用普通桌面用户验收"
+IMAGE="$(realpath -e -- "$1")"
+[ -x "$IMAGE" ] || die "请先给目标 AppImage 添加执行权限"
+unset APPIMAGE_EXTRACT_AND_RUN
+man="$(dirname -- "$IMAGE")/BUILD_MANIFEST.json"
 if [ -f "$man" ]; then
-  "$PY" - "$IMAGE" "$man" <<'PY' || die "BUILD_MANIFEST.json does not match the AppImage"
+  python3 -I -B - "$IMAGE" "$man" <<'PY'
 import hashlib, json, sys
 from pathlib import Path
-image, man_path = Path(sys.argv[1]), Path(sys.argv[2])
-man = json.loads(man_path.read_text(encoding="utf-8"))
-blob = image.read_bytes()
-digest = hashlib.sha256(blob).hexdigest()
-assert man.get("magic") == "FAFUAPP1", man.get("magic")
-assert int(man.get("image_bytes") or 0) == len(blob)
-assert man.get("image_sha256") == digest
-assert man.get("webkit_present") is True, man
-print("manifest-ok", man.get("version"), len(blob), man.get("webkit"))
+image, manifest = map(Path, sys.argv[1:])
+meta = json.loads(manifest.read_text(encoding="utf-8"))
+h = hashlib.sha256()
+with image.open("rb") as src:
+    for chunk in iter(lambda: src.read(1024 * 1024), b""):
+        h.update(chunk)
+if (meta.get("magic") != "FAFUAPP1" or meta.get("image_sha256") != h.hexdigest()
+        or meta.get("window_engine") != "qtwebengine" or meta.get("sdk_present") is not True):
+    raise SystemExit("构件与清单不符")
 PY
 else
-  note "no BUILD_MANIFEST.json next to AppImage; continuing with squashfs checks"
+  echo "没有相邻清单，请另行核实来源和镜像摘要。"
 fi
-
-env -u PYTHONPATH -u PYTHONHOME -u PYTHONSTARTUP \
-  PYTHONNOUSERSITE=1 PIP_USER=0 STATION_PORTABLE=1 STATION_INSTALL_ROOT="$APPDIR" PYTHONPATH="$APPDIR/app" \
-  LD_LIBRARY_PATH="${joined}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-  GI_TYPELIB_PATH="${gi_joined}${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}" \
-  "$PY" -c "import gi; gi.require_version('Gtk','3.0'); gi.require_version('WebKit2','4.0'); from gi.repository import WebKit2; print('webkit-gi-ok', WebKit2)" \
-  || die "bundled WebKit2 GI import failed; do not send this package"
-
-CACHE="${XDG_CACHE_HOME:-$HOME/.cache}"
-mkdir -p "$CACHE"
-LOG="$CACHE/fafu-station-app.log"
-: > "$LOG"
-HOST_LOG="$CACHE/fafu-station-host.log"
-: > "$HOST_LOG"
-
-note "launching independent GTK window"
-LAUNCH_LOG="$WORKDIR/launch.log"
-set +e
-"$IMAGE" --appimage-extract-and-run >"$LAUNCH_LOG" 2>&1 &
-PID=$!
-set -e
-note "pid $PID"
-
-deadline=$((SECONDS + 45))
-window_ok=0
-webkit_fail=0
-while kill -0 "$PID" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
-  if grep -qE '无法打开独立控制窗口|libwebkit2gtk-4\.0\.so|libjavascriptcoregtk-4\.0\.so' "$LOG" "$LAUNCH_LOG" 2>/dev/null; then
-    webkit_fail=1
-    break
-  fi
-  if grep -qE 'window http|control page loaded' "$LOG" 2>/dev/null; then
-    window_ok=1
-    break
-  fi
-  if command -v wmctrl >/dev/null 2>&1 && wmctrl -l 2>/dev/null | grep -q 'FAFU'; then
-    window_ok=1
-    break
+export STATION_ALLOW_LIVE_ARM=0
+"$IMAGE" --appimage-extract-and-run --check-window || die "Qt WebEngine 离屏窗口失败"
+# 每轮使用新日志和临时录制目录，不截断原有现场证据。
+work="$(mktemp -d -t fafu-handtest.XXXXXX)"
+export TEMP="$work" TMP="$work" STATION_RECORDINGS_DIR="$work/recordings"
+log="$work/fafu-station-app.log"
+echo "查看本轮日志 $work"
+"$IMAGE" --appimage-extract-and-run --sim-only >"$work/launch.log" 2>&1 &
+pid=$!
+deadline=$((SECONDS + 60))
+while kill -0 "$pid" 2>/dev/null && [ "$SECONDS" -lt "$deadline" ]; do
+  if grep -q 'control page rendered qtwebengine' "$log" 2>/dev/null; then
+    echo "已确认独立窗口中的站控页面完成加载。请人工核对仿真臂、3D、控制权交接和关闭后重开。"
+    echo "仍须在 Ubuntu 22.04 和 24.04 桌面分别验收同一份 AppImage。"
+    exit 0
   fi
   sleep 1
 done
-
-if [ "$webkit_fail" -eq 1 ]; then
-  echo "----- $LOG -----" >&2
-  tail -n 40 "$LOG" >&2 || true
-  echo "----- launch -----" >&2
-  tail -n 40 "$LAUNCH_LOG" >&2 || true
-  kill "$PID" 2>/dev/null || true
-  PID=""
-  die "independent window failed (WebKit). Official AppImage must not ask the customer to apt-install WebKit. Do not send this package."
-fi
-
-if [ "$window_ok" -ne 1 ]; then
-  echo "----- $LOG -----" >&2
-  tail -n 40 "$LOG" >&2 || true
-  echo "----- launch -----" >&2
-  tail -n 40 "$LAUNCH_LOG" >&2 || true
-  if kill -0 "$PID" 2>/dev/null; then
-    note "process still running but window was not confirmed in 45s"
-  else
-    wait "$PID" || true
-    PID=""
-    die "AppImage exited before an independent window appeared"
-  fi
-  kill "$PID" 2>/dev/null || true
-  PID=""
-  die "could not confirm independent GTK window"
-fi
-
-cat <<EOF
-handtest: independent window started (pid $PID)
-
-Remaining human checks (ACCEPTANCE B — required before sending to customers):
-  [ ] Window is the GTK app, not the system browser
-  [ ] No prompt to apt-install WebKitGTK / gir1.2-webkit2-4.0
-  [ ] Browser can open http://127.0.0.1:9400/
-  [ ] Switch to 仿真臂, drag sliders, send pose; 3D moves
-  [ ] Same file opens a window on Ubuntu 24.04 if you have it
-
-Close the window when finished. Do not send this file until those boxes are ticked.
-EOF
-exit 0
+tail -n 20 "$log" "$work/launch.log" >&2 || true
+die "无法打开独立控制窗口或未确认页面渲染。请检查本轮日志，保留进程供排查。"

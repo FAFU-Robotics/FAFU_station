@@ -16,6 +16,30 @@ from robot_station.telem import (
 
 
 class TelemCodecTests(unittest.TestCase):
+    def test_json_and_binary_share_pose_and_never_refresh_old_mode(self):
+        from tests.test_feedback_freshness import bench_world
+        from dataclasses import replace
+        from robot_station.control_clock import now
+
+        q = [1.0049, 3.14159, 20, 40, 5, -0.0041]
+        world = bench_world(now()-.15)
+        world.seq = 7
+        world.arm.q_deg = world.arm.feedback_deg = world.arm.target_deg = q
+        world.arm.gripper_deg = 32.041
+        for mid, angle in enumerate(q + [32.041], 1):
+            world.arm.samples[mid] = replace(world.arm.samples[mid], degrees=angle)
+        raw = world.as_dict()
+        self.assertEqual(raw["arm"]["q_deg"], q)
+        self.assertEqual(raw["arm"]["gripper_deg"], 32.041)
+        self.assertGreater(raw["now"]-raw["sample_time"], 0.14)
+        pose = unpack_telem(pack_telem({**raw, "seq": 81}))
+        snap = overlay_telem(raw, pose)
+        self.assertEqual(snap["seq"], 81)
+        self.assertEqual(snap["hud_seq"], 7)
+        self.assertEqual(snap["sample_time"], raw["sample_time"])
+        for a, b in zip(raw["arm"]["q_deg"], snap["arm"]["q_deg"]):
+            self.assertAlmostEqual(a, b, delta=1e-5)
+
     def test_roundtrip_pose_and_echo(self) -> None:
         src = {
             "seq": 42,
@@ -80,11 +104,20 @@ class TelemCodecTests(unittest.TestCase):
         self.assertIn("72 + 4 * i", js)
         self.assertIn("getFloat32(84, true)", js)
 
+    def test_unknown_gripper_and_tool_are_not_valid_zeroes(self):
+        data = unpack_telem(pack_telem({"arm": {"online": True, "gripper_deg": None,
+            "gripper_open": None, "feedback_deg": None, "ee_m": None, "q_deg": [0]*6}}))
+        for key in ("gripper_open", "gripper_deg", "ee_m"):
+            self.assertIsNone(data["arm"][key])
+        self.assertFalse(data["arm"]["feedback_valid"])
+        latest = overlay_telem({"arm": {"feedback_deg": [42]*6}}, data)
+        self.assertIsNone(latest["arm"]["feedback_deg"])
+
     def test_zero_gripper_deg_roundtrip(self) -> None:
         blob = pack_telem(
             {
                 "seq": 4,
-                "arm": {"gripper_deg": 0.0, "gripper_open": False, "q_deg": [0] * 6},
+                "arm": {"online": True, "gripper_deg": 0.0, "gripper_open": False, "q_deg": [0] * 6},
             }
         )
         got = unpack_telem(blob)
@@ -95,7 +128,24 @@ class TelemCodecTests(unittest.TestCase):
         got = unpack_telem(blob)
         assert got is not None
         self.assertIsNone(got["echo_t0"])
-        self.assertFalse(math.isnan(got["arm"]["q_deg"][0]))
+        self.assertIsNone(got["arm"]["q_deg"])
+        self.assertIsNone(got["arm"]["target_deg"])
+        self.assertEqual(got["safety"], "UNKNOWN")
+
+    def test_display_cache_never_overrides_measurement(self):
+        for q in (None, [1]*5, [1]*7, [True]*6, ["1"]*6, [math.nan]*6, [1e300]*6, [math.inf]*6):
+            with self.subTest(q=q):
+                arm = {"feedback_deg": q, "q_deg": [7]*6, "target_deg": q, "enabled": True, "online": True,
+                       "command_enabled": True, "gripper_open": True, "gripper_deg": float("inf")}
+                patch = unpack_telem(pack_telem({"arm": arm, "safety": "OPERATING"}))
+                state = overlay_telem({"arm": {"feedback_deg": [4]*6, "command_enabled": True}}, patch)["arm"]
+                self.assertFalse(state["command_enabled"])
+                self.assertEqual(state["q_deg"], [7]*6)
+                for key in ("feedback_deg", "target_deg", "gripper_open", "gripper_deg"):
+                    self.assertIsNone(state[key])
+        pose = unpack_telem(pack_telem({"arm": {"online": True, "feedback_deg": [8]*6, "q_deg": [9]*6}}))
+        self.assertEqual(overlay_telem({"arm":{"feedback_deg":[4]*6}}, pose)["arm"]["feedback_deg"], [8]*6)
+        self.assertFalse(overlay_telem({"arm":{"command_enabled":True}}, pose)["arm"]["command_enabled"])
 
     def test_watchdog_trip_roundtrip(self) -> None:
         blob = pack_telem({"seq": 8, "safety": "WATCHDOG_TRIP", "arm": {"q_deg": [0] * 6}})

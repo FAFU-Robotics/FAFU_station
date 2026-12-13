@@ -14,6 +14,7 @@ from robot_station.adapters.fafu_arm import FafuArm
 from robot_station.adapters.fafu_kin import forward_pose
 from robot_station.adapters.fafu_sim import FakeFafuController
 from robot_station.config import StationConfig
+from robot_station.grav_urdf import load_urdf_dynamics
 from robot_station.motion import MotionCore
 
 
@@ -197,7 +198,10 @@ class SimMotionTests(unittest.TestCase):
             fake.q_rad = list(now)
             arm.emergency_stop()
             fake.q_rad = list(now)
-            arm.resume_motion()
+            self.assertIsNone(arm.resume_motion())
+            self.assertFalse(fake.is_enabled)
+            self.assertIsNotNone(arm.home(40.0))
+            self.assertIsNone(arm.set_powered(True))
             self.assertIsNone(arm.home(40.0))
             assert arm._stream_q_rad is not None
             self.assertAlmostEqual(math.degrees(arm._stream_q_rad[0]), 6.0, places=0)
@@ -219,9 +223,9 @@ class SimMotionTests(unittest.TestCase):
                 fake.sim_teach = False
                 fake.enable()
                 path = tmp / "after_estop.jsonl"
-                writer = TrajectoryWriter(path, teach="soft", mode="Position", n=6)
-                writer.log([0.0, 0.70, 0.70, 0.0, 0.0, 0.0], [0.0] * 6, 0.5, 0.0)
-                writer.log([0.02, 0.70, 0.70, 0.0, 0.0, 0.0], [0.0] * 6, 0.5, 0.0)
+                writer = TrajectoryWriter(path, teach="soft", mode="Position", n=6, prefix=[
+                    {"t": 0.0, "pos": [0.0, 0.70, 0.70, 0.0, 0.0, 0.0], "gpos": 0.5},
+                    {"t": 0.02, "pos": [0.02, 0.70, 0.70, 0.0, 0.0, 0.0], "gpos": 0.5}])
                 writer.close()
                 stale = [math.radians(48.0), math.radians(40.0), math.radians(20.0), 0.0, 0.0, 0.0]
                 now = [math.radians(7.0), math.radians(16.0), math.radians(11.0), 0.0, 0.0, 0.0]
@@ -230,7 +234,10 @@ class SimMotionTests(unittest.TestCase):
                 fake.q_rad = list(now)
                 arm.emergency_stop()
                 fake.q_rad = list(now)
-                arm.resume_motion()
+                self.assertIsNone(arm.resume_motion())
+                self.assertFalse(fake.is_enabled)
+                self.assertIsNotNone(arm.replay_start(str(path), 1.0, 40.0))
+                self.assertIsNone(arm.set_powered(True))
                 self.assertIsNone(arm.replay_start(str(path), 1.0, 40.0))
                 assert arm._stream_q_rad is not None
                 self.assertAlmostEqual(math.degrees(arm._stream_q_rad[0]), 7.0, places=0)
@@ -249,7 +256,9 @@ class SimMotionTests(unittest.TestCase):
             arm._servoing = True
             arm._servo_cmd_rad = list(fake.q_rad)
             self.assertTrue(arm._end_servo())
-            self.assertIn("servo_j", fake.calls)
+            self.assertNotIn("servo_j", fake.calls)
+            self.assertIn("hold_position", fake.calls)
+            self.assertEqual(fake._tgt_rad, fake.q_rad)
             self.assertIn("servo_end", fake.calls)
             self.assertFalse(arm._servoing)
             self.assertTrue(all(abs(v) < 1e-9 for v in fake.v_rad_s))
@@ -317,6 +326,8 @@ class SimMotionTests(unittest.TestCase):
         while arm._home_path and len(steps) < 4000:
             prev = list(arm._servo_cmd_rad)
             arm._advance_home()
+            # 纯插补测试用上拍成功发送后的状态喂给下一拍。
+            arm._servo_cmd_rad = list(arm._stream_q_rad)
             steps.append(math.degrees(arm._max_abs_delta(arm._servo_cmd_rad, prev)))
         self.assertTrue(arm._parked)
         self.assertGreater(len(steps), 80)
@@ -335,6 +346,8 @@ class SimMotionTests(unittest.TestCase):
         seen = False
         for _ in range(800):
             arm._advance_home()
+            # 纯插补测试用上拍成功发送后的状态喂给下一拍。
+            arm._servo_cmd_rad = list(arm._stream_q_rad)
             q = [math.degrees(x) for x in arm._servo_cmd_rad]
             if 15.0 < q[1] < 65.0:
                 seen = True
@@ -418,7 +431,13 @@ class SimMotionTests(unittest.TestCase):
             assert fake is not None
             fake.sim_teach = False
             fake.enable()
+            # 原场景在 V2 模型中 z≈0.13832 m，已低于工具高度下限，不得从这里自动回零。
+            arm._install_model(load_urdf_dynamics(Path(__file__).parents[1]/"urdf/fafu_baseV2.urdf"))
             fake.q_rad = arm._q_rad([20.0, 80.0, 40.0, 10.0, 0.0, 0.0])
+            self.assertIn("高度", arm.home(40.0))
+            self.assertNotIn("servo_j", fake.calls)
+            # 在可用起点验证同一个伺服会话内连续回零。
+            fake.q_rad = arm._q_rad([20.0, 80.0, 50.0, 10.0, 0.0, 0.0])
             arm._servo_cmd_rad = list(fake.q_rad)
             arm._stream_q_rad = list(fake.q_rad)
             n_end = fake.calls.count("servo_end")
@@ -465,6 +484,7 @@ class SimMotionTests(unittest.TestCase):
             StationConfig(arm="sim", open_browser=False, control_hz=80, watchdog_s=2.0)
         )
         core.start()
+        core.add_client("a")
         self.assertIsNone(core.on_power("a", True))
         try:
             self.assertIsNone(core.on_arm_targets("a", [0.0, 40.0, 40.0, 0.0, 0.0, 0.0], 80.0))
@@ -523,7 +543,7 @@ class SimMotionTests(unittest.TestCase):
             fake.get_pose = boom  # type: ignore[method-assign]
             fake.inverse_kinematics = boom  # type: ignore[method-assign]
             fake.forward_kinematics = boom  # type: ignore[method-assign]
-            self.assertIsNone(arm._ensure_enabled())
+            self.assertIsNone(arm.set_powered(True))
             err = arm.apply_cartesian([0.01, 0.0, 0.0], [0.0, 0.0, 0.0])
             self.assertIsNone(err, err)
             self.assertTrue(arm._servo_intent)
@@ -538,7 +558,7 @@ class SimMotionTests(unittest.TestCase):
         finally:
             arm.stop()
 
-    def test_ensure_enabled_ignores_vendor_enable_error(self) -> None:
+    def test_ensure_enabled_preserves_vendor_enable_error(self) -> None:
         arm = FafuArm(allow_motion=True, controller_cls=FakeFafuController, required=True)
         arm.start()
         try:
@@ -555,9 +575,9 @@ class SimMotionTests(unittest.TestCase):
 
             fake.is_enabled = False
             fake.enable = boom  # type: ignore[method-assign]
-            err = arm._ensure_enabled()
-            self.assertIsNone(err, err)
-            self.assertTrue(fake.is_enabled)
+            err = arm.set_powered(True)
+            self.assertIn("enable failed", err)
+            self.assertFalse(fake.is_enabled)
         finally:
             arm.stop()
 
@@ -574,8 +594,8 @@ class SimMotionTests(unittest.TestCase):
             def boom(*_a: object, **_k: object) -> None:
                 raise RuntimeError("usb busy")
 
-            with patch("robot_station.adapters.fafu_arm._enable_present_motors", side_effect=boom):
-                err = arm._ensure_enabled()
+            with patch.object(fake, "enable", side_effect=boom):
+                err = arm.set_powered(True)
             self.assertIsNotNone(err)
             self.assertIn("使能失败", err or "")
             self.assertIn("usb busy", err or "")
@@ -636,10 +656,13 @@ class SimMotionTests(unittest.TestCase):
             held = math.degrees(fake.q_rad[0])
             time.sleep(0.12)
             self.assertAlmostEqual(math.degrees(fake.q_rad[0]), held, places=2)
-            self.assertIn("move_jntspace_path", fake.calls)
+            self.assertIn("servo_j", fake.calls)
+            self.assertNotIn("move_jntspace_path", fake.calls)
             self.assertIsNotNone(core.on_arm_targets("a", goal, 40.0))
-            self.assertIsNone(core.on_home("a", 40.0))
+            self.assertIsNotNone(core.on_home("a", 40.0))
             self.assertIsNone(core.on_clear_estop("a"))
+            self.assertIsNotNone(core.on_arm_targets("a", goal, 40.0))
+            self.assertIsNone(core.on_power("a", True))
             self.assertIsNone(core.on_arm_targets("a", [5.0, 40.0, 40.0, 0.0, 0.0, 0.0], 40.0))
         finally:
             core.stop()
@@ -717,6 +740,8 @@ class SimMotionTests(unittest.TestCase):
             snap = arm.poll()
             self.assertTrue(snap.float_ok)
             self.assertEqual(snap.float_reason, "")
+            self.assertIn("使能", arm.set_ctrl_mode("Gravity"))
+            self.assertIsNone(arm.set_powered(True))
             self.assertIsNone(arm.set_ctrl_mode("Gravity"))
             self.assertEqual(arm._ctrl_mode, "Gravity")
             self.assertIsNone(arm.set_ctrl_mode("Position"))
@@ -746,10 +771,10 @@ class SimMotionTests(unittest.TestCase):
             self.assertIsNone(arm.set_ctrl_mode("Gravity"))
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                if "gravity_compensation_step" in fake.calls:
+                if "compute_compensation_torque" in fake.calls:
                     break
                 time.sleep(0.02)
-            self.assertIn("gravity_compensation_step", fake.calls)
+            self.assertIn("compute_compensation_torque", fake.calls)
             self.assertNotIn("start_gravity_compensation", fake.calls)
             kw = fake.last_grav_kwargs
             self.assertFalse(kw.get("friction"))
@@ -763,10 +788,10 @@ class SimMotionTests(unittest.TestCase):
             self.assertIsNone(arm.set_ctrl_mode("Gra+Fri"))
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                if "gravity_compensation_step" in fake.calls:
+                if "compute_compensation_torque" in fake.calls:
                     break
                 time.sleep(0.02)
-            self.assertIn("gravity_compensation_step", fake.calls)
+            self.assertIn("compute_compensation_torque", fake.calls)
             self.assertTrue(fake.last_grav_kwargs.get("friction"))
             self.assertIsNone(arm.set_ctrl_mode("Position"))
         finally:
@@ -790,10 +815,10 @@ class SimMotionTests(unittest.TestCase):
             self.assertIsNone(arm.set_ctrl_mode("Gravity"))
             deadline = time.monotonic() + 1.0
             while time.monotonic() < deadline:
-                if "gravity_compensation_step" in fake.calls:
+                if "compute_compensation_torque" in fake.calls:
                     break
                 time.sleep(0.02)
-            self.assertIn("gravity_compensation_step", fake.calls)
+            self.assertIn("compute_compensation_torque", fake.calls)
             self.assertTrue(arm.poll().grav_active)
             self.assertIsNone(arm.set_ctrl_mode("Position"))
         finally:
@@ -826,7 +851,7 @@ class SimMotionTests(unittest.TestCase):
             self.assertAlmostEqual(kd, 0.0, places=6)
             self.assertAlmostEqual(float(fake.last_damping_kd), 0.0, places=6)
             self.assertTrue(arm.poll().grav_active)
-            self.assertIn("gravity_compensation_step", fake.calls)
+            self.assertIn("compute_compensation_torque", fake.calls)
             self.assertIsNone(arm.set_ctrl_mode("Position"))
         finally:
             arm.stop()
@@ -857,7 +882,7 @@ class SimMotionTests(unittest.TestCase):
             self.assertAlmostEqual(float(fake.last_damping_kd), 0.0, places=6)
             self.assertTrue(arm.poll().grav_active)
             self.assertIn("apply_compensation_torque", fake.calls)
-            self.assertNotIn("gravity_compensation_step", fake.calls)
+            self.assertNotIn("compute_compensation_torque", fake.calls)
             self.assertIsNone(arm.set_ctrl_mode("Position"))
         finally:
             arm.stop()
@@ -872,16 +897,16 @@ class SimMotionTests(unittest.TestCase):
             fake.enable()
             arm._dyn_ready = True
             self.assertIsNone(arm.set_ctrl_mode("Impedance"))
-            deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline:
-                if "start_gravity_compensation" in fake.calls:
-                    break
-                time.sleep(0.02)
-            self.assertIn("start_gravity_compensation", fake.calls)
-            kw = fake.last_grav_kwargs
-            self.assertTrue(kw.get("friction"))
-            self.assertFalse(kw.get("hold_on_release"))
-            self.assertGreater(max(abs(float(x)) for x in kw.get("k_soft") or [0.0]), 0.5)
+            self.assertIn("compute_compensation_torque", fake.calls)
+            self.assertIn("apply_compensation_torque", fake.calls)
+            self.assertNotIn("start_gravity_compensation", fake.calls)
+            initial = fake.last_tau_nm[0]
+            fake.q_rad[0] += 0.1
+            deadline = time.monotonic() + 0.4
+            while time.monotonic() < deadline and fake.last_tau_nm[0] > initial - 0.04:
+                time.sleep(.005)
+            self.assertLess(fake.last_tau_nm[0], initial - .04)
+            self.assertTrue(fake.last_grav_kwargs["friction"])
             self.assertIsNone(arm.set_ctrl_mode("Position"))
         finally:
             arm.stop()
@@ -960,7 +985,7 @@ class SimMotionTests(unittest.TestCase):
             arm._dyn_ready = False
             err = arm.set_ctrl_mode("Gravity")
             self.assertIsNotNone(err)
-            self.assertIn("J1", err or "")
+            self.assertIn("J3", err or "")
             self.assertEqual(arm._ctrl_mode, "Position")
             self.assertFalse(arm.poll().float_ok)
         finally:
@@ -989,7 +1014,7 @@ class SimMotionTests(unittest.TestCase):
         finally:
             arm.stop()
 
-    def test_dead_gravity_thread_holds_position_not_servo_j(self) -> None:
+    def test_dead_gravity_thread_blocks_implicit_position_and_servo(self) -> None:
         arm = FafuArm(allow_motion=True, controller_cls=FakeFafuController, required=True)
         arm.start()
         try:
@@ -1011,23 +1036,26 @@ class SimMotionTests(unittest.TestCase):
             self.assertIsNone(arm.set_ctrl_mode("Gravity"))
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
-                th = arm._grav_th
+                th = arm._torque.thread
                 if th is None or not th.is_alive():
                     break
                 time.sleep(0.02)
-            self.assertTrue(arm._grav_err)
+            self.assertTrue(arm._torque.error)
             before = list(fake.calls)
             for _ in range(10):
                 arm.servo(0.01)
                 time.sleep(0.005)
-            self.assertEqual(arm._ctrl_mode, "Position")
+            self.assertTrue(arm._writer_err)
             self.assertFalse(arm._float_writer_active())
-            self.assertNotIn("servo_j", fake.calls[len(before) :])
+            for action in ("servo_j", "enable", "hold_position"):
+                self.assertNotIn(action, fake.calls[len(before):])
+            self.assertIsNotNone(arm.apply_targets([12.0, 40.0, 40.0, 0.0, 0.0, 0.0], 40.0, stream=True))
+            self.assertIsNone(arm.set_powered(True))
             self.assertIsNone(arm.apply_targets([12.0, 40.0, 40.0, 0.0, 0.0, 0.0], 40.0, stream=True))
         finally:
             arm.stop()
 
-    def test_tau_maps_onto_live_joint_ids(self) -> None:
+    def test_tau_rejects_partial_joint_ids(self) -> None:
         arm = FafuArm(allow_motion=True, controller_cls=FakeFafuController, required=True)
         arm.start()
         try:
@@ -1037,8 +1065,9 @@ class SimMotionTests(unittest.TestCase):
             fake._joint_motor_ids = [1, 2, 4, 5, 6]
             fake.num_joints = 5
             tau = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
-            mapped = arm._vec_to_sdk(tau, fake)
-            self.assertEqual(mapped, [0.1, 0.2, 0.4, 0.5, 0.6])
+            with self.assertRaises(ValueError):
+                arm._vec_to_sdk(tau, fake)
+            self.assertNotIn("apply_compensation_torque", fake.calls)
         finally:
             arm.stop()
 
@@ -1188,7 +1217,6 @@ class SimMotionTests(unittest.TestCase):
                 n_enable["n"] += 1
                 raise RuntimeError("enable 被拒绝: 机械臂正忙 (state=servoing)。")
 
-            fake.is_enabled = False
             fake.enable = boom  # type: ignore[method-assign]
             self.assertIsNone(arm.apply_cartesian([0.01, 0.0, 0.0], [0.0, 0.0, 0.0]))
             n_j = fake.calls.count("servo_j")
@@ -1198,6 +1226,12 @@ class SimMotionTests(unittest.TestCase):
             self.assertFalse(arm._parked)
             self.assertTrue(arm._servo_intent)
             self.assertTrue(arm._servoing)
+            fake.is_enabled = False
+            self.assertIsNotNone(arm.apply_cartesian([0.01, 0, 0], [0, 0, 0]))
+            n_j = fake.calls.count("servo_j")
+            arm.servo(0.01)
+            self.assertEqual(fake.calls.count("servo_j"), n_j)
+            self.assertEqual(n_enable["n"], 0)
         finally:
             arm.stop()
 
@@ -1277,12 +1311,17 @@ class SimMotionTests(unittest.TestCase):
             self.assertIn("gripper_control", fake.calls)
             self.assertIsNone(arm.set_gripper_open(False))
             arm.servo(0.01)
-            self.assertFalse(arm.poll().gripper_open)
+            # 闭合刚发出，命令方向与实测状态必须可同时辨认。
+            moving = arm.poll()
+            self.assertFalse(moving.gripper_target_open)
+            self.assertIsNone(moving.gripper_open, "在途不应显示静止端点")
+            self.assertTrue(moving.gripper_moving)
+            self.assertAlmostEqual(moving.gripper_deg, fake.gripper_deg)
             fake.sim_teach = False
             fake.gripper_deg = 0.0
             fake.gripper_open = True
             snap = arm.poll()
-            self.assertFalse(snap.gripper_open)
+            self.assertIsNone(snap.gripper_open, "低于限位的实测不能当作正常闭合")
             self.assertLess(snap.gripper_deg, 8.0)
         finally:
             arm.stop()
@@ -1397,11 +1436,14 @@ class TrajMotionTests(unittest.TestCase):
                     arm = core.snapshot()["arm"]
                     if arm.get("replay_active"):
                         saw_replay = True
-                    if saw_replay and not arm.get("replay_active") and arm["q_deg"][0] > 6.0:
+                    if saw_replay and not core.program.active:
                         break
                     time.sleep(0.04)
                 arm = core.snapshot()["arm"]
-                self.assertGreater(arm["q_deg"][0], 6.0)
+                self.assertTrue(saw_replay, (core.program.status, core.program.error,
+                                             arm.get("replay_result"), arm.get("writer_error")))
+                self.assertEqual(core.program.status, "completed", core.program.error)
+                self.assertGreater(arm["feedback_deg"][0], 6.0)
                 fake = FakeFafuController.last
                 assert fake is not None
                 self.assertIn("servo_j", fake.calls)
@@ -1498,7 +1540,7 @@ class TrajMotionTests(unittest.TestCase):
             finally:
                 core.stop()
 
-    def test_replay_keeps_session_when_servo_j_false(self) -> None:
+    def test_replay_fails_when_servo_j_false(self) -> None:
         from robot_station.traj import TrajectoryWriter
         from tests.test_traj import recordings_tmpdir
 
@@ -1535,12 +1577,15 @@ class TrajMotionTests(unittest.TestCase):
                 for _ in range(50):
                     arm.servo(0.01)
                     time.sleep(0.008)
-                self.assertGreaterEqual(n["n"], 5)
-                self.assertTrue(fake.is_servoing)
+                self.assertEqual(n["n"], 4)
+                snap = arm.poll()
+                self.assertFalse(snap.command_enabled)
+                self.assertEqual(snap.replay_result["status"], "failed")
+                self.assertIn("gripper hold", snap.writer_error)
             finally:
                 arm.stop()
 
-    def test_replay_offline_gripper_does_not_fault_writer(self) -> None:
+    def test_replay_offline_gripper_rejected_before_motion(self) -> None:
         from robot_station.traj import TrajectoryWriter
         from tests.test_traj import recordings_tmpdir
 
@@ -1558,18 +1603,17 @@ class TrajMotionTests(unittest.TestCase):
                     writer.log(
                         [0.12 + 0.008 * i, 0.70, 0.70, 0.0, 0.0, 0.0],
                         [0.0] * 6,
-                        0.2 if i < 8 else 1.4,
+                        0.2 if i < 8 else 1.2,
                         0.0,
                     )
                     time.sleep(0.012)
                 writer.close()
-                self.assertIsNone(arm.replay_start(str(path), 1.0, 80.0))
+                self.assertIn("夹爪", arm.replay_start(str(path), 1.0, 80.0))
                 for _ in range(40):
                     arm.servo(0.01)
-                    time.sleep(0.008)
-                err = str(arm._writer_err or "")
-                self.assertNotIn("夹爪", err)
-                self.assertTrue(fake.is_servoing or not arm._replay_frames)
+                self.assertFalse(arm._writer_err)
+                self.assertFalse(arm.is_replaying)
+                self.assertEqual(arm._joint_serial, 0)
             finally:
                 arm.stop()
 
@@ -1605,29 +1649,42 @@ class TrajMotionTests(unittest.TestCase):
                 self._pump_arm(arm, 0.05)
                 closed = float(arm.gripper_limits[0])
                 open_rad = math.radians(float(arm.gripper_limits[1]))
-                self.assertAlmostEqual(arm._grip_cmd_deg, closed)
+                self.assertAlmostEqual(arm.poll().gripper_target_deg, closed)
                 path = self._write_grip_file(tmp, "flat_open.jsonl", list(fake.q_rad), [open_rad] * 12)
-                # The file's constant open angle is not a gripper action, so continuing
-                # the recording must not demand that the closed gripper match it.
+                # 闭合目标已发送，这时还未得到足够新反馈。禁止直接切到回放。
+                self.assertTrue(arm.replay_start(str(path), 1.0, 80.0))
+                self.assertFalse(arm.is_replaying)
+                def wait_for_confirmation():
+                    for _ in range(100):
+                        if arm.poll().gripper_action.get("status") == "confirmed":
+                            break
+                        self._pump_arm(arm, .01)
+                    self.assertEqual(arm.poll().gripper_action.get("status"), "confirmed")
+                    self.assertAlmostEqual(arm.poll().gripper_deg, closed)
+
+                wait_for_confirmation()
+                # 文件中恒定的张开角度不代表夹爪动作，续录和回放应保留已确认闭合。
                 self.assertIsNone(arm.record_start(append_from=path.name, teach="soft"))
                 self.assertIsNone(arm.record_stop())
                 fake.calls.clear()
                 self.assertIsNone(arm.replay_start(str(path), 1.0, 80.0))
-                self.assertFalse(arm._replay_drive_gripper)
+                self.assertFalse(arm._replay.path.channel.active)
                 self._pump_arm(arm, 0.8)
-                self.assertAlmostEqual(arm._grip_cmd_deg, closed)
+                self.assertAlmostEqual(arm.poll().gripper_target_deg, closed)
                 self.assertFalse(fake.gripper_open)
                 self.assertNotIn("open_gripper", fake.calls)
                 self.assertNotIn("gripper_control", fake.calls)
                 self._pump_arm(arm, 0.6)
-                self.assertFalse(arm._replay_frames)
+                self.assertFalse(arm.is_replaying)
                 fake.calls.clear()
+                previous = arm.poll().gripper_action["id"]
                 self.assertIsNone(arm.set_gripper_open(False))
-                self._pump_arm(arm, 0.05)
+                wait_for_confirmation()
+                self.assertNotEqual(arm.poll().gripper_action["id"], previous)
                 fake.calls.clear()
                 self.assertIsNone(arm.replay_start(str(path), 1.0, 80.0))
                 self._pump_arm(arm, 0.8)
-                self.assertAlmostEqual(arm._grip_cmd_deg, closed)
+                self.assertAlmostEqual(arm.poll().gripper_target_deg, closed)
                 self.assertFalse(fake.gripper_open)
                 self.assertNotIn("open_gripper", fake.calls)
                 self.assertNotIn("gripper_control", fake.calls)
@@ -1649,9 +1706,9 @@ class TrajMotionTests(unittest.TestCase):
                 grips = [math.radians(opened)] * 4 + [math.radians(closed)] * 28
                 path = self._write_grip_file(tmp, "grip_closes.jsonl", list(fake.q_rad), grips)
                 self.assertIsNone(arm.replay_start(str(path), 1.0, 80.0))
-                self.assertTrue(arm._replay_drive_gripper)
+                self.assertTrue(arm._replay.path.channel.active)
                 self._pump_arm(arm, 1.4)
-                self.assertAlmostEqual(arm._grip_cmd_deg, closed, delta=2.0)
+                self.assertAlmostEqual(arm.poll().gripper_target_deg, closed, delta=2.0)
                 self.assertFalse(fake.gripper_open)
             finally:
                 arm.stop()
@@ -1664,6 +1721,7 @@ class TrajMotionTests(unittest.TestCase):
                 StationConfig(arm="sim", open_browser=False, control_hz=80, watchdog_s=2.0)
             )
             core.start()
+            core.add_client("a")
             self.assertIsNone(core.on_power("a", True))
             try:
                 self.assertEqual(core.arm_mode(), "Position")
@@ -1731,17 +1789,17 @@ class TrajMotionTests(unittest.TestCase):
                     time.sleep(0.012)
                 writer.close()
                 self.assertIsNone(arm.replay_start(str(path), 1.0, 80.0))
-                self.assertIsNone(arm._replay_t0)
+                self.assertIsNone(arm._replay.started)
                 for _ in range(8):
                     arm.servo(0.01)
-                self.assertIsNone(arm._replay_t0)
+                self.assertIsNone(arm._replay.started)
                 deadline = time.monotonic() + 1.2
                 while time.monotonic() < deadline:
                     arm.servo(0.01)
                     time.sleep(0.01)
-                    if arm._replay_t0 is not None:
+                    if arm._replay.started is not None:
                         break
-                self.assertIsNotNone(arm._replay_t0)
+                self.assertIsNotNone(arm._replay.started)
             finally:
                 arm.stop()
 
@@ -1757,7 +1815,7 @@ class TrajMotionTests(unittest.TestCase):
         self.assertAlmostEqual(wps[-1][5], 15.0, places=1)
         arm.stop()
 
-    def test_waypoint_path_still_uses_existing_channel(self) -> None:
+    def test_waypoint_path_uses_verified_servo_channel(self) -> None:
         core = MotionCore(
             StationConfig(arm="sim", open_browser=False, control_hz=80, watchdog_s=2.0)
         )
@@ -1769,7 +1827,15 @@ class TrajMotionTests(unittest.TestCase):
             self.assertIsNone(core.on_path("a", [start, goal], 80.0))
             fake = FakeFafuController.last
             assert fake is not None
-            self.assertIn("move_jntspace_path", fake.calls)
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and core.arm.is_homing:
+                time.sleep(0.01)
+            snap = core.arm.poll()
+            self.assertFalse(snap.joint_path_active)
+            self.assertGreater(snap.joint_serial, 10)
+            self.assertAlmostEqual(snap.feedback_deg[0], goal[0], places=5)
+            self.assertIn("servo_j", fake.calls)
+            self.assertNotIn("move_jntspace_path", fake.calls)
         finally:
             core.stop()
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import unittest
 from unittest.mock import patch
 
@@ -93,6 +92,26 @@ class TeachControlTests(unittest.TestCase):
         self.advance(1500)
         self.assertEqual([round(q, 1) for q in arm.poll().feedback_deg], [25,40,40,0,0,0])
 
+    def test_path_is_cancelled_if_pose_changes_before_first_servo_session(self):
+        arm = self.core.arm
+        self.assertIsNone(arm.apply_targets([20,40,40,0,0,0], 20, safe_shoulder=False))
+        arm._robot.teleport([-10,35,35,0,0,0], is_radians=False)
+        self.advance(2)
+        snap = arm.poll()
+        self.assertIn("起点变化", snap.writer_error)
+        self.assertNotIn("servo_start", arm._robot.calls)
+        self.assertNotIn("servo_j", arm._robot.calls)
+        self.assertFalse(snap.command_enabled)
+        self.assertAlmostEqual(snap.feedback_deg[0], -10.)
+
+    def test_cartesian_increment_after_idle_uses_measurement_even_with_cached_target(self):
+        arm = self.core.arm
+        arm._robot.sim_teach = False
+        arm._servo_cmd_rad = arm._q_rad([30,40,40,0,0,0])
+        self.assertFalse(arm._servoing)
+        self.assertIsNone(arm.apply_cartesian([.001,0.,0.],[0.]*3))
+        self.assertLess(abs(arm.poll().target_deg[0]), 1.)
+
     def test_park_never_restores_a_stale_servo_pose(self):
         arm = self.core.arm
         for simulated in (True, False):
@@ -124,11 +143,19 @@ class TeachControlTests(unittest.TestCase):
             self.advance(10)
             self.core.on_park("another-window")
             self.assertTrue(arm._home_path)
-            self.core.on_park("ui")
-            self.assertFalse(arm._home_path)
-            before = arm.poll().feedback_deg
-            self.advance(20)
-            self.assertEqual(arm.poll().feedback_deg, before)
+            from tests.control_fixture import TestClock
+            clock = TestClock()
+            with patch("robot_station.adapters.fafu_arm.control_now", clock.monotonic):
+                self.core.on_park("ui")
+                self.assertFalse(arm._home_path)
+                before = arm.poll().feedback_deg
+                self.assertIn("停止确认", self.core.on_cartesian_pose(
+                    "ui", [0.3,0,0.3], [0,0,0],10,stream=True))
+                for _ in range(20):
+                    clock.t += 0.01
+                    self.advance(1)
+                self.assertEqual(arm.poll().interruption["status"], "confirmed")
+                self.assertEqual(arm.poll().feedback_deg, before)
             self.assertIsNone(self.core.on_cartesian_pose("ui", [0.3,0,0.3], [0,0,0],10,stream=True))
             self.assertIsNone(self.core.on_arm_targets("ui", [-20,40,40,0,0,0],10))
             self.core.on_park("ui")

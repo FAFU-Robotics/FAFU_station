@@ -4,22 +4,20 @@
 from __future__ import annotations
 
 import argparse
-import json
+import html
+import http.client
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
+from urllib.parse import quote
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CONF = HERE / "station_client.conf"
 DEFAULT_PORT = 9400
-MOTION_PORT = 9470
 DEFAULT_PATH = "/"
 APP_TITLE = "FAFU 机械臂站控"
 WAIT_S = 25.0
@@ -62,7 +60,7 @@ _LOADING_HTML = """<!DOCTYPE html>
   <div class="box">
     <h1>正在启动机械臂站控</h1>
     <p>目标：<code>{url}</code></p>
-    <p>控制页马上打开。真机 USB 在后台连接，不会挡住这个窗口。</p>
+    <p>正在核对本机服务。请在控制页确认连接目标及使能状态。</p>
     <p>日志：%TEMP%\\fafu-station-app.log</p>
     <!-- host={host} port={port} -->
   </div>
@@ -144,78 +142,34 @@ def _load_conf(path: Path) -> dict[str, str]:
     data: dict[str, str] = {}
     if not path.is_file():
         return data
-    with path.open("r", encoding="utf-8") as fh:
-        for raw in fh:
+    with path.open("r", encoding="utf-8-sig") as fh:
+        for i, raw in enumerate(fh, 1):
             line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
+            if not line or line.startswith("#"):
                 continue
-            key, _, value = line.partition("=")
-            data[key.strip()] = value.strip()
+            key, sep, value = line.partition("=")
+            key = key.strip()
+            if key not in ("HOST", "PORT", "PATH") or key in data or not sep or not value.strip():
+                raise ValueError(f"窗口配置第 {i} 行字段无效或重复")
+            data[key] = value.strip()
     return data
-
-
-def _save_host(host: str, port: int) -> None:
-    if not CONF.parent.is_dir():
-        return
-    lines: list[str] = []
-    if CONF.is_file():
-        lines = CONF.read_text(encoding="utf-8").splitlines()
-    written = {"HOST": False, "PORT": False}
-    out: list[str] = []
-    for line in lines:
-        raw = line.strip()
-        if raw.startswith("HOST="):
-            out.append(f"HOST={host}")
-            written["HOST"] = True
-        elif raw.startswith("PORT="):
-            out.append(f"PORT={port}")
-            written["PORT"] = True
-        else:
-            out.append(line)
-    if not written["HOST"]:
-        out.append(f"HOST={host}")
-    if not written["PORT"]:
-        out.append(f"PORT={port}")
-    CONF.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
 def _norm_path(path: str) -> str:
     raw = (path or DEFAULT_PATH).strip() or DEFAULT_PATH
-    if not raw.startswith("/"):
-        raw = "/" + raw
-    return raw
+    if raw.startswith("//") or "\\" in raw or any(ord(c) < 32 for c in raw):
+        raise ValueError("窗口页面必须为本机相对路径")
+    return quote(raw if raw.startswith("/") else "/" + raw, safe="/?&=_%+#:@~-")
 
 
 def _make_url(host: str, port: int, path: str) -> str:
     return f"http://{host}:{int(port)}{_norm_path(path)}"
 
 
-def _port_open(host: str, port: int, timeout: float = 0.35) -> bool:
-    if not host:
-        return False
-    sock = socket.socket()
-    sock.settimeout(timeout)
-    try:
-        sock.connect((host, int(port)))
-    except OSError:
-        return False
-    finally:
-        sock.close()
-    return True
+def _port_open(host: str, port: int, timeout: float = 0.35, *, http=False) -> bool:
+    from robot_station.lock import port_open
 
-
-def _looks_like_station(host: str, port: int) -> bool:
-    url = f"http://{host}:{int(port)}/api/lab"
-    try:
-        with urllib.request.urlopen(url, timeout=0.7) as resp:
-            raw = resp.read(800)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return False
-    try:
-        data = json.loads(raw.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
-        return False
-    return bool(isinstance(data, dict) and data.get("ok") and data.get("station_port"))
+    return bool(host) and port_open(port, host, http=http, timeout=timeout)
 
 
 def _wait_ready(host: str, port: int, timeout_s: float, proc: subprocess.Popen | None = None) -> bool:
@@ -226,7 +180,7 @@ def _wait_ready(host: str, port: int, timeout_s: float, proc: subprocess.Popen |
         if proc is not None and proc.poll() is not None:
             _log(f"host exited {proc.returncode} before :{port} listened")
             return False
-        if _port_open(host, port):
+        if _port_open(host, port, http=True) and _station_http_ok(port):
             return True
         time.sleep(0.3)
     return False
@@ -250,68 +204,94 @@ def _has_pinocchio() -> bool:
 
 
 def _live_arm_wanted() -> bool:
-    return (os.environ.get("STATION_ALLOW_LIVE_ARM") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    from robot_station.serial_guard import live_serial_allowed
+
+    return live_serial_allowed()
+
+
+def _desktop_config(port: int | None = None):
+    from robot_station.config import load_config
+
+    live = _live_arm_wanted()
+    if os.environ.get("STATION_DESKTOP_SIM_ONLY") == "1":
+        cfg = load_config().for_launch(host="127.0.0.1", port=port, arm="sim", camera="mock")
+        if live or cfg.arm_allow_motion or cfg.arm_connect_on_start or cfg.arm_watch or cfg.camera_watch:
+            raise ValueError("仿真验收禁止真机授权、自动连接和设备热插拔监测")
+        return cfg
+    return load_config().for_launch(
+        host="127.0.0.1", port=port, arm="fafu" if live else None,
+        allow_motion=live, camera="auto" if live else None, arm_watch=live, camera_watch=live,
+    )
 
 
 def _station_info(port: int) -> dict:
-    url = f"http://127.0.0.1:{int(port)}/api/info"
+    """直连本机，不经系统代理，也不跟随重定向。"""
+    from robot_station.control_json import loads
+
+    conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=0.8)
     try:
-        with urllib.request.urlopen(url, timeout=0.8) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError):
+        conn.request("GET", "/api/info", headers={"Connection": "close"})
+        with conn.getresponse() as resp:
+            if resp.status != 200:
+                return {}
+            raw = resp.read(65537)
+            if len(raw) > 65536:
+                return {}
+            data = loads(raw)
+    except (http.client.HTTPException, OSError, ValueError, RecursionError):
         return {}
+    finally:
+        conn.close()
     return data if isinstance(data, dict) else {}
 
 
-def _running_code_matches(port: int | None = None) -> bool:
-    """True when the motion process was started from this tree's control files.
+def _running_code_matches(port: int, *, info=None, cfg=None) -> bool:
+    """只采信运动启动时冻结的 boot_rev，不能用运行期间从磁盘重算的版本替代。"""
+    from robot_station.runtime import station_code_rev
 
-    ``boot_rev`` is frozen at motion start. Do not use a live disk hash from
-    ``/api/info`` — an old host recomputing ``station_code_rev()`` would look
-    current and never ``--replace``.
-    """
-    try:
-        from robot_station.runtime import station_code_rev
-    except Exception:
-        return False
-    info = _station_info(port or DEFAULT_PORT)
-    boot = str(info.get("boot_rev") or "").strip()
-    if not boot:
+    if info is None:
+        info = _station_info(port)
+    boot = info.get("boot_rev")
+    if not isinstance(boot, str) or not boot:
         return False
     try:
-        disk = station_code_rev(_repo_root())
-    except Exception:
+        cfg = cfg or _desktop_config(port)
+        disk = station_code_rev(_repo_root(), sdk_root=cfg.arm_sdk, cfg_path=cfg.arm_cfg)
+    except (OSError, ValueError, RuntimeError):
         return False
     return boot == disk
 
 
-def _station_http_ok(port: int) -> bool:
-    info = _station_info(port)
-    if isinstance(info, dict) and info.get("ok"):
-        return True
-    return _looks_like_station("127.0.0.1", port)
+def _existing_live_station_ok(info: dict) -> bool:
+    # 许可属于当前运动进程。操作员可以已切到仿真，不能为恢复窗口擅自切换设备。
+    return info.get("arm_allow_motion") is True and info.get("live_serial_allowed") is True
 
 
 def _motion_up() -> bool:
-    return _port_open("127.0.0.1", MOTION_PORT)
-
-
-def _live_station_ready(port: int) -> bool:
-    return _existing_live_station_ok(_station_info(port))
-
-
-def _existing_live_station_ok(info: dict | None) -> bool:
-    """Reuse a live arm host. Camera mock must not kill a working serial session."""
-    if not info:
+    try:
+        cfg = _desktop_config()
+        return _port_open(cfg.motion_host, cfg.motion_port)
+    except (OSError, ValueError):
         return False
-    if str(info.get("arm") or "") != "fafu":
+
+
+def _station_http_ok(port: int) -> bool:
+    """首次启动、窗口复用、网页补启和重连共享此判据。"""
+    if not _motion_up():
         return False
-    return bool(info.get("arm_allow_motion"))
+    try:
+        cfg = _desktop_config(port)
+        info = _station_info(port)
+        return (
+            info.get("ok") is True and type(info.get("http_port")) is int
+            and info["http_port"] == port and info.get("robot_id") == cfg.robot_id
+            and info.get("motion_config_rev") == cfg.motion_hash()
+            and (_existing_live_station_ok(info) if _live_arm_wanted() else
+                 info.get("arm_allow_motion") is False and info.get("live_serial_allowed") is False)
+            and _running_code_matches(port, info=info, cfg=cfg)
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _station_should_outlive_window() -> bool:
@@ -319,33 +299,30 @@ def _station_should_outlive_window() -> bool:
     return _live_arm_wanted() or _motion_up()
 
 
-def _spawn_local_station(web_only: bool = False, *, replace_web: bool = False) -> subprocess.Popen | None:
+def _spawn_local_station(web_only: bool = False, *, port: int = DEFAULT_PORT) -> subprocess.Popen | None:
     root = _repo_root()
     run_py = root / "run_station.py"
     if not run_py.is_file():
         return None
-    cmd = [_python_exe(), str(run_py), "--no-browser"]
-    if web_only:
-        cmd.extend(["--web-only", "--camera", "auto"])
-        if replace_web:
-            cmd.append("--replace")
-            _log("9400 hung, motion still up: replace web-only (do not kill arm)")
-        else:
-            _log("9400 down, motion still up: spawn web-only + camera auto")
-    elif _live_arm_wanted():
-        cmd.extend(["--replace", "--arm", "fafu", "--allow-motion", "--camera", "auto"])
-        _log("live arm: STATION_ALLOW_LIVE_ARM set, spawning fafu + allow-motion + camera auto")
     try:
-        from robot_station.portable import child_env
+        from robot_station.portable import bundle_child_options, child_env
 
+        cfg = _desktop_config(port)
         env = child_env(root)
-    except Exception:
-        env = os.environ.copy()
+        bundle_options = bundle_child_options()
+        cmd = [_python_exe(), "-B", str(run_py), "--no-browser", "--host", cfg.listen_host,
+               "--port", str(port), "--expected-motion-config", cfg.motion_hash()]
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        _log(f"无法确定站控配置或私有运行时，已取消启动 {exc}")
+        return None
+    if web_only:
+        cmd.append("--web-only")
     if _live_arm_wanted():
-        # USB 热插拔：记录调试板变化，不自动连接或切换目标；
-        # 作业相机插拔时自动重认。见 robot_station/usb_watch.py。
+        cmd.extend(["--arm", "fafu", "--allow-motion", "--camera", "auto"])
         env["STATION_ARM_WATCH"] = "1"
         env["STATION_CAMERA_WATCH"] = "1"
+    elif os.environ.get("STATION_DESKTOP_SIM_ONLY") == "1":
+        cmd.extend(["--arm", "sim", "--camera", "mock"])
     log_fh = None
     try:
         log_fh = HOST_LOG.open("a", encoding="utf-8")
@@ -356,6 +333,7 @@ def _spawn_local_station(web_only: bool = False, *, replace_web: bool = False) -
         "env": env,
         "stdout": log_fh,
         "stderr": subprocess.STDOUT,
+        **bundle_options,
     }
     if os.name == "nt":
         # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
@@ -368,141 +346,48 @@ def _spawn_local_station(web_only: bool = False, *, replace_web: bool = False) -
     else:
         kwargs["start_new_session"] = True
     _log("spawn " + " ".join(cmd))
-    return subprocess.Popen(cmd, **kwargs)
+    try:
+        return subprocess.Popen(cmd, **kwargs)
+    except OSError as exc:
+        _log(f"无法启动站控子进程 {exc}")
+        return None
+    finally:
+        if log_fh != subprocess.DEVNULL:
+            log_fh.close()
 
 
-def _spawn_and_wait(port: int, *, web_only: bool, replace_web: bool = False) -> tuple[bool, subprocess.Popen | None]:
-    proc = _spawn_local_station(web_only=web_only, replace_web=replace_web)
-    if proc is None:
-        return False, None
-    need_motion = not web_only and _live_arm_wanted()
-    deadline = time.monotonic() + WAIT_S
-    saw_gap = not replace_web
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
-            if (not need_motion and _port_open("127.0.0.1", port)
-                    and (not replace_web or _station_http_ok(port))):
-                return True, proc
-            _log(f"host exited {proc.returncode} before :{port} listened")
-            return False, None
-        up = _port_open("127.0.0.1", port)
-        ok = up and (not replace_web or _station_http_ok(port))
-        if need_motion:
-            ok = ok and _motion_up() and _running_code_matches(port)
-        if replace_web and not saw_gap:
-            if not up or not _station_http_ok(port):
-                saw_gap = True
-            time.sleep(0.3)
-            continue
-        if ok:
-            return True, proc
-        time.sleep(0.3)
-    _stop_proc(proc)
+def _spawn_and_wait(port: int, *, web_only: bool) -> tuple[bool, subprocess.Popen | None]:
+    proc = _spawn_local_station(web_only=web_only, port=port)
+    if proc is not None and _wait_ready("127.0.0.1", port, WAIT_S, proc):
+        return True, proc
+    _log("未核实站控启动结果，保留已有进程")
     return False, None
 
 
-def _stop_proc(proc: subprocess.Popen | None) -> None:
-    if proc is None or proc.poll() is not None:
-        return
-    if os.name == "nt":
-        try:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=8,
-                check=False,
-            )
-            proc.wait(timeout=3.0)
-            return
-        except Exception:
-            pass
-    proc.terminate()
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
+def _select_station(port: int, *, wait: bool) -> tuple[bool, subprocess.Popen | None]:
+    """桌面只附着同版站控或补缺失网页，不为替换代码、模型或依赖抢占设备。"""
+    if _port_open("127.0.0.1", port, http=True):
+        if not _station_http_ok(port):
+            _log(f"existing :{port} has no matching motion identity, never replace while motion")
+            return False, None
+        if _live_arm_wanted() and _has_pinocchio() and not _station_info(port).get("dyn_ready"):
+            _log("dyn_ready=false, keep the current station and its selected model")
+        _log(f"attach existing :{port}")
+        return True, None
+    motion_up = _motion_up()
+    if motion_up:
+        _log(f"port {port} down, motion still up, request web-only (do not kill arm)")
+    if wait:
+        return _spawn_and_wait(port, web_only=motion_up)
+    return False, _spawn_local_station(web_only=motion_up, port=port)
 
 
 def _ensure_local_station(port: int) -> tuple[bool, subprocess.Popen | None]:
-    http_up = _port_open("127.0.0.1", port)
-    motion_up = _motion_up()
-    if http_up and motion_up:
-        if _live_arm_wanted() and not _running_code_matches(port):
-            _log(
-                f"motion :{MOTION_PORT} is up but code_rev != disk; "
-                "--replace so enable/servo patches actually load"
-            )
-            return _spawn_and_wait(port, web_only=False)
-        if _live_arm_wanted() and _has_pinocchio():
-            info = _station_info(port)
-            if info and not bool(info.get("dyn_ready")):
-                _log(
-                    "this Python has pinocchio but live station dyn_ready=false; "
-                    "--replace so SDK gravity_compensation_step can load"
-                )
-                return _spawn_and_wait(port, web_only=False)
-        _log(f"attach existing :{port} (motion :{MOTION_PORT} up, never replace while motion)")
-        return True, None
-    if http_up and _live_arm_wanted():
-        info = _station_info(port)
-        arm = str((info or {}).get("arm") or "")
-        # /api/info may still describe the last snapshot after 9470 exits.
-        # An orphan web process cannot control the arm, even if it says fafu.
-        _log(
-            f"live arm requested; existing :{port} is arm={arm or 'unknown'} "
-            f"camera={(info or {}).get('camera') or 'unknown'} without motion, replacing"
-        )
-        return _spawn_and_wait(port, web_only=False)
-    if http_up:
-        return True, None
-    if motion_up:
-        _log(f"port {port} down, motion :{MOTION_PORT} still up — web-only (do not kill arm)")
-        return _spawn_and_wait(port, web_only=True)
-        _log(f"port {port} down, starting host")
-    return _spawn_and_wait(port, web_only=False)
+    return _select_station(port, wait=True)
 
 
 def _kickoff_local_station(port: int) -> tuple[bool, subprocess.Popen | None]:
-    """Start or attach the host without waiting on USB / 9470 boot.
-
-    The window must open first. Return ``(page_ready, child)``.
-    ``page_ready`` means :9400 is already serving this tree.
-    """
-    http_up = _port_open("127.0.0.1", port)
-    motion_up = _motion_up()
-    if http_up and motion_up:
-        if _live_arm_wanted() and not _running_code_matches(port):
-            _log(
-                f"motion :{MOTION_PORT} is up but code_rev != disk; "
-                "spawn --replace in background so the window can open"
-            )
-            return False, _spawn_local_station(web_only=False)
-        if _live_arm_wanted() and _has_pinocchio():
-            info = _station_info(port)
-            if info and not bool(info.get("dyn_ready")):
-                _log(
-                    "this Python has pinocchio but live station dyn_ready=false; "
-                    "spawn --replace in background so SDK gravity_compensation_step can load"
-                )
-                return False, _spawn_local_station(web_only=False)
-        _log(f"attach existing :{port} (motion :{MOTION_PORT} up, never replace while motion)")
-        return True, None
-    if http_up and _live_arm_wanted():
-        info = _station_info(port)
-        arm = str((info or {}).get("arm") or "")
-        _log(
-            f"live arm requested; existing :{port} is arm={arm or 'unknown'} "
-            f"camera={(info or {}).get('camera') or 'unknown'} without motion, replacing"
-        )
-        return False, _spawn_local_station(web_only=False)
-    if http_up:
-        return True, None
-    if motion_up:
-        _log(f"port {port} down, motion :{MOTION_PORT} still up — web-only (do not kill arm)")
-        return False, _spawn_local_station(web_only=True)
-    _log(f"port {port} down, starting host (window first)")
-    return False, _spawn_local_station(web_only=False)
+    return _select_station(port, wait=False)
 
 
 def _guard_web(
@@ -516,10 +401,12 @@ def _guard_web(
     """While the window is open: if 9400 dies and 9470 lives, only respawn the web process."""
     misses = 0
     while not halt.wait(1.5):
-        listening = _port_open(host, port)
+        listening = _port_open(host, port, http=True)
         if listening:
             misses = 0
             if state.get("offline"):
+                if not _station_http_ok(port):
+                    continue
                 try:
                     window.load_url(_make_url(host, port, path))
                     state["offline"] = False
@@ -534,9 +421,7 @@ def _guard_web(
         if misses < 2:
             continue
         _log("web lost, motion still up; respawn web-only")
-        ok, _proc = _spawn_and_wait(port, web_only=True, replace_web=False)
-        if not ok and _port_open(host, port):
-            ok, _proc = _spawn_and_wait(port, web_only=True, replace_web=True)
+        ok, _proc = _spawn_and_wait(port, web_only=True)
         if not ok:
             continue
         misses = 0
@@ -555,28 +440,27 @@ class _Api:
         self._port = port
 
     def reconnect(self, host: str, port: str) -> None:
-        host = (host or "").strip() or "127.0.0.1"
-        try:
-            port_i = int(port)
-        except (TypeError, ValueError):
-            port_i = DEFAULT_PORT
+        if not isinstance(host, str) or not isinstance(port, str) or not port.isdecimal() or len(port) > 5:
+            return
+        port_i = int(port)
+        if host not in ("127.0.0.1", "localhost") or port_i != self._port:
+            return
         ready, _proc = _ensure_local_station(port_i)
-        _save_host(host, port_i)
         window = self._holder.get("window")
         if window is None:
             return
         url = _make_url(host, port_i, self._path)
-        if ready or _wait_ready(host, port_i, 2.0):
+        if ready:
             window.load_url(url)
         else:
-            window.load_html(_OFFLINE_HTML.format(url=url, host=host, port=port_i))
+            window.load_html(_OFFLINE_HTML.format(url=html.escape(url), host=host, port=port_i))
 
 
 def _app_profile_dir() -> Path:
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "FAFUArmStationWeb"
-    return Path.home() / ".cache" / "fafu-station-app"
+    return Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "fafu-station-app"
 
 
 def _windows_browser_exes() -> list[Path]:
@@ -594,7 +478,7 @@ def _windows_browser_exes() -> list[Path]:
 
 
 def _app_shell_argv(url: str) -> list[str] | None:
-    """Kept for tests. The product window is pywebview, not a browser."""
+    """网页服务显式请求独立浏览器窗口时使用。桌面入口使用 pywebview。"""
     profile = str(_app_profile_dir())
     args_tail = [
         f"--app={url}",
@@ -689,36 +573,50 @@ def _start_webview(
     if ready:
         window_kwargs["url"] = url
     else:
-        window_kwargs["html"] = _LOADING_HTML.format(url=url, host=host, port=port)
+        window_kwargs["html"] = _LOADING_HTML.format(url=html.escape(url), host=host, port=port)
     window = webview.create_window(**window_kwargs)
     holder["window"] = window
     halt = threading.Event()
     state = {"offline": not ready}
 
-    def _after_start() -> None:
-        threading.Thread(
-            target=_guard_web,
-            args=(window, host, port, path, halt, state),
-            name="web-guard",
-            daemon=True,
-        ).start()
-        if ready:
-            return
-        if _wait_ready(host, port, WAIT_S, child):
-            try:
-                window.load_url(url)
-                state["offline"] = False
-                _log("control page loaded")
-            except Exception as exc:
-                _log(f"late load failed: {exc}")
-            return
-        if not state.get("offline"):
+    def _page_loaded() -> None:
+        if halt.is_set():
             return
         try:
-            window.load_html(_OFFLINE_HTML.format(url=url, host=host, port=port))
-            _log("host did not listen; showing offline page")
+            # 加载页和离线页同样产生 loaded 事件，不能用它们作为站控窗口的成功证据。
+            current = window.evaluate_js(
+                "!!(document.getElementById('app') && document.getElementById('btnReleaseControl'))"
+            )
+            if current is True and _station_http_ok(port):
+                _log(f"control page rendered {webview.renderer}")
         except Exception as exc:
-            _log(f"offline page failed: {exc}")
+            _log(f"control page check failed {exc}")
+
+    window.events.loaded += _page_loaded
+
+    def _after_start() -> None:
+        # 初次等待与恢复守护不能同时装载页面，或在启动未完成时再拉一份网页。
+        if not ready:
+            online = _wait_ready(host, port, WAIT_S, child)
+            if halt.is_set():
+                return
+            try:
+                if online:
+                    window.load_url(url)
+                    state["offline"] = False
+                    _log("control page loaded")
+                else:
+                    window.load_html(_OFFLINE_HTML.format(url=html.escape(url), host=host, port=port))
+                    _log("station identity not confirmed; showing offline page")
+            except Exception as exc:
+                _log(f"control page load failed: {exc}")
+        if not halt.is_set():
+            threading.Thread(
+                target=_guard_web,
+                args=(window, host, port, path, halt, state),
+                name="web-guard",
+                daemon=True,
+            ).start()
 
     _log(f"window {url} ready={ready}")
     start_kwargs = {
@@ -728,7 +626,19 @@ def _start_webview(
     if os.name == "nt":
         start_kwargs["gui"] = "edgechromium"
     else:
-        start_kwargs["gui"] = "gtk"
+        from robot_station.portable import is_portable
+
+        if is_portable():
+            from robot_station.linux_window import check_engine
+
+            try:
+                _log(check_engine())
+            except Exception as exc:
+                _alert(f"无法打开独立控制窗口，请核对 AppImage 组件。\n{exc}")
+                return 1
+            start_kwargs["gui"] = "qt"
+        else:
+            start_kwargs["gui"] = "gtk"
     try:
         try:
             webview.start(_after_start, **start_kwargs)
@@ -743,6 +653,9 @@ def _start_webview(
                 except Exception as exc2:
                     _alert(f"无法打开站控窗口：{exc2}")
                     return 1
+            if start_kwargs["gui"] == "qt":
+                _alert(f"无法打开独立控制窗口，请检查 Qt WebEngine 和桌面会话。\n{exc}")
+                return 1
             _alert(
                 "无法打开独立控制窗口（需要 WebKitGTK / pywebview GTK 后端）。\n"
                 f"{exc}\n\n请使用官方 AppImage，或安装：\n"
@@ -758,22 +671,40 @@ def main() -> int:
         from robot_station.portable import apply_bundled_runtime
 
         apply_bundled_runtime()
-    except Exception:
-        pass
-    conf = _load_conf(CONF)
+        conf = _load_conf(CONF)
+        default_port = int(conf.get("PORT", DEFAULT_PORT))
+    except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        _alert(f"站控运行时或窗口配置无效\n{exc}")
+        return 1
     parser = argparse.ArgumentParser(description=APP_TITLE)
     parser.add_argument("--host", default=conf.get("HOST") or "127.0.0.1")
-    parser.add_argument("--port", type=int, default=int(conf.get("PORT") or DEFAULT_PORT))
+    parser.add_argument("--port", type=int, default=default_port)
     parser.add_argument("--path", default=conf.get("PATH") or DEFAULT_PATH)
+    parser.add_argument("--sim-only", action="store_true", help="禁用真实设备，仅启动仿真臂和模拟相机")
     args = parser.parse_args()
+    if args.sim_only:
+        os.environ.update(STATION_DESKTOP_SIM_ONLY="1", STATION_ALLOW_LIVE_ARM="0",
+                          STATION_ARM_WATCH="0", STATION_CAMERA_WATCH="0")
+    host = args.host.strip()
+    if host not in ("127.0.0.1", "localhost") or not 0 < args.port <= 65535:
+        _alert("控制窗口仅支持本机地址和有效端口，请检查配置。")
+        return 1
+    try:
+        path = _norm_path(args.path)
+        cfg = _desktop_config(args.port)
+        if _live_arm_wanted():
+            from robot_station.sdk_loader import preflight
 
-    host = (args.host or "127.0.0.1").strip() or "127.0.0.1"
-
+            _log(f"SDK {preflight(cfg.arm_sdk, cfg.arm_cfg)}")
+    except Exception as exc:
+        _alert(f"SDK 或配置核验失败，已取消启动。请核对版本和文件路径。\n{exc}")
+        return 1
     _log(f"launch desktop exe={sys.executable}")
     ready, child = _kickoff_local_station(args.port)
-    if host not in ("127.0.0.1", "localhost") and not _port_open(host, args.port):
-        host = "127.0.0.1"
-    path = _norm_path(args.path)
+    if not ready and child is None:
+        _alert("现有站控版本、运动进程或端口无法核实。已保留原进程。"
+               "请在原窗口核对现场与设备状态，正常断开后再更新。")
+        return 1
     url = _make_url(host, args.port, path)
     try:
         return _start_webview(url, ready, host, args.port, path, child)
@@ -781,7 +712,9 @@ def main() -> int:
         if _station_should_outlive_window():
             _log("window closed; leave station running (do not kill arm / web)")
         else:
-            _stop_proc(child)
+            if child is not None and child.poll() is None:
+                from robot_station.maintenance import request_exit
+                request_exit("web", args.port, expected_pid=child.pid)
 
 
 if __name__ == "__main__":

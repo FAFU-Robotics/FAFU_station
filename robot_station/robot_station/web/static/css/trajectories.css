@@ -29,6 +29,9 @@
 .traj-file small { display:block; color:var(--muted); margin-top:6px; font-size:12px; }
 .traj-file small.live { color:var(--error-ink); }
 .traj-library-empty { color:var(--muted); padding:32px 12px; font-size:13px; line-height:1.8; text-align:center; }
+.traj-record-grip { display:flex; align-items:center; gap:7px; cursor:pointer; }
+.traj-record-grip input[type=checkbox] { width:16px; height:16px; margin:0; accent-color:var(--cyan); }
+#btnTrajMigrate { margin:0 0 8px; }
 .traj-file-actions { border-top:1px solid var(--line); padding-top:12px; }
 .traj-file-actions .row { display:flex; gap:5px; margin-top:8px; flex-wrap:wrap; }
 .traj-file-actions button { padding:6px 8px; font-size:13px; }

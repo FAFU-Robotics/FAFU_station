@@ -19,11 +19,11 @@
   let limits = DEFAULT_LIMITS.map((p) => p.slice());
   let gripLimits = [8, 75];
   const GRIP_EFFORT_MIN = 50;
-  const GRIP_EFFORT_MAX = 800;
   let ws = null;
   let last = null;
   let lastPowerSeq = null;
   let lastPowerFeedbackAt = 0;
+  let lastPowerDelay = Infinity;
   let info = null;
   let hz = 0;
   let nCmd = 0;
@@ -43,11 +43,18 @@
   const TELEM_MAGIC = 0x314E5453;
   const TELEM_SIZE = 88;
   let live = false;
-  let myCid = "";
+  let myCid = "", webProtocol = null;
+  const Control = window.StationControl;
+  let commandSerial = 0;
+  let stopWs = null;
+  const issued = new Map();
+  const manualOps = new Set(["arm","cart","cart_go","home","grip","teach","path","mode","script"]);
+  const benchMotion = new Set(["run","step","resume","pause","stop","traj_record","traj_record_stop",
+    "traj_execute","traj_endpoint","traj_endpoint_touch","traj_endpoint_stop","traj_rename","traj_delete"]);
   let ctrlMode = "Position";
   let teachContext = "";
   let spaceMode = "joint";
-  let followDirty = false;
+  let teachSent = false;
   let jointDirty = false;
   let controlTimer = 0;
   let controlRaf = 0;
@@ -113,56 +120,109 @@
 
   const $ = (id) => document.getElementById(id);
 
-  function clipGripEffort(v) {
-    const n = Math.round(Number(v));
-    if (!Number.isFinite(n)) return 300;
-    return Math.max(GRIP_EFFORT_MIN, Math.min(GRIP_EFFORT_MAX, n));
+  function syncGripLimit(arm) {
+    const limit=Control.gripLimit(arm);
+    for(const id of ["gripEffort","gripEffortRange"]){
+      const input=$(id);
+      input.max=String(limit ?? GRIP_EFFORT_MIN);
+      input.title=limit==null?"M7 力矩上限未知":("当前设备允许 "+GRIP_EFFORT_MIN+"–"+limit+" raw");
+    }
+  }
+  function readControl(id, label, min, max, integer=false) {
+    try {
+      return window.StationNumbers.read($(id), {label, min, max, integer});
+    } catch (error) {
+      setAck(error.message, false);
+      return null;
+    }
   }
   function currentGripEffort() {
-    return clipGripEffort($("gripEffort") ? $("gripEffort").value : 300);
+    const limit=Control.gripLimit(last?.arm);
+    if(limit==null){setAck("夹爪力矩上限未知，未发送",false);return null;}
+    return readControl("gripEffort", "夹爪力矩上限", GRIP_EFFORT_MIN, limit, true);
   }
   function paintGripEffortNm() {
-    const raw = currentGripEffort();
-    const factor = last && last.arm && last.arm.gripper_nm_per_raw;
-    if ($("gripEffortUnit")) $("gripEffortUnit").textContent = factor ? "raw ≈ " + (raw * factor).toFixed(2) + " Nm" : "raw";
+    const raw = $("gripEffort").valueAsNumber;
+    const factor = last?.arm?.gripper_nm_per_raw;
+    $("gripEffortUnit").textContent = factor && Number.isFinite(raw) ? "raw ≈ " + (raw * factor).toFixed(2) + " Nm" : "raw";
   }
   function sendGripEffort() {
     paintGripEffortNm();
-    send({ t: "grip", effort: currentGripEffort() });
+    const effort = currentGripEffort();
+    if (effort!=null && deviceState().gripReady) send({t:"grip", effort});
   }
 
+  // 只用于空格键的下一次切换。实测角、动作结果和三维显示均不读取本地意图。
   let gripOpenCmd = null;
+  let pendingGripAngle = null;
   let gripToggleAt = 0;
   const GRIP_CMD_HOLD_MS = 800;
 
+  function clearGripToggle() {
+    // 旧开合方向不能跨越反馈中断。调角回执可能仍在途，不能据此重新允许空格切换。
+    gripOpenCmd=null;
+    gripToggleAt=0;
+  }
+
+  function updateGripIntent(state) {
+    const arm=last?.arm, action=arm?.gripper_action;
+    if (!state.manual || !state.gripReady || arm?.grav_active) {
+      clearGripToggle();
+      return;
+    }
+    // 上一动作的端点可能仍在显示。只接受本窗口请求对应的服务端编号、类型与角度。
+    if (pendingGripAngle) {
+      if (!Number.isSafeInteger(pendingGripAngle.id) || action?.id!==pendingGripAngle.id ||
+          action.kind!=="angle" || action.target_deg!==pendingGripAngle.target) return;
+      if (action.status==="confirmed" && action.result==="at_angle" &&
+          Number.isFinite(action.actual_deg)) pendingGripAngle=null;
+    }
+    if (["failed","cancelled","unknown"].includes(action?.status)) {
+      clearGripToggle();
+      return;
+    }
+    if (gripOpenCmd!=null && arm.gripper_open===gripOpenCmd) gripOpenCmd=null;
+  }
+
   function gripperIsOpen() {
-    if (gripOpenCmd != null && (performance.now() - gripToggleAt) < GRIP_CMD_HOLD_MS) {
-      return gripOpenCmd;
-    }
-    if (last && last.arm && typeof last.arm.gripper_open === "boolean") {
-      return !!last.arm.gripper_open;
-    }
-    const deg = Number(($("gripDeg") && $("gripDeg").value) || 0);
-    const mid = 0.5 * (gripLimits[0] + gripLimits[1]);
-    return deg >= mid;
+    const measured = last?.arm?.gripper_open;
+    if (typeof measured !== "boolean" && !Number.isFinite(last?.arm?.gripper_deg)) return null;
+    if (gripOpenCmd != null && gripOpenCmd !== measured &&
+        performance.now() - gripToggleAt < GRIP_CMD_HOLD_MS) return gripOpenCmd;
+    gripOpenCmd = null;
+    return typeof measured==="boolean" ? measured : null;
   }
 
   function sendGripOpen(open) {
-    if ($(open ? "btnGripOpen" : "btnGripClose")?.disabled) return;
-    const next = !!open;
-    gripOpenCmd = next;
-    gripToggleAt = performance.now();
-    send({ t: "grip", open: next, effort: currentGripEffort() });
-    paintGrip(next, next ? gripLimits[1] : gripLimits[0]);
-    setBtnOn("btnGripOpen", next);
-    setBtnOn("btnGripClose", !next);
-    pulseBtn(next ? $("btnGripOpen") : $("btnGripClose"));
-    flashHot("grip-toggle", next ? "夹爪打开" : "夹爪闭合");
-    setAck(next ? "夹爪打开" : "夹爪闭合", true);
+    const state = deviceState();
+    if (!state.manual || !state.gripReady || $(open ? "btnGripOpen" : "btnGripClose").disabled) return;
+    const effort=currentGripEffort();
+    if (effort==null || !send({t:"grip", open, effort})) return;
+    pendingGripAngle=null;
+    gripOpenCmd=open;
+    gripToggleAt=performance.now();
+    pulseBtn(open ? $("btnGripOpen") : $("btnGripClose"));
+    flashHot("grip-toggle", open ? "请求打开" : "请求闭合");
+    setAck("夹爪请求已发出，等待设备反馈", true, {tone:"info"});
   }
 
   function toggleGripper() {
-    sendGripOpen(!gripperIsOpen());
+    const state=deviceState();
+    if (!state.manual || !state.gripReady) {
+      clearGripToggle();
+      setAck("夹爪未就绪，未发送开合指令", false);
+      return;
+    }
+    if (pendingGripAngle) {
+      setAck("上次调角尚未确认，请等待回读或明确选择打开、闭合", false);
+      return;
+    }
+    const open=gripperIsOpen();
+    if (open==null) {
+      setAck("夹爪未确认处于开合端点，请明确选择打开或闭合", false);
+      return;
+    }
+    sendGripOpen(!open);
   }
 
   function setWorkMenu(open, restoreFocus = false) {
@@ -185,13 +245,15 @@
     return false;
   }
   function releaseManual(park = true) {
-    const had = cartHeld.size || followDirty || ($("armFollow") && $("armFollow").checked);
+    const had = cartHeld.size || teachSent || cartFollow.pending || cartFollow.dirty || $("armFollow")?.checked;
     cancelCartFollow();
     cartHeld.clear();
-    followDirty = false;
+    if ($("simTeachEnabled")) $("simTeachEnabled").checked = false;
+    if (teachSent) jointDirty = false;
+    teachSent = false;
     if ($("armFollow")) $("armFollow").checked = false;
     $("armFollow")?.closest(".follow-row")?.classList.remove("is-on");
-    if (park && had && ws && ws.readyState === 1) send({t:"park"});
+    if (park && had && canReleaseManual()) send({t:"park"});
   }
   function showPage() {
     if (ensureDefaultHash()) return;
@@ -256,72 +318,95 @@
     if (cartHeld.size) return true;
     return spaceMode === "joint" && !!$("armFollow")?.checked;
   }
-  const CMD_QUEUE_LIB = window.CmdQueue;
-  if (!CMD_QUEUE_LIB) console.error("cmdqueue.js 未加载：断线指令将不排队");
-  const cmdQueue = CMD_QUEUE_LIB
-    ? CMD_QUEUE_LIB.create({ ttlMs: 3000, maxItems: 16 })
-    : { enqueue: () => false, flush: () => true, sweep: () => {}, size: () => 0, hasEstop: () => false };
-  const QUEUED_UI_OPS = new Set([
+  const stopDelivery = window.CmdQueue.createStopDelivery(()=>[stopWs,ws]);
+  const manualPaths=Control.manualReceipts();
+  const NOTICE_OPS = new Set([
     "arm", "cart_go", "home", "power", "link", "arm_src", "clear", "path",
     "replay", "rec_start", "rec_stop", "rec_delete", "rec_rename", "script",
     "grip", "mode", "grav_urdf",
   ]);
 
-  function dropQueued(obj, reason) {
+  function reportRejected(obj, reason) {
     const op = obj && obj.t;
     if (!op) return;
-    // A queued target that is cancelled or preempted by estop must not keep
-    // the sliders marked dirty forever.
+    // 失败后清除待发送目标，重连不会重新发出。
     if (op === "arm") jointDirty = false;
     if (op === "cart_go") cartDirty = false;
     if (pendingCmd[op]) {
       endCmd(op, false, reason);
       return;
     }
-    if (QUEUED_UI_OPS.has(op)) setAck(reason, false);
+    if (NOTICE_OPS.has(op)) setAck(reason, false);
   }
 
   function withSession(obj) {
-    return {...obj, session:last?.connection?.session};
+    const msg = {...obj, control_protocol:Control.protocol, session:last?.connection?.session};
+    if (!["touch","park","e"].includes(obj.t) && !obj.request_id) {
+      msg.request_id="ui-"+(++commandSerial);
+      issued.set(obj.t,msg.request_id);
+      if (pendingCmd[obj.t]) pendingCmd[obj.t].request_id=msg.request_id;
+    }
+    return msg;
+  }
+  function canReleaseManual() {
+    const c=last?.connection;
+    return ws?.readyState===1 && myCid && c?.session && (!c.owner || c.owner===myCid);
+  }
+  function ensureAllowed(obj) {
+    if (obj.t==="e") return;
+    // 反馈过期只阻止动作准入。松手沿原命令连接发出，仍由服务端核对会话和所有者。
+    if ((obj.t==="park" || (obj.t==="workbench" && obj.action==="traj_endpoint_stop"))
+        && canReleaseManual()) return;
+    const state = deviceState();
+    if (obj.t==="workbench" && !benchMotion.has(obj.action)) return;
+    if (!state.fresh) throw new Error("请等待最新连接状态");
+    if (!state.compatible) throw new Error("控制协议不匹配，请重启站控并刷新页面");
+    if (!state.control) throw new Error("其他窗口持有控制权，本窗口仅可观察或请求急停");
+    if (obj.t==="release" || obj.t==="touch" || obj.t==="park") return;
+    if (obj.t==="link" && modelSelectionPending()) throw new Error("请等待模型选择回读完成");
+    if (obj.t==="clear") {
+      if (!state.estop || state.stopPending) throw new Error("请等待急停状态确认");
+      return;
+    }
+    if (state.locked) throw new Error("已请求急停，普通运动已禁止");
+    if (obj.t==="arm" && obj.stream && (state.jointPathActive || manualPaths.pending()))
+      throw new Error("关节路径尚未确认完成，暂不能跟随");
+    if (manualOps.has(obj.t) && !state.manual)
+      throw new Error("请确认控制权、使能、各轴反馈和当前作业状态");
+    if (obj.t==="grip" && !state.gripReady) throw new Error("夹爪 M7 未就绪");
+    if (obj.t==="workbench" && ["run","step","resume","traj_record","traj_execute","traj_endpoint","traj_endpoint_touch"].includes(obj.action)
+        && !state.canMove) {
+      const reason=state.stopping?"前一动作停止结果待确认":!state.knownAxes?
+        "六轴反馈无效或已过期（状态延迟 "+Math.ceil(state.hudAge)+" ms）":
+        !state.enabled?"使能未确认":state.readOnly?"当前连接为只读":last?.arm?.writer_error || "请检查设备状态";
+      throw new Error("运动未获授权，"+reason);
+    }
+  }
+  function sendImmediate(obj) {
+    if (!ws || ws.readyState!==1) throw new Error("站控连接尚未就绪，请稍后重试");
+    ensureAllowed(obj);
+    if (["home","cart","cart_go","arm"].includes(obj.t) && obj.speed==null) {
+      obj.speed=window.StationNumbers.read($("armSpeed"), {label:"运动速度",min:5,max:80});
+    }
+    const message=withSession(obj);
+    ws.send(JSON.stringify(message));
+    manualPaths.sent(message);
+    if (manualPaths.pending()) paintFollowControl(deviceState(),["Gravity","Gra+Fri"].includes(ctrlMode) || last?.arm?.grav_active);
   }
   function send(obj) {
-    obj = withSession(obj);
+    if(obj?.t==="e")return stopDelivery.send(last?.connection?.session);
     if (obj && (obj.t === "arm" || obj.t === "cart" || obj.t === "teach" || obj.t === "cart_go")) {
       obj.t0 = performance.now();
     }
-    if (ws && ws.readyState === 1) {
-      try {
-        ws.send(JSON.stringify(obj));
-        return true;
-      } catch (e) {}
-    }
-    if (obj.t !== "e") {
-      dropQueued(obj, "控制连接已断开，旧指令不会补发，请重新操作");
+    try {
+      sendImmediate(obj);
+      return true;
+    } catch (error) {
+      reportRejected(obj, error.message);
       return false;
     }
-    if (!CMD_QUEUE_LIB || CMD_QUEUE_LIB.shouldDrop(obj)) return false;
-    cmdQueue.enqueue(obj, dropQueued);
-    return false;
   }
 
-  let flushTimer = 0;
-  function flushCmdQueue() {
-    if (!ws || ws.readyState !== 1) return;
-    const ok = cmdQueue.flush((obj) => {
-      try {
-        ws.send(JSON.stringify(obj));
-        return true;
-      } catch (e) {
-        return false;
-      }
-    }, dropQueued);
-    if (!ok && cmdQueue.size() && ws && ws.readyState === 1 && !flushTimer) {
-      flushTimer = setTimeout(() => {
-        flushTimer = 0;
-        flushCmdQueue();
-      }, 250);
-    }
-  }
   function noteRtt(ms) {
     if (!Number.isFinite(ms) || ms < 0 || ms > 250) return;
     rtt = ms;
@@ -355,20 +440,31 @@
     if (ws && ws.readyState === 1) ws.send(payload);
   }
   function sendTouch() {
-    if (!live) return;
+    if (!live || deviceState().role!=="owner") return;
     send({ t: "touch" });
   }
   function telemFresh() {
     return lastTelemAt && (performance.now() - lastTelemAt) < 220;
   }
   function deviceState() {
-    const a=last?.arm || {},c=last?.connection || {};
-    const connected=!!(ws && ws.readyState===1);
-    const fresh=!!(connected && telemWs?.readyState===1 && lastPowerFeedbackAt && performance.now()-lastPowerFeedbackAt<2000);
-    const phase=c.status || (a.online?"connected":"disconnected");
-    return {connected,fresh,phase,online:!!(fresh && phase==="connected" && a.online),
-      kind:c.kind || (a.backend==="sim" || a.backend==="mock"?"simulation":"serial"),
-      port:c.port || a.serial_port || ""};
+    const connected = ws?.readyState===1 && !!myCid;
+    const hudAge=lastPowerDelay+performance.now()-lastPowerFeedbackAt;
+    const fresh = !!(connected && telemWs?.readyState===1 && lastPowerFeedbackAt && hudAge<1000);
+    const readOnly = last?.connection?.kind==="serial" &&
+      (last.permissions?.serial!==true || last.permissions?.motion!==true);
+    return Control.describe(last, myCid, {connected, fresh, stopPending:stopDelivery.pending(), readOnly, hudAge, webProtocol});
+  }
+  function clearLocalControl() {
+    releaseManual(false);
+    clearGripToggle();
+    jointDirty=cartDirty=cartPrimed=false;
+    pendingTelem=null;
+    lastTelemAt=0;
+    for (const op of Object.keys(pendingCmd)) endCmd(op,false,"");
+    issued.clear();
+    manualPaths.reset();
+    if ($("simTeachEnabled")) $("simTeachEnabled").checked=false;
+    window.dispatchEvent(new CustomEvent("station:reset"));
   }
   function setLink(ok, extra) {
     const cls="dot "+(ok?"on":"off"),text=(ok?"已连接":"未连接")+(extra?" · "+extra:"");
@@ -378,16 +474,24 @@
   function paintGlobalStatus() {
     const s=deviceState(),a=last?.arm || {};
     // These indicators must update even when teleoperation skips the heavy DOM render.
-    if (!s.online || !a.enabled || last?.connection?.enable_required) releaseManual(false);
+    if (!s.manual) releaseManual(!s.locked && !s.busy);
+    const lease = $("btnReleaseControl");
+    lease.dataset.role=s.role;
+    lease.disabled=s.role!=="owner" || s.busy || !!a.recording || !!a.grav_active || s.stopping;
+    lease.textContent=s.role==="owner" && !lease.disabled?"释放控制权":s.roleText;
+    lease.title=s.role==="owner"?"先结束作业、录制或力矩模式，再释放给其他窗口":"首个有效控制操作申请控制权";
     setLink(s.online);
     const switching=["connecting","disconnecting"].includes(s.phase);
     const label=!s.fresh?"设备状态未知":switching?(s.phase==="connecting"?"正在连接设备":"正在断开设备"):
       !s.online?"无活动设备":s.kind==="simulation"?"本机仿真":s.port?"串口 · "+s.port:"串口机械臂";
     if ($("mockTxt").textContent!==label) $("mockTxt").textContent=label;
     $("mockDot").className="dot "+(!s.fresh || switching?"warn":!s.online?"":s.kind==="simulation"?"warn":"on");
-    const readonly=s.online && s.kind==="serial" && info && !info.arm_allow_motion;
+    const readonly=s.readOnly;
     const banner=!s.fresh?(s.connected?"设备状态未更新 · 暂停控制，等待最新反馈。":"站控通信已断开 · 正在重新连接。"):
+      !s.compatible?"网页和运动服务控制协议不匹配。请核对版本，重启站控并刷新页面。":
       switching?"设备正在切换连接，请等待完成。":!s.online?"设备未连接 · 在「总览与连接」选择串口机械臂或本机仿真。":
+      s.role==="observer"?"其他窗口持有控制权。本窗口可以查看状态或请求软件急停。":
+      a.writer_error || a.interruption?.status==="unknown" ? a.writer_error || "停止未确认，请核查设备。":
       s.kind==="simulation"?"本机仿真 · 当前操作仅作用于模拟机械臂。":readonly?"串口已连接 · 当前为只读连接，不接受使能与运动。":"";
     $("collectBanner").classList.toggle("on",!!banner);
     if ($("collectBanner").textContent!==banner) $("collectBanner").textContent=banner;
@@ -403,23 +507,12 @@
       el.className = cls;
     });
   }
-  function vendorEnableNoise(text, arm) {
-    const t = String(text || "");
-    if (!/motor_reset|enable failed|使能失败/.test(t)) return false;
-    return !!arm?.enabled;
-  }
-  function paintCmdErr(d, a) {
-    const err = (d && d.cmd_err) || "";
-    if (pendingCmd.power && String(err).startsWith("电机去使能未完成")) {
-      endCmd("power", false, err);
-      paintPowerButton();
-    }
-    const cur = ($("armAck") && $("armAck").textContent) || "";
-    if (vendorEnableNoise(err, a) || (a && a.enabled && vendorEnableNoise(cur, a))) {
-      if (vendorEnableNoise(cur, a)) setAck("", true);
-      return;
-    }
-    if (err) setAck(err, false);
+  let shownError = "";
+  function paintCmdErr(d,a) {
+    const err=a?.writer_error || a?.rec_error || d?.cmd_err || "";
+    if (err && pendingCmd.power && a?.writer_error) endCmd("power",false,err);
+    if (err && err!==shownError) setAck(err,false);
+    shownError=err;
   }
 
   const pendingCmd = Object.create(null);
@@ -488,6 +581,8 @@
         setBusy(el, false);
       });
     }
+    // 命令返回、超时或被撤销时均重新核对持久化选择，旧目录不能代替回读。
+    if (op==="grav_urdf" && p) loadUrdfList(true);
     if (!text) return;
     if (p || !ok) setAck(text, ok);
   }
@@ -496,76 +591,60 @@
     Object.keys(pendingCmd).forEach((op) => {
       const p = pendingCmd[op];
       if (p && now - p.t0 > pendingMs(op)) {
-        endCmd(op, false, "等待应答超时，请看状态或重试");
+        issued.delete(op);
+        endCmd(op, false, "应答超时，执行结果未知，请先核查设备状态");
       }
     });
   }
   function ackText(op, ok, error, want) {
-    if (!ok) return "失败：" + (error || "");
-    if (op === "link") return want === "disconnect" ? "断开指令已执行" : "连接指令已执行";
-    if (op === "power") return want ? "机械臂已使能" : "机械臂已去使能，电机不再提供保持力矩";
-    if (op === "home") return "复位已下发";
-    if (op === "arm" || op === "cart_go") return "位置已下发";
-    if (op === "path") return "轨迹已下发";
-    if (op === "rec_start") return "已开始录制";
-    if (op === "rec_stop") return "已停止录制";
-    if (op === "rec_delete") return "已删除轨迹";
-    if (op === "rec_rename") return "已重命名轨迹";
-    if (op === "replay") return "回放已下发";
-    if (op === "grip") return "夹爪指令已下发";
-    if (op === "arm_src") return "臂源已切换";
-    if (op === "clear") return "已解除急停";
-    if (op === "mode") return "已切到 " + (ctrlMode || "");
-    if (op === "grav_urdf") return "已切换重力 URDF";
-    if (op === "script") return "已执行映射";
-    return "已下发 " + (op || "");
+    if (!ok) return error || "操作未获受理";
+    if (op==="power") return want?"六轴位置模式已确认":"各轴 STOP 模式已回读";
+    return ({link:"连接请求已受理", home:"已受理回零请求", arm:"已受理关节目标",
+      cart_go:"已受理笛卡尔目标", path:"已受理路径", rec_start:"录制已开始",
+      rec_stop:"录制结束请求已受理", rec_delete:"轨迹已删除", rec_rename:"轨迹已重命名",
+      replay:"回放进入预检", grip:"夹爪请求已受理", clear:"已解除急停，请重新使能",
+      mode:"控制模式请求已受理，当前模式见回读", grav_urdf:deviceState().online?"重力模型已更新，当前模型见回读":"已保存模型选择，下次连接生效",
+      script:"映射请求已受理", release:"控制权已释放"})[op] || "操作已受理";
   }
   function paintPowerButton() {
-    const button = $("btnPowerToggle"), a = last && last.arm;
-    const motorEnabled = !!a?.enabled, needsConfirmation = !!last?.connection?.enable_required;
-    const {connected,fresh,online}=deviceState();
-    const enabled = online && motorEnabled && !needsConfirmation, pending = pendingCmd.power;
-    const estop = last && last.safety === "ESTOP_LATCHED";
-    const programBusy = ["running", "paused"].includes(last && last.program && last.program.status);
-    const oldHost = enabled && a.backend === "fafu" && !(last.capabilities && last.capabilities.motor_disable);
-    const known = online;
-    const powerStatus = $("powerStatus"), powerStatusText = $("powerStatusText");
-    const statusState = !known ? "unknown" : motorEnabled ? "on" : "off";
-    const statusText = !known ? "使能未知" : motorEnabled ? "已使能" : "未使能";
-    if (powerStatus && powerStatusText) {
-      powerStatus.dataset.state = statusState;
-      if (powerStatusText.textContent !== statusText) powerStatusText.textContent = statusText;
-      powerStatus.title = known ? "机械臂" + statusText : "等待机械臂最新使能反馈";
-    }
-    button.dataset.powerState = pending ? "pending" : !known ? "unknown" : enabled ? "on" : "off";
-    button.dataset.idle = known && enabled ? "去使能" : known && motorEnabled && needsConfirmation ? "确认使能" : "使能";
-    button.disabled = !!(pending || !known || estop || programBusy || oldHost);
-    button.textContent = pending ? (pending.want ? "正在使能…" : "正在去使能…") : button.dataset.idle;
-    button.setAttribute("data-hot", enabled ? "disable" : "enable");
-    setBtnOn("btnPowerToggle", enabled);
-    button.title = pending ? "等待设备状态确认，请勿重复点击" : !connected || !fresh ? "等待最新设备状态" :
-      !online ? "请先连接机械臂" : estop ? "请先解除急停" : programBusy ? "请先停止程序" :
-      oldHost ? "请重启站控以加载真正的电机去使能功能" :
-      enabled ? "点击去使能，电机将不再提供保持力矩" : motorEnabled && needsConfirmation ? "电机已处于使能状态，确认后以当前实测姿态接管控制" : "当前未使能，点击使能";
+    const s=deviceState(), a=last?.arm || {}, button=$("btnPowerToggle");
+    const pending=pendingCmd.power;
+    const motorEnabled=s.motorEnabled;
+    const canDisable=s.enabled || (s.online && motorEnabled && !!a.writer_error && !last?.connection?.enable_required);
+    const state=!s.knownAxes?"unknown":motorEnabled?"on":"off";
+    $("powerStatus").dataset.state=state;
+    $("powerStatusText").textContent=s.powerText;
+    $("powerStatus").title=s.enabled?"本会话已确认使能":"请查看各轴模式和控制权限";
+    button.dataset.powerState=pending?"pending":!s.knownAxes?"unknown":canDisable?"on":"off";
+    button.dataset.idle=canDisable?"去使能":motorEnabled?"确认使能":"使能";
+    const blocked=!s.online?"等待设备连接与反馈":!s.control?"其他窗口持有控制权":s.readOnly?"当前为只读连接":
+      s.locked?"请先确认急停状态":s.busy || a.recording?"请先结束作业或录制":
+      !canDisable && (s.stopping || !s.knownAxes)?"请核查停止状态和六轴反馈":"";
+    button.disabled=!!(pending || blocked);
+    button.textContent=pending?(pending.want?"确认使能中…":"确认 STOP 中…"):button.dataset.idle;
+    button.setAttribute("data-hot",canDisable?"disable":"enable");
+    setBtnOn("btnPowerToggle",canDisable);
+    button.title=blocked || (canDisable?"请求各轴切入 STOP，操作前请核查现场负载":"按当前实测姿态请求使能");
   }
   function paintCmdButtons(a, estop) {
     sweepPending();
-    const online = deviceState().online;
-    const open = online && !!a?.gripper_open;
-    if (pendingCmd.power) {
-      const p = pendingCmd.power;
-      const confirmed = p.want ? a?.enabled && !last?.connection?.enable_required : !a?.enabled;
-      if (p && online && confirmed) {
-        endCmd("power", true, ackText("power", true, "", p.want));
-      }
+    const s=deviceState(), p=pendingCmd.power;
+    if (p?.accepted && s.online && (p.want ? s.enabled : Control.modeConfirmed(a,0,true,s.hudAge))) {
+      endCmd("power", true, ackText("power", true, "", p.want));
     }
     paintPowerButton();
-    setBtnOn("btnGripOpen", open);
-    setBtnOn("btnGripClose", online && !open);
-    if ($("btnEstop")) $("btnEstop").classList.toggle("is-on", !!estop);
-    const follow = $("armFollow");
-    const row = follow && follow.closest(".follow-row");
-    if (row) row.classList.toggle("is-on", !!(follow && follow.checked));
+    setBtnOn("btnGripOpen", s.gripReady && a.gripper_open===true);
+    setBtnOn("btnGripClose", s.gripReady && a.gripper_open===false);
+    const feedback=$("gripFeedback");
+    const text=s.online ? Control.gripText(a,s.gripAngleFresh,s.gripFresh) : "等待夹爪反馈";
+    if (feedback.textContent!==text) feedback.textContent=text;
+    feedback.classList.toggle("tone-warn", !s.gripReady || !!a.gripper_action?.reason);
+    if ($("btnEstop")) $("btnEstop").classList.toggle("is-on", s.locked);
+    $("btnClear").disabled=!!pendingCmd.clear || s.stopPending || !s.estop || !s.control ||
+      (s.online && !s.readOnly && !s.brakes);
+    $("btnClear").title=s.estop && !s.brakes?"制动结果待核查":"解除后需要重新使能";
+    const follow=$("armFollow");
+    follow?.closest(".follow-row")?.classList.toggle("is-on", !!follow.checked);
   }
 
   let hotFlashTimer = 0;
@@ -673,90 +752,70 @@
     });
   }
   function syncJointsFromSnap(arm) {
-    if (!arm || !arm.q_deg) return;
+    if (!deviceState().positionsFresh || !Control.measured(arm)) return;
     if (document.activeElement && $("jointList") && $("jointList").contains(document.activeElement)) return;
     if ($("armFollow") && $("armFollow").checked) return;
     if (jointDirty) {
       if (arm.moving) return;
       const q = readJoints();
       if (!q) return;
-      const near = q.length === 6 && arm.q_deg.length >= 6 &&
-        q.every((v, i) => Math.abs(Number(v) - Number(arm.q_deg[i])) < 0.8);
+      const near = q.length === 6 &&
+        q.every((v, i) => Math.abs(Number(v) - Number(arm.feedback_deg[i])) < 0.8);
       if (!near) return;
       jointDirty = false;
     }
-    writeJointInputs(arm.q_deg);
+    writeJointInputs(arm.feedback_deg);
   }
   function jointsPrimed() {
-    return !!(last && last.arm && Array.isArray(last.arm.q_deg) && last.arm.q_deg.length >= 6);
+    return !!Control.measured(last?.arm) && deviceState().manual;
   }
   function wantJointStream() {
     if (currentPage() !== "arm/control") return false;
     if (spaceMode !== "joint") return false;
     if (ctrlMode !== "Position" && ctrlMode !== "Impedance") return false;
-    if (!jointsPrimed()) return false;
+    if (!jointsPrimed() || deviceState().jointPathActive || manualPaths.pending()) return false;
     return !!( $("armFollow") && $("armFollow").checked );
   }
   function stopFollowStream(park = true) {
     cancelCartFollow();
     if ($("armFollow")) $("armFollow").checked = false;
     $("armFollow")?.closest(".follow-row")?.classList.remove("is-on");
-    followDirty = false;
     const box = $("jointList");
     const el = document.activeElement;
     if (box && el && box.contains(el) && typeof el.blur === "function") el.blur();
-    if (park) send({ t: "park" });
-  }
-  function paintGrip(open, deg) {
-    const q = (last && last.arm && last.arm.q_deg) || [];
-    if (window.Arm3D) Arm3D.setPose(q, deg, open);
-  }
-  function paintCommandedJoints(q) {
-    const a = last && last.arm;
-    if (window.Arm3D) Arm3D.setPose(q || [], a && a.gripper_deg, a && a.gripper_open);
+    if (park && canReleaseManual()) send({t:"park"});
   }
   function maybeFollow() {
-    if ((ctrlMode === "Gravity" || ctrlMode === "Gra+Fri") && !simulatedTeachEnabled()) return;
-    followDirty = true;
-    if (!($("armFollow") && $("armFollow").checked)) jointDirty = true;
+    if (ctrlMode === "Gravity" || ctrlMode === "Gra+Fri") {
+      // 仿真拖动只响应这一次输入。焦点、回读和控制定时器不能重发旧姿态。
+      if (!simulatedTeachEnabled() || document.hidden || currentPage() !== "arm/control" ||
+          spaceMode !== "joint" || cartHeld.size || !jointsPrimed()) return;
+      jointDirty = true;
+      const q = readJoints();
+      if (q && send({ t: "teach", q })) {
+        teachSent = true;
+        noteHz();
+      }
+      return;
+    }
+    // 未开跟随时只改草稿。失焦或反馈失效不能以此为由中断之前的运动。
+    if (!$("armFollow")?.checked) {
+      jointDirty = true;
+      return;
+    }
     sendFollowNow();
   }
   function sendFollowNow() {
-    if (cartHeld.size) return;
-    if (last && last.safety === "ESTOP_LATCHED") return;
+    if (cartHeld.size || document.hidden || !wantJointStream()) return;
     const q = readJoints();
     if (!q) {
-      if ($("armFollow")?.checked) stopFollowStream();
+      stopFollowStream();
       return;
     }
-    if (ctrlMode === "Gravity" || ctrlMode === "Gra+Fri") {
-      if (!simulatedTeachEnabled()) return;
-      paintCommandedJoints(q);
-      send({ t: "teach", q: q });
-      noteHz();
-      return;
-    }
-    if (!wantJointStream()) return;
-    if (ctrlMode !== "Position" && ctrlMode !== "Impedance") return;
-    paintCommandedJoints(q);
-    send({ t: "arm", q: q, speed: Number($("armSpeed").value || 40), stream: true });
-    noteHz();
-  }
-  function followHot() {
-    if (currentPage() !== "arm/control") return false;
-    if (spaceMode === "cart") return false;
-    if (cartHeld.size) return false;
-    if (last && last.safety === "ESTOP_LATCHED") return false;
-    const box = $("jointList");
-    const el = document.activeElement;
-    const sliding = !!(box && el && box.contains(el));
-    if (ctrlMode === "Gravity" || ctrlMode === "Gra+Fri") return simulatedTeachEnabled() && (sliding || followDirty);
-    if (!wantJointStream()) return false;
-    if (ctrlMode !== "Position" && ctrlMode !== "Impedance") return false;
-    return sliding || followDirty || ($("armFollow") && $("armFollow").checked);
+    if (send({ t:"arm", q, stream:true })) noteHz();
   }
   function controlTick(dtSec) {
-    if (currentPage() !== "arm/control" || (last && last.program && ["running","paused"].includes(last.program.status))) return;
+    if (currentPage() !== "arm/control" || !deviceState().manual || document.hidden) return;
     if (!live || !ws || ws.readyState !== 1) return;
     const now = performance.now();
     const minDt = (1000 / controlHz) * 0.55;
@@ -767,8 +826,6 @@
       cartPulse(dt);
       return;
     }
-    if (!followHot()) return;
-    followDirty = false;
     sendFollowNow();
   }
   function startControlLoop(hz) {
@@ -791,7 +848,7 @@
   function paintCartPose(a) {
     const xyz = (a && a.ee_m) || [];
     const rpy = (a && a.ee_rpy_deg) || [];
-    const online=deviceState().online;
+    const online=deviceState().positionsFresh && !!Control.measured(a) && xyz.length===3 && rpy.length===3;
     const values=[xyz[0],xyz[1],xyz[2],rpy[0],rpy[1],rpy[2]];
     ["tcpX","tcpY","tcpZ","tcpR","tcpP","tcpYaw"].forEach((id,i)=>{
       const element=$(id);if(!element)return;
@@ -799,7 +856,7 @@
       if(element.textContent!==text)element.textContent=text;
     });
     if($("tcpReadoutState"))$("tcpReadoutState").textContent=online?"实时位姿":"等待反馈";
-    syncCartFromSnap(a);
+    if (online) syncCartFromSnap(a);
   }
   function clipCartAxis(i, raw) {
     const ax = CART_AXES[i];
@@ -847,10 +904,14 @@
     }}catch(_){return null;}
     return { xyz: xyz, rpy: rpy };
   }
+  function settledForInput(arm) {
+    return arm?.moving===false && !manualPaths.pending() && !deviceState().jointPathActive &&
+      !($("armFollow")?.checked && arm.motion_target);
+  }
   function cartNearMeasured(arm, xyz, rpy) {
     const m = (arm && arm.ee_m) || [];
     const r = (arm && arm.ee_rpy_deg) || [];
-    if(m.length!==3 || r.length!==3)return false;
+    if(!Control.measured(arm) || m.length!==3 || r.length!==3 || ![...m,...r].every(Number.isFinite))return false;
     for (let i = 0; i < 3; i++) {
       if (Math.abs(Number(xyz[i]) - Number(m[i] || 0)) > 0.0015) return false;
     }
@@ -870,15 +931,15 @@
     const pose = readCart();
     if(!pose){setAck("请填写完整且在范围内的 XYZ、RPY 目标",false);return;}
     const arm = last && last.arm;
-    if (live && arm && cartNearMeasured(arm, pose.xyz, pose.rpy) && !arm.moving) {
+    if (live && settledForInput(arm) && cartNearMeasured(arm, pose.xyz, pose.rpy)) {
       setAck("已在目标位姿，无需移动。", true);
       return;
     }
     stopFollowStream(false);
-    const sent = send({ t: "cart_go", xyz: pose.xyz, rpy: pose.rpy, speed: Number($("armSpeed").value || 40) });
-    cartDirty = sent || !!CMD_QUEUE_LIB;
+    const sent = send({ t: "cart_go", xyz: pose.xyz, rpy: pose.rpy });
+    cartDirty = sent;
     flashHot("send", "发送位置");
-    setAck(sent ? (arm?.moving ? "已更新目标，从当前位姿按设定速度移动" : "笛卡尔目标已按设定速度下发") : "未连接：仅保留最新目标，连接恢复后下发", sent);
+    if (sent) setAck("已请求更新笛卡尔目标，等待反馈",true,{tone:"info"});
   }
   function bindCartSliders() {
     const box = $("cartList");
@@ -928,7 +989,7 @@
     return spaceMode==="cart" && currentPage()==="arm/control" && !!$("armFollow")?.checked && live &&
       !!last?.capabilities?.cartesian_follow && !cartHeld.size &&
       ["Position","Impedance"].includes(ctrlMode) && last?.arm?.online && last.arm.enabled &&
-      last.safety!=="ESTOP_LATCHED" && !["running","paused"].includes(last.program?.status);
+      deviceState().manual && !document.hidden;
   }
   function cancelCartFollow(){
     clearTimeout(cartFollow.timer);cartFollow.timer=0;cartFollow.dirty=false;
@@ -946,12 +1007,12 @@
     if(!wantCartFollow() || !cartFollow.dirty || cartFollow.pending)return;
     const pose=readCart();if(!pose)return;
     cartFollow.dirty=false;
-    if(!last.arm.moving && cartNearMeasured(last.arm,pose.xyz,pose.rpy))return;
+    if(settledForInput(last.arm) && cartNearMeasured(last.arm,pose.xyz,pose.rpy))return;
     const request_id="cart-follow-"+(++cartFollow.serial);
     const timeout=setTimeout(()=>{if(cartFollow.pending?.id===request_id){stopFollowStream();setAck("笛卡尔跟随应答超时，已关闭实时跟随",false);}},3000);
     cartFollow.pending={id:request_id,timeout};cartFollow.lastSent=performance.now();
-    try{ws.send(JSON.stringify(withSession({t:"cart_go",...pose,speed:Number($("armSpeed").value||40),stream:true,request_id,t0:performance.now()})));}
-    catch(_){stopFollowStream();setAck("连接已断开，已关闭实时跟随",false);}
+    try {sendImmediate({t:"cart_go",...pose,stream:true,request_id,t0:performance.now()});}
+    catch(error){stopFollowStream();setAck(error.message,false);}
   }
   function handleCartFollowAck(msg){
     if(!cartFollow.pending || msg.request_id!==cartFollow.pending.id)return false;
@@ -965,6 +1026,17 @@
     if($("armFollow")?.checked)stopFollowStream();
     writeCartInputs(arm.ee_m,arm.ee_rpy_deg);cartDirty=false;cartPrimed=true;
   }
+  function paintFollowControl(s, floating) {
+    const box=$("armFollow");
+    if (!box) return;
+    const unsupported=spaceMode==="cart" && !last?.capabilities?.cartesian_follow;
+    // 笛卡尔跟随每次发送的是可替换路径，执行中必须仍能松手或提交下一点。
+    const waiting=spaceMode==="joint" && (s.jointPathActive || manualPaths.pending());
+    if (waiting && box.checked) releaseManual(false);
+    box.disabled=unsupported || floating || !s.manual || waiting || !!pendingCmd.arm;
+    box.title=unsupported?"重启更新后的站控服务以启用笛卡尔实时跟随":
+      waiting?"关节路径尚未确认完成，暂不能跟随":"";
+  }
   function setSpace(name, fromUi) {
     if (name === "cart" && (ctrlMode === "Gravity" || ctrlMode === "Gra+Fri")) {
       setAck("Gravity 示教请用关节空间。笛卡尔请先切回 Position。", false);
@@ -974,11 +1046,7 @@
     if(spaceMode!==nextSpace)releaseManual();
     spaceMode=nextSpace;
     $("manualControlTitle").textContent=spaceMode==="cart"?"笛卡尔控制":"关节控制";
-    if($("armFollow")){
-      const unsupported=spaceMode==="cart" && !last?.capabilities?.cartesian_follow;
-      $("armFollow").disabled=unsupported || ["Gravity","Gra+Fri"].includes(ctrlMode) || ["running","paused"].includes(last?.program?.status);
-      $("armFollow").title=unsupported?"重启更新后的站控服务以启用笛卡尔实时跟随":"";
-    }
+    paintFollowControl(deviceState(),["Gravity","Gra+Fri"].includes(ctrlMode) || last?.arm?.grav_active);
     if ($("jointSpace")) $("jointSpace").classList.toggle("off", spaceMode !== "joint");
     if ($("cartSpace")) $("cartSpace").classList.toggle("off", spaceMode !== "cart");
     if ($("spaceBtns")) {
@@ -1002,6 +1070,7 @@
     if (fromUi) setAck(spaceMode === "cart" ? "已切到笛卡尔滑条控制" : "已切到关节空间", true);
   }
   function sendPosition() {
+    if (!deviceState().manual || $("btnSendArm").disabled) return;
     if (spaceMode === "cart") {
       sendCartPose();
       return;
@@ -1014,45 +1083,57 @@
     const q = readJoints();
     if (!q) {setAck("请填写完整且在关节限位内的六轴目标角度",false);return;}
     const arm = last && last.arm;
-    const cur = (arm && (arm.feedback_deg?.length >= 6 ? arm.feedback_deg : arm.q_deg)) || [];
+    const cur = Control.measured(arm) || [];
     const same = q.length === 6 && cur.length >= 6 && q.every((v, i) => Math.abs(Number(v) - Number(cur[i])) < 0.2);
-    const sameLive = arm?.q_deg?.length >= 6 && q.every((v,i)=>Math.abs(Number(v)-Number(arm.q_deg[i]))<0.2);
-    // A validated target replaces the old motion directly. A separate park
-    // could restore an obsolete servo target before this command is accepted.
+    const unchanged=live && same && settledForInput(arm);
     stopFollowStream(false);
-    if (live && same && sameLive && !arm.moving) {
+    if (unchanged) {
       jointDirty = false;
-      setAck("已在目标位置，无需移动。", true);
+      setAck("已在目标位置，无需移动。",true);
       return;
     }
-    const sent = send({ t: "arm", q: q, speed: Number($("armSpeed").value || 40) });
-    jointDirty = sent || !!CMD_QUEUE_LIB;
+    const sent = send({ t: "arm", q: q });
+    jointDirty = sent;
     flashHot("send", "发送位置");
-    setAck(sent ? (arm?.moving ? "已更新目标，从当前位置按设定速度移动" : "关节目标已下发，按设定速度移动") : "未连接：仅保留最新目标，连接恢复后下发", sent);
+    if (sent) setAck("已请求更新关节目标，等待反馈",true,{tone:"info"});
   }
-
+  const escapeText = value => String(value ?? "").replace(/[&<>"']/g,
+    x=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]));
   function kv(title, rows) {
     const lines = rows.map(([k, v, cls]) => {
       const c = cls ? " class='" + cls + "'" : "";
-      return "<tr><td>" + k + "</td><td" + c + ">" + v + "</td></tr>";
+      return "<tr><td>" + escapeText(k) + "</td><td" + c + ">" + escapeText(v) + "</td></tr>";
     }).join("");
     return "<div class='kv'><h3>" + title + "</h3><table>" + lines + "</table></div>";
   }
   function acceptSnapshot(d) {
     if (last?.connection?.session && d.connection?.session!==last.connection.session) {
-      releaseManual(false);
-      jointDirty=false;
-      pendingTelem=null;
+      clearLocalControl();
+      pendingGripAngle=null;
+      lastPowerSeq=null;
     }
-    if (d.seq !== lastPowerSeq) {
-      lastPowerSeq = d.seq;
+    d = Control.mergeProgram(last, d);
+    if (Number.isInteger(d.hud_seq) && d.hud_seq !== lastPowerSeq) {
+      lastPowerSeq = d.hud_seq;
+      lastPowerDelay = Control.deliveryDelay(d, Date.now());
       lastPowerFeedbackAt = performance.now();
+      // 只有新鲜、独立的完整回读才可结束急停重试。命令回执与重复帧均不作确认。
+      stopDelivery.observe(d,lastPowerDelay);
+      manualPaths.observe(d);
     }
+    if(Control.gripLimit(d.arm)!==Control.gripLimit(last?.arm) || !last)syncGripLimit(d.arm);
     last = d;
+    updateGripIntent(deviceState());
+    window.Arm3D?.setModel(d.arm);
     paintGlobalStatus();
     paintMotorStatus(d.arm || {});
     paintCmdButtons(d.arm || {},d.safety==="ESTOP_LATCHED");
+    // 完整帧会同步绘制各面板，即使新读数只在两次定时检查之间短暂有效，也要记住这次绘制。
+    lastReadingState=readingKey(deviceState());
     window.dispatchEvent(new CustomEvent("station:snapshot", {detail:d}));
+  }
+  function showCurrentPose(arm,state=deviceState()) {
+    window.Arm3D?.setPose(state.positionsFresh?Control.measured(arm):null,state.gripAngleFresh?arm.gripper_deg:null);
   }
   function render(d) {
     acceptSnapshot(d);
@@ -1062,17 +1143,18 @@
     paintCtrlMode(a);
     if (currentPage() === "arm/control") {
       syncJointsFromSnap(a);
-      if ($("gripDeg") && a.gripper_deg != null && document.activeElement !== $("gripDeg") && document.activeElement !== $("gripRange")) {
-        $("gripDeg").value = Number(a.gripper_deg).toFixed(1);
-        if ($("gripRange")) $("gripRange").value = a.gripper_deg;
+      const target=a.gripper_target_deg ?? a.gripper_deg;
+      if (Number.isFinite(target) && document.activeElement!==$("gripDeg") && document.activeElement!==$("gripRange")) {
+        $("gripDeg").value=target.toFixed(1);
+        $("gripRange").value=target;
       }
       if ($("gripEffort") && a.gripper_effort != null && document.activeElement !== $("gripEffort") && document.activeElement !== $("gripEffortRange")) {
-        $("gripEffort").value = clipGripEffort(a.gripper_effort);
+        $("gripEffort").value = Number.isInteger(a.gripper_effort) ? a.gripper_effort : "";
         if ($("gripEffortRange")) $("gripEffortRange").value = $("gripEffort").value;
         paintGripEffortNm();
       }
     }
-    if (!telemFresh() && window.Arm3D) Arm3D.setPose(a.q_deg || [], a.gripper_deg, a.gripper_open);
+    if (!telemFresh()) showCurrentPose(a);
     paintCartPose(a);
     if (d.echo_t0 != null) applyEchoRtt(d.echo_t0);
     const estop = d.safety === "ESTOP_LATCHED";
@@ -1087,7 +1169,7 @@
           $("kbPadHint").className = "hint tone-bad";
         }
       } else if ($("kbAck").classList.contains("tone-bad")) {
-        $("kbAck").textContent = "松开按键停止，快捷键仅在手动控制页生效。";
+        $("kbAck").textContent = "松开按键请求停止，快捷键仅在手动控制页生效。";
         $("kbAck").className = "hint";
         if ($("kbPadHint")) {
           $("kbPadHint").textContent = CART_HINT;
@@ -1118,10 +1200,10 @@
     if (box) {
       box.querySelectorAll("[data-mode]").forEach((btn) => {
         const mode = btn.dataset.mode;
-        const blocked = (floatModeNeedsDynamics(mode) && !ok) || !!a.recording;
+        const blocked = !deviceState().manual || !!pendingCmd.mode || (floatModeNeedsDynamics(mode) && !ok) || !!a.recording;
         btn.disabled = blocked;
         btn.setAttribute("aria-disabled", blocked ? "true" : "false");
-        btn.title = a.recording ? "录制期间控制模式已锁定，请先停止录制" : blocked ? (mode + "：" + reason + "（真机力矩环未加载）") : "";
+        btn.title = a.recording ? "请先结束录制" : !deviceState().manual ? "请检查控制权、使能与作业状态" : blocked ? reason : "";
         btn.classList.toggle("active", mode === ctrlMode);
       });
     }
@@ -1129,7 +1211,7 @@
       Position: "Position：关节/笛卡尔滑条 + 发送位置。实时跟随与键盘走 servo。",
       Gravity: "Gravity：真机以重力补偿接受手动引导，关节控件显示实测位置。仿真需明确开启「仿真拖动」后才能用滑条模拟手动拖臂。",
       "Gra+Fri": "Gra+Fri：与 Gravity 相同，另加示教摩擦补偿。切入同样有短时软件阻尼，稳定后保持 G(q)+摩擦。仿真与 Gravity 相同示教语义。",
-      Impedance: "Impedance：真机柔顺保持进入时的姿态（不跟随拖动）。仿真为较慢跟随。",
+      Impedance: "Impedance 使用进入时的姿态作为阻抗目标。请核实回复力和实际姿态。",
     };
     if ($("modeHint")) $("modeHint").textContent = hints[ctrlMode] || "";
     const cap = $("modeCapHint");
@@ -1147,7 +1229,7 @@
   }
   function paintTeachControls(a) {
     const online=deviceState().online;
-    const floating = ctrlMode === "Gravity" || ctrlMode === "Gra+Fri";
+    const floating = ctrlMode === "Gravity" || ctrlMode === "Gra+Fri" || a.grav_active;
     const simulation = a.backend === "sim";
     const context = [ctrlMode,a.backend,!!a.recording,a.rec_teach].join(":");
     if (context !== teachContext) {
@@ -1155,10 +1237,10 @@
       $("simTeachEnabled").checked = false;
       if (floating || a.recording) {
         releaseManual(); jointDirty = false;
-        writeJointInputs(a.q_deg || []);
+        writeJointInputs(Control.measured(a) || []);
       }
     }
-    const busy = ["running","paused"].includes(last?.program?.status);
+    const s=deviceState(), busy=!s.manual;
     const readOnly = floating && !(simulation && simulatedTeachEnabled());
     $("manualTeachStatus").hidden = !online || !(floating || a.recording);
     $("simTeachOption").hidden = !online || !(floating && simulation);
@@ -1169,50 +1251,82 @@
     $("jointList").querySelectorAll("input").forEach(input => {input.disabled = readOnly || busy;});
     $("cartList").querySelectorAll("input").forEach(input => {input.disabled = floating || busy;});
     $("btnCartUseCurrent").disabled=!online || floating || busy;
-    for (const id of ["btnSendArm","btnHome","armFollow"]) $(id).disabled = !online || floating || busy || !!pendingCmd[id === "btnHome" ? "home" : "arm"];
-    const cartUnsupported=spaceMode==="cart" && !last?.capabilities?.cartesian_follow;
-    if(cartUnsupported)$("armFollow").disabled=true;
-    $("armFollow").title=cartUnsupported?"重启更新后的站控服务以启用笛卡尔实时跟随":"";
+    for (const id of ["btnSendArm","btnHome"]) $(id).disabled = !online || floating || busy || !!pendingCmd[id === "btnHome" ? "home" : "arm"];
+    paintFollowControl(s,floating);
     $("spaceBtns").querySelector('[data-space="cart"]').disabled = floating || busy;
     if (floating && spaceMode !== "joint") setSpace("joint");
-    for (const id of ["gripRange","gripDeg","btnGripOpen","btnGripClose"]) $(id).disabled = !online || floating || busy;
-    $("gravUrdf").disabled = !!a.recording || busy;
+    for (const id of ["gripRange","gripDeg","btnGripOpen","btnGripClose","gripEffort","gripEffortRange"])
+      $(id).disabled = !s.gripReady || floating || busy;
+    syncModelControl(a,s);
   }
-  const urdfList = { files: [], dir: "", selected: "" };
+  const urdfList={models:new Map(), dir:"", selected:"", error:"", generation:0, revision:0,checking:false};
+  function modelSelectionPending() {
+    return !!pendingCmd.grav_urdf || urdfList.checking;
+  }
+  function syncModelControl(a,s) {
+    $("gravUrdf").disabled = !!a?.recording || s.busy || !s.control || s.locked || modelSelectionPending() ||
+      urdfList.models.size===0 || !["connected","error","disconnected"].includes(s.phase);
+  }
+  function notifyModelState() {
+    syncModelControl(last?.arm,deviceState());
+    paintGravUrdf(last?.arm);
+    window.dispatchEvent(new CustomEvent("station:model-check"));
+  }
   function paintGravUrdf(arm) {
-    const sel = $("gravUrdf");
+    const sel=$("gravUrdf");
     if (!sel) return;
-    const snapFiles = (arm && arm.urdf_files) || [];
-    const files = snapFiles.length ? snapFiles : urdfList.files;
-    const cur = (arm && arm.urdf) || urdfList.selected || "";
-    const dir = urdfList.dir || "";
-    if (document.activeElement === sel) return;
-    const sig = files.join("|") + "::" + cur + "::" + dir;
-    if (sel.dataset.sig === sig) return;
-    sel.dataset.sig = sig;
-    sel.innerHTML = files.length
-      ? files.map((n) => "<option value='" + n + "'>" + n + "</option>").join("")
-      : "<option value=''>urdf 目录为空</option>";
-    if (cur && Array.from(sel.options).some((o) => o.value === cur)) sel.value = cur;
-    sel.title = sel.value;
-    const hint = $("gravUrdfHint");
+    const online=deviceState().online;
+    if (pendingCmd.grav_urdf || (!online && urdfList.checking)) {
+      delete sel.dataset.sig;
+      sel.title=$("gravUrdfHint").textContent="正在核对模型选择，等待回读…";
+      return;
+    }
+    const cur=(online ? arm?.urdf : urdfList.selected) || "";
+    const changed=online && cur && urdfList.models.get(cur)!==arm?.model_sha256;
+    const error=urdfList.error || (online ? arm?.model_error : "");
+    const sig=[urdfList.revision,online,cur,changed,error].join("|");
+    if (sel.dataset.sig===sig) return;
+    sel.dataset.sig=sig;
+    const placeholder=urdfList.models.size?"请核对并选择模型":"没有可选模型";
+    sel.replaceChildren(new Option(placeholder,""), ...Array.from(urdfList.models.keys(),n=>new Option(n,n)));
+    if (cur && !changed && urdfList.models.has(cur)) sel.value=cur;
+    sel.title=cur || placeholder;
+    const hint=$("gravUrdfHint");
     if (hint) {
-      const where = dir || "robot_station\\urdf";
-      hint.textContent = files.length
-        ? ("当前：" + (cur || files[0]) + "。把 6 轴 URDF 放到 " + where)
-        : ("目录为空：" + where + "。放入 .urdf 后刷新页面。");
+      const label=online?"设备使用的模型":"下次连接使用的模型";
+      hint.textContent=[
+        label+"为 "+(cur || "未确认"),
+        error || (changed?"文件与当前使用的内容不一致，重新选择前请核对版本":""),
+        urdfList.dir,
+      ].filter(Boolean).join("。");
     }
   }
-  async function loadUrdfList() {
+  async function loadUrdfList(checking=false) {
+    const generation=++urdfList.generation;
+    if (checking) {
+      urdfList.checking=true;
+      notifyModelState();
+    }
+    const ac=new AbortController();
+    const timer=setTimeout(()=>ac.abort(),5000);
     try {
-      const r = await fetch("/api/urdf");
-      if (!r.ok) return;
-      const body = await r.json();
-      urdfList.files = (body.files || []).map((it) => it.name || it).filter(Boolean);
-      urdfList.dir = body.dir || "";
-      urdfList.selected = body.selected || "";
-      paintGravUrdf((last && last.arm) || {});
-    } catch (e) {}
+      const r=await fetch("/api/urdf",{signal:ac.signal,cache:"no-store"});
+      const body=await r.json();
+      if(generation!==urdfList.generation)return;
+      if(!r.ok || !body.ok)throw Error(body.error||"模型列表不可用");
+      urdfList.models=new Map(body.files.filter(m=>typeof m.name==="string" && /^[0-9a-f]{64}$/.test(m.sha256))
+        .map(m=>[m.name,m.sha256]));
+      urdfList.dir=body.dir||"";
+      urdfList.selected=body.selected||"";
+      urdfList.error=body.error||"";
+    } catch(error) {
+      if(generation!==urdfList.generation)return;
+      urdfList.models.clear();urdfList.selected="";
+      urdfList.error="读取模型目录失败，请刷新页面并核对服务。"+error.message;
+    } finally {clearTimeout(timer);}
+    urdfList.revision++;
+    urdfList.checking=false;
+    notifyModelState();
   }
   function paintMotorStatus(a) {
     const table = $("motorTable");
@@ -1221,37 +1335,38 @@
     const state=deviceState();
     if (!state.online) {
       const text=state.fresh?"设备未连接，连接后读取电机反馈。":"设备状态未更新，暂不显示旧电机反馈。";
-      table.replaceChildren();
+      table.replaceChildren();table._lastHtml=null;
       if (hint) hint.textContent=text;
       return;
     }
     const motors = (a && a.motors) || [];
     if (!motors.length) {
       const why = (a && a.link_err) ? String(a.link_err) : "";
-      table.innerHTML = "<tr><td colspan='4'>" + (why ? ("未读到电机：" + why) : "未读到电机（先 Connect，再点使能）") + "</td></tr>";
+      table.replaceChildren();table._lastHtml=null;
       if (hint) hint.textContent = why || "点「使能」后查看各轴是否在线、有无故障、当前模式。";
       return;
     }
-    const head = "<tr><td>轴</td><td>通信</td><td>故障</td><td>模式</td></tr>";
-    const rows = motors.map((m) => {
-      const online = !!m.online;
-      const ok = m.ok !== false && !m.fault;
-      const mode = m.mode || "—";
-      return (
-        "<tr>" +
-        "<td>" + (m.name || ("M" + m.id)) + "</td>" +
-        "<td class='" + (online ? "st-on" : "st-off") + "'>" + (online ? "在线" : "离线") + "</td>" +
-        "<td class='" + (ok ? "st-on" : "st-off") + "'>" + (ok ? "正常" : (m.fault_text || ("故障 " + (m.fault || "")))) + "</td>" +
-        "<td>" + mode + "</td>" +
-        "</tr>"
-      );
+    const labels={confirmed:"已确认", failed:"失败", unknown:"未知"};
+    const rows=motors.map(m=>{
+      const mode=a.mode_results?.[m.id];
+      const valid=Control.available(m,state.hudAge);
+      const ok=valid && m.ok===true && m.fault===0;
+      const ages=m.field_age_ms?.filter(Number.isFinite) || [];
+      const age=ages.length===5?Math.round(Math.max(...ages)+state.hudAge)+" ms":"未知";
+      const name=escapeText(m.name || ("M"+m.id));
+      const hint=escapeText([m.reason,m.limit_error,mode?.reason,m.source].filter(Boolean).join(" · "));
+      const status=!valid || m.mode_code==null?"未知":escapeText(m.mode || m.mode_code);
+      const reason=!valid || m.fault==null?"未知":m.fault===0?(m.limit_error?"位置越界":"正常"):escapeText(m.fault_text || ("故障 "+m.fault));
+      return "<tr title='"+hint+"'><td>"+name+"</td><td class='"+(valid?"st-on":"st-warn")+"'>"+
+        (valid?age:"无有效反馈")+"</td><td class='"+(ok?"st-on":"st-warn")+"'>"+reason+
+        "</td><td>"+status+"</td><td>"+(labels[mode?.status] || "—")+"</td></tr>";
     });
-    table.innerHTML = head + rows.join("");
+    const html="<tr><td>轴</td><td>反馈年龄</td><td>故障</td><td>模式</td><td>上次切换</td></tr>"+rows.join("");
+    if (table._lastHtml!==html) {table.innerHTML=html;table._lastHtml=html;}
     if (hint) {
-      const nOk = motors.filter((m) => m.online && m.ok !== false && !m.fault).length;
-      hint.textContent = a && a.enabled
-        ? ("已使能 · " + nOk + "/" + motors.length + " 轴在线正常")
-        : ("未使能 · " + nOk + "/" + motors.length + " 轴有通信。点「使能」切入位置环。");
+      const nOk=motors.filter(m=>Control.available(m,state.hudAge) && m.ok===true && m.fault===0).length;
+      const details=motors.filter(m=>m.reason||m.limit_error).map(m=>m.name+" "+(m.reason||m.limit_error));
+      hint.textContent=[state.powerText,nOk+"/"+motors.length+" 轴反馈正常",...details].join(" · ");
     }
   }
   function paintHud(d, a, estop) {
@@ -1264,24 +1379,29 @@
     paintArmFeedback(a);
   }
   function paintArmFeedback(a) {
-    if (!deviceState().online) {
-      const text=deviceState().fresh?"设备未连接，等待反馈":"设备状态未更新";
+    const state=deviceState();
+    if (!state.online) {
+      const text=state.fresh?"设备未连接，等待反馈":"设备状态未更新";
       $("armKv").innerHTML=kv("实测角度",[["状态",text]]);
       if ($("eeKv")) $("eeKv").innerHTML=kv("力矩与控制状态",[["状态",text]]);
       return;
     }
-    const measured = a.feedback_deg?.length >= 6 ? a.feedback_deg : (a.q_deg || []);
-    const rows = measured.map((q, i) => [
-      "J" + (i + 1),
-      Number(q).toFixed(2) + "°  →  " + Number((a.target_deg || [])[i] || 0).toFixed(2) + "°",
-      (a.ok && a.ok[i] === false) ? "tone-bad" : "tone-ok",
-    ]);
-    rows.push(["夹爪", (a.gripper_open ? "打开" : "闭合") + " · " + Number(a.gripper_effort || 300) + " raw"]);
-    rows.push(["后端", a.backend || "—"]);
-    rows.push(["使能", a.enabled ? "是" : "否"]);
-    $("armKv").innerHTML = kv("实测角度", rows);
+    const rows=Array.from({length:6},(_,i)=>{
+      const motor=a.motors?.find(m=>m.id===i+1);
+      const q=Control.fieldCurrent(motor,1,state.hudAge)?motor.position_deg ?? Control.measured(a)?.[i]:null;
+      const text=Number.isFinite(q)?q.toFixed(2)+"°":"未知";
+      const target=a.target_deg?.[i];
+      return ["J"+(i+1), text+"  /  "+(Number.isFinite(target)?target.toFixed(2)+"°":"—"),
+        Control.available(motor,state.hudAge) && a.ok?.[i] && Number.isFinite(q)?"tone-ok":"tone-warn"];
+    });
+    const grip=a.motors?.find(m=>m.id===7);
+    rows.push(["M7",Control.degrees(state.gripAngleFresh?a.gripper_deg:null)+"  /  "+Control.degrees(a.gripper_target_deg)]);
+    rows.push(["夹爪力矩 raw",Control.fieldCurrent(grip,3,state.hudAge) && Number.isFinite(a.gripper_tau_raw)?a.gripper_tau_raw:"未知"]);
+    rows.push(["使能",deviceState().powerText]);
+    $("armKv").innerHTML = kv("实测角度 / 指令目标",rows);
     if ($("eeKv")) {
-      const tau = (a.tau_raw || []).map((x) => Number(x)).join("  ") || "—";
+      const tau = (a.tau_raw || []).map((x,i)=>
+        Control.fieldCurrent(a.motors?.find(m=>m.id===i+1),3,state.hudAge) && Number.isFinite(x)?x:"未知").join("  ") || "—";
       $("eeKv").innerHTML = kv("力矩与控制状态", [
         ["外力", "无腕部 F/T"],
         ["关节力矩 raw", tau],
@@ -1295,14 +1415,16 @@
   }
 
   function paintSafety(d) {
-    const estop = !!(d && d.safety === "ESTOP_LATCHED");
-    const banner = $("estopBanner");
-    if (banner) banner.classList.toggle("on", estop);
-    if ($("safeTxt")) $("safeTxt").textContent = deviceState().fresh?((d && d.safety) || "—"):"状态未知";
-    if ($("btnEstop")) $("btnEstop").classList.toggle("is-on", estop);
+    const s=deviceState(), banner=$("estopBanner");
+    banner.classList.toggle("on",s.locked);
+    const text=Control.stopMessage(s,d?.arm);
+    if (banner.textContent!==text) banner.textContent=text;
+    $("safeTxt").textContent=s.fresh ? ({IDLE:"空闲",OPERATING:"控制中",WATCHDOG_TRIP:"保活超时",
+      ESTOP_LATCHED:"已锁存"}[d?.safety] || "未知") : "状态未知";
+    $("btnEstop").classList.toggle("is-on",s.locked);
   }
   function parseTelem(buf) {
-    if (!(buf instanceof ArrayBuffer) || buf.byteLength < TELEM_SIZE) return null;
+    if (!(buf instanceof ArrayBuffer) || buf.byteLength !== TELEM_SIZE) return null;
     const v = new DataView(buf);
     if (v.getUint32(0, true) !== TELEM_MAGIC) return null;
     const flags = v.getUint16(8, true);
@@ -1316,29 +1438,39 @@
       tgt.push(v.getFloat32(44 + 4 * i, true));
     }
     for (let i = 0; i < 3; i++) ee.push(v.getFloat32(72 + 4 * i, true));
+    const grip=v.getFloat32(68, true);
+    const online=!!(flags & 1);
+    const gripKnown=online && !(flags & 32) && Number.isFinite(grip);
     const names = { 0: "IDLE", 1: "OPERATING", 2: "ESTOP_LATCHED", 3: "WATCHDOG_TRIP" };
     return {
       seq: v.getUint32(4, true),
       echo_t0: Number.isFinite(echo) ? echo : null,
       cmd_hz: v.getFloat32(84, true),
-      safety: names[safetyCode] || "IDLE",
+      safety: names[safetyCode] || "UNKNOWN",
       arm: {
-        online: !!(flags & 1),
-        enabled: !!(flags & 2),
-        moving: !!(flags & 4),
-        gripper_open: !!(flags & 8),
+        online,
+        enabled: online && !!(flags & 2),
+        moving: !online || flags & 1024 ? null : !!(flags & 4),
+        gripper_open: flags & 64 || !gripKnown ? null : !!(flags & 8),
+        ...(flags & 512 ? {command_enabled:false} : {}),
+        feedback_valid: online && !(flags & 256) && q.every(Number.isFinite),
+        feedback_deg: !online || flags & 256 || !q.every(Number.isFinite) ? null : q,
         ik_err: (flags & 16) ? (last && last.arm && last.arm.ik_err) || "IK" : "",
-        q_deg: q,
-        target_deg: tgt,
-        gripper_deg: v.getFloat32(68, true),
-        ee_m: ee,
+        q_deg: q.every(Number.isFinite) ? q : null,
+        target_deg: tgt.every(Number.isFinite) ? tgt : null,
+        gripper_deg: gripKnown ? grip : null,
+        ee_m: !online || flags & 128 || !ee.every(Number.isFinite) ? null : ee,
       },
     };
   }
   function mergeSnap(patch) {
     const prev = last || {};
     const arm = Object.assign({}, prev.arm || {}, patch.arm || {});
-    return Object.assign({}, prev, patch, { arm: arm });
+    // 高频姿态帧可以撤销许可。恢复连接、使能和解除锁存均等待完整状态。
+    if (prev.arm?.online===false) arm.online=false;
+    if (prev.arm?.enabled===false) arm.enabled=false;
+    const safety=prev.safety==="ESTOP_LATCHED"?prev.safety:patch.safety;
+    return Object.assign({}, prev, patch, {arm,safety});
   }
   function flushSnap() {
     snapRaf = 0;
@@ -1351,85 +1483,108 @@
     last = mergeSnap(t);
     lastTelemAt = performance.now();
     paintGlobalStatus();
+    checkReadingAge(deviceState());
     const a = last.arm || {};
-    if (window.Arm3D) Arm3D.setPose(a.q_deg || [], a.gripper_deg, a.gripper_open);
+    showCurrentPose(a);
     if (last.echo_t0 != null) applyEchoRtt(last.echo_t0);
     paintSafety(last);
     paintCartPose(a);
     if (teleopHot()) return;
     if (currentPage() === "arm/control") syncJointsFromSnap(a);
     const estop = last.safety === "ESTOP_LATCHED";
-    $("estopBanner").classList.toggle("on", estop);
+    $("estopBanner").classList.toggle("on", estop || stopDelivery.pending());
+  }
+  function stopReply(socket,msg){
+    if(stopDelivery.reply(socket,msg) && msg.ok===false)
+      setAck(msg.error || "急停受理未知，请立即核查现场",false);
+  }
+  function connectStop() {
+    if(stopWs && stopWs.readyState<=1)return;
+    const sock=new WebSocket((location.protocol==="https:"?"wss://":"ws://")+location.host+"/ws/stop");
+    stopWs=sock;
+    sock.onopen=()=>{if(stopWs===sock)stopDelivery.flush();};
+    sock.onmessage=event=>{
+      if(stopWs!==sock)return;
+      let msg;
+      try{msg=JSON.parse(event.data);}catch{return;}
+      stopReply(sock,msg);
+    };
+    sock.onclose=()=>{
+      stopDelivery.closed(sock);
+      if(live && stopWs===sock)setTimeout(()=>{if(stopWs===sock)connectStop();},800);
+    };
   }
   function connectBus() {
     const prev = ws;
     if (prev) {
       prev.onclose = null;
       try { prev.close(); } catch (e) {}
+      stopDelivery.closed(prev);
     }
     const sock = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws/cmd");
     ws = sock;
-    sock.onopen = () => { if (ws === sock) flushCmdQueue(); };
+    sock.onopen = () => { if (ws === sock) stopDelivery.flush(); };
     sock.onclose = () => {
       if (ws !== sock) return;
-      releaseManual(false);
+      myCid="";webProtocol=null;
+      lastPowerFeedbackAt=0;
+      lastPowerSeq=null;
+      stopDelivery.closed(sock);
+      clearLocalControl();
       paintGlobalStatus();
       if (live) setTimeout(() => { if (ws === sock) connectBus(); }, 800);
     };
     sock.onmessage = (ev) => {
+      if (ws!==sock) return;
       let msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.t === "pong") {
         onPong(msg);
         return;
       }
-      if (msg.t === "hello" && msg.cid) myCid = msg.cid;
+      if (msg.t === "hello" && msg.cid) {
+        myCid=msg.cid;webProtocol=msg.control_protocol;
+        lastPowerFeedbackAt=0;
+        lastPowerSeq=null;
+        return;
+      }
       if (msg.t === "snap") return;
       if (msg.t === "ack") {
-        window.dispatchEvent(new CustomEvent("station:ack", {detail:msg}));
-        if(handleCartFollowAck(msg))return;
-        if (msg.op === "workbench") return;
-        const want = pendingCmd[msg.op] && pendingCmd[msg.op].want;
-        if (msg.op === "clear") {
-          endCmd("clear", !!msg.ok, msg.ok ? "已解除急停" : (msg.error || "失败"));
-        } else if (msg.op === "script") {
-          endCmd("script", !!msg.ok, msg.ok ? "已执行映射" : ("失败：" + (msg.error || "")));
-          if ($("scriptAck")) {
-            $("scriptAck").textContent = msg.ok ? "已执行映射" : ("失败：" + (msg.error || ""));
-            $("scriptAck").className = "hint " + (msg.ok ? "tone-ok" : "tone-bad");
-          }
-        } else if (msg.op === "cart" || msg.op === "teach") {
-          if (!msg.ok && !vendorEnableNoise(msg.error, last && last.arm)) {
-            setAck("失败：" + (msg.error || ""), false);
-            if ($("kbAck") && msg.op === "cart") {
-              $("kbAck").textContent = msg.error || "键盘失败";
-              $("kbAck").className = "hint tone-bad";
-            }
-          } else if (msg.op === "cart" && $("kbAck") && $("kbAck").classList.contains("tone-bad")) {
-            $("kbAck").textContent = "已恢复";
-            $("kbAck").className = "hint tone-ok";
-          }
-        } else if (msg.op === "power") {
-          const arm = last && last.arm;
-          const ok = !!msg.ok || vendorEnableNoise(msg.error, arm);
-          const confirmed = want ? arm?.enabled && !last?.connection?.enable_required : !arm?.enabled;
-          if (!ok || (pendingCmd.power && arm && confirmed)) {
-            endCmd("power", ok, ackText("power", ok, ok ? "" : msg.error, want));
-          }
-          paintPowerButton();
-          if (ok && arm) paintMotorStatus(arm);
-        } else if (msg.op === "arm_src") {
-          endCmd("arm_src", !!msg.ok, ackText("arm_src", !!msg.ok, msg.error, want));
-        } else {
-          const arm = last && last.arm;
-          const ok = !!msg.ok || vendorEnableNoise(msg.error, arm);
-          const pick = pendingCmd[msg.op] && pendingCmd[msg.op].pick;
-          endCmd(msg.op, ok, ackText(msg.op, ok, ok ? "" : msg.error, want));
-          if (ok && (msg.op === "rec_start" || msg.op === "rec_stop" || msg.op === "rec_delete" || msg.op === "rec_rename")) {
-            loadTrajList(pick);
-          }
-          if (ok && msg.op === "grav_urdf") loadUrdfList();
+        manualPaths.reply(msg,last);
+        const update = Control.acceptProgram(last,msg);
+        if (update!==last) {
+          // 仅更新作业占用，不刷新实测时间或伪造新的一拍。
+          last = update;
+          paintGlobalStatus();
+          window.dispatchEvent(new CustomEvent("station:snapshot",{detail:last}));
         }
+        window.dispatchEvent(new CustomEvent("station:ack", {detail:msg}));
+        if (handleCartFollowAck(msg)) return;
+        if (msg.op==="workbench" || msg.op==="link") return;
+        if (msg.op==="e") {
+          stopReply(sock,msg);
+          return;
+        }
+        // 力矩设置也是 grip 请求，不能挤掉前一个调角动作的独立回执。
+        if (msg.op==="grip" && msg.request_id && pendingGripAngle?.request===msg.request_id) {
+          if (msg.ok===true && Number.isSafeInteger(msg.grip_id) && msg.grip_id>0) {
+            pendingGripAngle.id=msg.grip_id;
+            updateGripIntent(deviceState());
+          }
+        }
+        // 路点、录制和程序各自处理本模块之外的应答。
+        if (!msg.request_id || msg.request_id!==issued.get(msg.op)) return;
+        issued.delete(msg.op);
+        const p=pendingCmd[msg.op], ok=msg.ok===true;
+        if (msg.op==="power" && p && ok) {
+          p.accepted=true;
+          paintCmdButtons(last?.arm || {},deviceState().estop);
+          return;
+        }
+        if (msg.op==="grip" && !ok) clearGripToggle();
+        if (!ok && ["cart","teach","arm"].includes(msg.op)) releaseManual();
+        endCmd(msg.op,ok,ackText(msg.op,ok,msg.error,p?.want));
+        if (msg.op==="power") paintPowerButton();
       }
     };
   }
@@ -1444,8 +1599,11 @@
     sock.binaryType = "arraybuffer";
     sock.onclose = () => {
       if (telemWs!==sock) return;
-      pendingTelem=null;
+      window.dispatchEvent(new CustomEvent("station:feedback-lost"));
+      releaseManual();
+      clearLocalControl();
       lastPowerFeedbackAt=0;
+      lastPowerSeq=null;
       paintGlobalStatus();
       if (live) setTimeout(() => { if (telemWs===sock) connectTelem(); },800);
     };
@@ -1459,8 +1617,13 @@
       let msg;
       try { msg = JSON.parse(ev.data); } catch (e) { return; }
       if (msg.t === "hud" && msg.d) {
+        if (lastPowerSeq!=null && msg.d.connection?.session===last?.connection?.session &&
+            ((msg.d.hud_seq-(lastPowerSeq>>>0))|0)<0) return;
+        if (last && msg.d.connection?.session===last.connection?.session &&
+            ((msg.d.seq-(last.seq>>>0))|0)<0) return;
         if (teleopHot()) {
-          acceptSnapshot(mergeSnap(msg.d));
+          acceptSnapshot(msg.d);
+          paintTeachControls(last.arm || {});
           paintSafety(last);
           paintCmdErr(msg.d, last.arm || {});
           const a = last.arm || {};
@@ -1471,7 +1634,7 @@
           }
           return;
         }
-        render(mergeSnap(msg.d));
+        render(msg.d);
       }
     };
   }
@@ -1520,6 +1683,7 @@
   }
   function nudgeSockets() {
     if (!live) return;
+    connectStop();
     if (!ws || ws.readyState > 1) connectBus();
     if (!telemWs || telemWs.readyState > 1) connectTelem();
     if (!rttWorker && (!rttWs || rttWs.readyState > 1)) connectRttSocket();
@@ -1527,6 +1691,7 @@
 
   async function boot() {
     live = true;
+    connectStop();
     ensureDefaultHash();
     showPage();
     syncStage();
@@ -1542,19 +1707,25 @@
       $("collectBanner").textContent = "等待设备状态 · 在「总览与连接」管理连接。";
     }
     await loadTrajList();
-    await loadUrdfList();
+    loadUrdfList();
     startControlLoop(info && info.control_hz);
     connectBus();
     connectTelem();
     connectRtt();
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden) nudgeSockets();
+      if (document.hidden) releaseManual();
+      else nudgeSockets();
     });
     window.addEventListener("focus", nudgeSockets);
   }
 
   $("btnEstop").onclick = () => fireEstop();
   $("btnClear").onclick = () => fireClearEstop();
+  $("btnReleaseControl").onclick = () => {
+    if (deviceState().role!=="owner" || $("btnReleaseControl").disabled) return;
+    releaseManual(false);
+    if (send({t:"release"})) setAck("已请求释放控制权",true,{tone:"info"});
+  };
   function syncSpeed(fromRange) {
     const range = $("armSpeedRange");
     const num = $("armSpeed");
@@ -1568,15 +1739,16 @@
   syncSpeed(true);
   $("btnSendArm").onclick = sendPosition;
   function fireEstop() {
-    cartHeld.clear();
-    stopFollowStream();
-    const sent = send({ t: "e" });
+    releaseManual(false);
+    const sent=send({t:"e"});
     pulseBtn($("btnEstop"));
-    if ($("btnEstop")) $("btnEstop").classList.add("is-on");
-    flashHot("estop", "急停");
-    setAck(sent ? "急停：电机已刹车（不是位置保持，也不是断电卸力）" : "急停尚未送到，连接恢复后补发", false);
+    paintSafety(last);
+    paintPowerButton();
+    flashHot("estop","请求软件急停");
+    setAck(sent?"软件急停请求已发出，等待回读":"急停尚未送达，请立即核查现场。连接恢复后会重试。",false);
   }
   function fireClearEstop() {
+    if ($("btnClear").disabled || !deviceState().estop) return;
     if (!beginCmd("clear", {
       id: "btnClear",
       busy: "解除中…",
@@ -1586,6 +1758,7 @@
     send({ t: "clear" });
   }
   function goHome() {
+    if ($("btnHome").disabled || !deviceState().manual) return;
     pulseBtn($("btnHome"));
     if (ctrlMode !== "Position") { setAck("请先切回 Position", false); return; }
     if (!beginCmd("home", {
@@ -1596,12 +1769,12 @@
     })) return;
     stopFollowStream(false);
     jointDirty = false;
-    send({ t: "home", speed: Number($("armSpeed").value || 40) });
+    send({ t: "home" });
   }
   function firePower(on) {
     paintPowerButton();
     if ($("btnPowerToggle").disabled) { setAck($("btnPowerToggle").title, false); return; }
-    if (!last?.connection?.enable_required && !!last.arm.enabled === !!on) { setAck(on ? "机械臂已使能" : "机械臂已去使能", true); return; }
+    if ((on && deviceState().enabled) || (!on && Control.modeConfirmed(last.arm,0,true,deviceState().hudAge))) return;
     if (!on) releaseManual();
     const id = "btnPowerToggle";
     if (!beginCmd("power", {
@@ -1612,8 +1785,7 @@
       want: on,
     })) return;
     paintPowerButton();
-    try { ws.send(JSON.stringify(withSession({ t: "power", on: !!on }))); }
-    catch (error) { endCmd("power", false, "设备连接已断开，请重连后重试"); paintPowerButton(); }
+    if (!send({t:"power", on})) paintPowerButton();
   }
   function fireLink(action) { window.StationConnection?.perform(action); }
   function fireHotCmd(name) {
@@ -1675,8 +1847,9 @@
   }
   $("btnHome").onclick = goHome;
   $("simTeachEnabled").onchange = () => {
-    jointDirty = false; followDirty = false;
-    writeJointInputs(last?.arm?.q_deg || []);
+    if (!$("simTeachEnabled").checked && teachSent) releaseManual();
+    jointDirty = false;
+    writeJointInputs(Control.measured(last?.arm) || []);
     paintTeachControls(last?.arm || {});
   };
   if ($("btnHomeCart")) $("btnHomeCart").onclick = goHome;
@@ -1688,7 +1861,13 @@
       else if(spaceMode==="cart"){
         cancelCartFollow();
         writeCartInputs(last?.arm?.ee_m,last?.arm?.ee_rpy_deg);cartPrimed=true;cartDirty=false;
-      }else jointDirty = false;
+      } else {
+      const actual=Control.measured(last?.arm);
+      if (!actual) {releaseManual(false);return;}
+      // 开启跟随不执行之前在编辑框内暂存的目标。
+      writeJointInputs(actual);
+      jointDirty=false;
+    }
     });
   }
   $("btnCartUseCurrent").onclick=useCurrentCartPose;
@@ -1698,7 +1877,7 @@
   $("btnGripClose").onclick = () => {
     fireHotCmd("grip-close");
   };
-  $("btnPowerToggle").onclick = () => firePower(!last?.arm?.enabled || !!last?.connection?.enable_required);
+  $("btnPowerToggle").onclick = () => firePower($("btnPowerToggle").dataset.hot==="enable");
   if ($("btnArmConnect")) {
     $("btnArmConnect").onclick = () => fireLink("connect");
   }
@@ -1706,26 +1885,20 @@
     $("btnArmDisconnect").onclick = () => fireLink("disconnect");
   }
   function sendGripDeg() {
-    const deg = Number($("gripDeg").value || 0);
-    const mid = 0.5 * (gripLimits[0] + gripLimits[1]);
-    const open = deg >= mid;
-    gripOpenCmd = open;
-    gripToggleAt = performance.now();
-    paintGrip(open, deg);
-    send({ t: "grip", deg: deg, effort: currentGripEffort() });
+    const deg=readControl("gripDeg","夹爪角度",gripLimits[0],gripLimits[1]);
+    const effort=currentGripEffort();
+    if (deg==null || effort==null || !deviceState().gripReady) return;
+    if (send({t:"grip",deg,effort})) {
+      clearGripToggle();
+      pendingGripAngle={request:issued.get("grip"),target:deg,id:null};
+    }
   }
   if ($("gripRange") && $("gripDeg")) {
     $("gripRange").addEventListener("input", () => {
-      $("gripDeg").value = $("gripRange").value;
-      const deg = Number($("gripRange").value);
-      const mid = 0.5 * (gripLimits[0] + gripLimits[1]);
-      paintGrip(deg >= mid, deg);
+      $("gripDeg").value=$("gripRange").value;
     });
     $("gripDeg").addEventListener("input", () => {
-      $("gripRange").value = $("gripDeg").value;
-      const deg = Number($("gripDeg").value);
-      const mid = 0.5 * (gripLimits[0] + gripLimits[1]);
-      paintGrip(deg >= mid, deg);
+      if (Number.isFinite($("gripDeg").valueAsNumber)) $("gripRange").value=$("gripDeg").value;
     });
     $("gripRange").addEventListener("change", sendGripDeg);
     $("gripDeg").addEventListener("change", sendGripDeg);
@@ -1769,20 +1942,22 @@
       setAck(next + "：" + (arm.float_reason || "真机力矩环未加载"), false);
       return;
     }
-    ctrlMode = next;
-    paintCtrlMode(arm);
     pulseBtn(btn);
     stopFollowStream(false);
-    if (ctrlMode === "Gravity" || ctrlMode === "Gra+Fri") setSpace("joint");
-    send({ t: "mode", mode: ctrlMode });
-    setAck("已切到 " + ctrlMode, true);
+    if (!beginCmd("mode",{ack:"正在请求切换到 "+next,want:next})) return;
+    send({t:"mode",mode:next});
   });
   if ($("gravUrdf")) {
     $("gravUrdf").addEventListener("change", () => {
       const name = $("gravUrdf").value;
-      if (!name) { setAck("urdf 目录为空", false); return; }
-      if (!beginCmd("grav_urdf", { ack: "正在切换重力 URDF…" })) return;
-      send({ t: "grav_urdf", name: name });
+      const source_sha256=urdfList.models.get(name);
+      delete $("gravUrdf").dataset.sig;
+      if (!source_sha256) {paintGravUrdf(last?.arm);return;}
+      if (modelSelectionPending() || !beginCmd("grav_urdf", {ack:"正在核对重力 URDF…"})) return;
+      ++urdfList.generation;
+      urdfList.selected="";
+      notifyModelState();
+      send({t:"grav_urdf",name,source_sha256});
     });
   }
   async function loadTrajList(prefer) {
@@ -1802,13 +1977,13 @@
       dxyz[0] += step[0] * scale; dxyz[1] += step[1] * scale; dxyz[2] += step[2] * scale;
       drpy[0] += step[3] * scale; drpy[1] += step[4] * scale; drpy[2] += step[5] * scale;
     });
-    send({ t: "cart", dxyz: dxyz, drpy: drpy, speed: Number($("armSpeed").value || 40) });
+    send({ t: "cart", dxyz: dxyz, drpy: drpy });
     lastCtrl = performance.now();
     noteHz();
   }
   function syncSlidersAfterCart() {
     if (cartHeld.size || !last || !last.arm) return;
-    writeJointInputs(last.arm.q_deg);
+    writeJointInputs(Control.measured(last.arm) || []);
     writeCartInputs(last.arm.ee_m, last.arm.ee_rpy_deg);
   }
 
@@ -1855,7 +2030,7 @@
       fireHotCmd(cmd);
       return;
     }
-    if (!CART_KEYS[ev.code]) return;
+    if (!CART_KEYS[ev.code] || !deviceState().manual || document.hidden || last.arm.grav_active) return;
     ev.preventDefault();
     if (ctrlMode !== "Position" && ctrlMode !== "Impedance") {
       setAck("请先切回 Position 再用键盘", false);
@@ -1873,11 +2048,8 @@
     syncSlidersAfterCart();
     if (!cartHeld.size) send({ t: "park" });
   });
-  window.addEventListener("blur", () => {
-    const had = cartHeld.size > 0;
-    cartHeld.clear();
-    if (had) send({ t: "park" });
-  });
+  window.addEventListener("blur", () => releaseManual());
+  window.addEventListener("pagehide", () => releaseManual());
   if ($("btnHotkeys")) {
     $("btnHotkeys").onclick = (ev) => {
       ev.stopPropagation();
@@ -1893,14 +2065,28 @@
   window.addEventListener("resize", layoutHotkeyPop);
   if (window.ResizeObserver) new ResizeObserver(layoutHotkeyPop).observe(document.querySelector(".top"));
 
+  let lastReadingState="";
+  const readingKey=s=>[s.fresh,s.online,s.knownAxes,s.positionsFresh,s.gripAngleFresh,s.gripFresh,s.locked,s.enabled].join();
+  function checkReadingAge(state){
+    const reading=readingKey(state);
+    if (reading!==lastReadingState) {
+      lastReadingState=reading;
+      window.dispatchEvent(new CustomEvent("station:feedback-age",{detail:state}));
+    }
+  }
   setInterval(() => {
     if (live) sendTouch();
-    flushHz();cmdQueue.sweep(dropQueued);paintGlobalStatus();paintPowerButton();
-    if (!deviceState().online) {
-      const arm=last?.arm || {};
+    flushHz();paintGlobalStatus();paintCmdButtons(last?.arm || {}, deviceState().estop);
+    const state=deviceState();
+    const arm=last?.arm || {};
+    updateGripIntent(state);
+    if (!state.knownAxes || (arm.has_gripper && !state.gripFresh)) {
+      showCurrentPose(arm,state);
       paintMotorStatus(arm);paintArmFeedback(arm);paintCartPose(arm);paintTeachControls(arm);
-      setBtnOn("btnGripOpen",false);setBtnOn("btnGripClose",false);
+      paintSafety(last || {});
     }
+    // 断流后不会再有快照事件，通知其他工作区按字段年龄撤销实测显示。
+    checkReadingAge(state);
   }, 100);
   setInterval(() => { if (live && !rttWorker) sendPing(); }, 250);
 
@@ -1908,15 +2094,15 @@
     snapshot: () => last,
     connected: () => !!(ws && ws.readyState === 1),
     deviceState,
+    modelSelectionPending,
     readTargets: () => limits.map(([min,max],i) => window.StationNumbers.read($("jointList").querySelector("[data-jn='"+i+"']"),{label:"J"+(i+1)+" 目标角度",min,max})),
     releaseManual: releaseManual,
     page: currentPage,
     refreshStage: syncStage,
     notice: setAck,
-    sendImmediate: msg => {
-      if (!ws || ws.readyState !== 1) throw new Error("站控连接尚未就绪，请稍后重试");
-      ws.send(JSON.stringify(withSession(msg)));
-    }
+    sendImmediate,
+    programActive:Control.active,
+    feedback:arm=>deviceState().positionsFresh?Control.measured(arm):null,
   };
   buildJoints();
   bindCartSliders();

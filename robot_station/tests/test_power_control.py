@@ -65,7 +65,7 @@ class PowerControlTests(unittest.TestCase):
         self.assertEqual(robot.calls.count("enable"), calls.count("enable"))
         self.assertEqual(robot.calls.count("servo_j"), calls.count("servo_j"))
         self.assertIn("去使能", arm.apply_targets([15,40,40,0,0,0], 20))
-        self.assertIn("去使能", arm._ensure_enabled())
+        self.assertIn("去使能", arm._check_position_writer())
         self.assertIn("去使能", arm.record_start())
 
     def test_enable_adopts_pose_measured_after_free_motion(self):
@@ -119,7 +119,10 @@ class PowerControlTests(unittest.TestCase):
         arm.servo(0.01)
         with patch.object(robot, "close_connection") as close:
             arm.stop()
-        close.assert_called_once_with(joint_release="stop", gripper_release="stop")
+        close.assert_called_once_with(joint_release="preserve", gripper_release="preserve")
+        self.assertEqual(robot.calls.count("disable"), 1)
+        self.assertTrue(all(row["status"] == "confirmed" and row["target"] == 0
+                            for row in arm._mode_results.values()))
 
     def test_read_only_controller_cannot_disable(self):
         arm = FafuArm(allow_motion=False, controller_cls=FakeFafuController)

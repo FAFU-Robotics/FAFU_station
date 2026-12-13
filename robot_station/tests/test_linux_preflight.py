@@ -46,6 +46,43 @@ class LinuxPreflightTests(unittest.TestCase):
         text = path.read_text(encoding="utf-8")
         self.assertIn("fafu_debug_board", text)
 
+    def test_template_does_not_change_unrelated_devices(self):
+        template = udev_rules_path().read_text(encoding="utf-8")
+        self.assertFalse(any(line.strip() and not line.lstrip().startswith("#")
+                             for line in template.splitlines()))
+
+    def test_wide_rules_warn_and_no_overwrite(self):
+        from robot_station import linux_preflight as checks
+        with tempfile.TemporaryDirectory() as temp:
+            rules = Path(temp) / checks.UDEV_NAME
+            rules.write_bytes(b'SUBSYSTEM=="tty", MODE="0666"')
+            with patch.object(checks, "UDEV_DEST", rules), patch.object(checks, "serial_candidates", return_value=[]):
+                self.assertTrue(checks._legacy_rules())
+                self.assertTrue(any("宽泛" in s for s in checks.inspect().warnings))
+            self.assertEqual(rules.read_bytes(), b'SUBSYSTEM=="tty", MODE="0666"')
+
+    def test_no_auto_selection_or_permission_change(self):
+        from robot_station import linux_preflight as checks
+        report = LinuxPreflight(serial_ports=["/dev/ttyACM1", "/dev/ttyUSB2"])
+        with (patch.object(checks, "inspect", return_value=report), patch.object(checks, "_dialog_info"),
+              patch.object(checks, "install_udev_rules") as install, patch("sys.stderr", StringIO())):
+            self.assertEqual(checks.run_interactive(), 0)
+            self.assertEqual(checks.main(["--install-udev"]), 1)
+            install.assert_not_called()
+
+    def test_approval_uses_exact_preview_or_skips(self):
+        from robot_station import linux_preflight as checks
+        with patch.object(checks, "_udev_helper") as load, patch.object(checks, "_dialog_question") as confirm:
+            helper = load.return_value
+            helper.device_rule.return_value = "serial-test"
+            confirm.return_value = False
+            self.assertEqual(checks.install_udev_rules("/dev/ttyACM2"), "已取消安装")
+            helper.install.assert_not_called()
+            confirm.return_value = True
+            self.assertIsNone(checks.install_udev_rules("/dev/ttyACM2"))
+            self.assertIn("serial-test", confirm.call_args[0][0])
+            helper.install.assert_called_once_with("/dev/ttyACM2", "serial-test", graphical=True)
+
     def test_inspect_cli_writes_cache_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with patch.dict(os.environ, {"XDG_CACHE_HOME": tmp}, clear=False):

@@ -54,7 +54,9 @@ internal static class PortableLauncher
 
             psi.EnvironmentVariables["STATION_PORTABLE"] = "1";
             psi.EnvironmentVariables["STATION_INSTALL_ROOT"] = root;
-            psi.EnvironmentVariables["STATION_ALLOW_LIVE_ARM"] = "1";
+            // 纯仿真包不得授予串口许可。桌面入口再核对扩展、配置与已运行的站控。
+            psi.EnvironmentVariables["STATION_ALLOW_LIVE_ARM"] =
+                Directory.Exists(Path.Combine(sdk, "fafu_robot_python")) ? "1" : "0";
             psi.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";
             psi.EnvironmentVariables["PIP_USER"] = "0";
             psi.EnvironmentVariables["PYTHONPATH"] = appDir;

@@ -224,7 +224,9 @@ input[aria-invalid=true] { border-color:var(--bad); }
 .execution-bar input[type=range] { width:100px; padding:0; }
 .program-execution,.task-strip { --run-color:var(--muted); --run-tint:var(--pad); }
 .program-execution[data-status=running],.program-execution[data-status=completed],.task-strip[data-status=running] { --run-color:var(--ok); --run-tint:var(--ok-dim); }
-.program-execution[data-status=paused],.task-strip[data-status=paused] { --run-color:var(--warn); --run-tint:var(--warning-bg); }
+.program-evidence { color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+.program-execution:is([data-status=preparing],[data-status=pausing],[data-status=paused],[data-status=stopping]),
+.task-strip:is([data-status=preparing],[data-status=pausing],[data-status=paused],[data-status=stopping]) { --run-color:var(--warn); --run-tint:var(--warning-bg); }
 .program-execution[data-status=error],.task-strip[data-status=error],.task-strip[data-status=recording] { --run-color:var(--bad); --run-tint:var(--bad-dim); }
 .task-strip[data-status=replay] { --run-color:var(--cyan); --run-tint:var(--cyan-dim); }
 .program-execution { flex-wrap:nowrap; justify-content:space-between; gap:16px; min-height:72px; margin:0 0 16px; background:var(--execution-bg); border:1px solid var(--line-2); border-radius:10px; padding:12px 14px; }

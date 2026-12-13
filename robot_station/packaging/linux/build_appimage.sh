@@ -9,10 +9,9 @@ OUT_DIR="${OUT_DIR:-$REPO/dist/FAFUArmStation.AppDir}"
 CACHE="${CACHE:-$PACK_DIR/cache}"
 PY_VER="${PY_VER:-3.10.15}"
 STANDALONE_TAG="${STANDALONE_TAG:-20241016}"
-# Pinned tools (never linuxdeploy/appimagetool "continuous" tags).
-LINUXDEPLOY_URL="${LINUXDEPLOY_URL:-https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20250213-2/linuxdeploy-x86_64.AppImage}"
 APPIMAGETOOL_URL="${APPIMAGETOOL_URL:-https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage}"
-PLUGIN_GTK_URL="${PLUGIN_GTK_URL:-https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/3b67a1d1c1b0c8268f57f2bce40fe2d33d409cea/linuxdeploy-plugin-gtk.sh}"
+TOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+PYTHON_SHA256="3db2171e03c1a7acdc599fba583c1b92306d3788b375c9323077367af1e9d9de"
 ALLOW_NO_SDK=0
 SKIP_IMAGE=0
 FORCE=0
@@ -57,6 +56,13 @@ fetch_url() {
   fi
 }
 
+check_digest() {
+  if [ "$(sha256sum -- "$1" | cut -d ' ' -f1)" != "$2" ]; then
+    echo "SHA-256 mismatch $1" >&2
+    exit 1
+  fi
+}
+
 require_gzip() {
   local f="$1"
   local magic
@@ -72,12 +78,12 @@ require_gzip() {
 
 find_sdk() {
   local c
-  for c in \
-    "${FAFU_ARM_SDK:-}" \
-    "$REPO/vendor/fafu_arm_sdk" \
-    "$REPO/../fafu_arm_sdk" \
-    "$REPO/../fafu_arm_sdk-main" \
-    "$HOME/fafu_arm_sdk"
+  if [ -n "${FAFU_ARM_SDK:-}" ]; then
+    [ -f "$FAFU_ARM_SDK/fafu_robot_python/fafu_robot_controller.py" ] || return 1
+    (cd "$FAFU_ARM_SDK" && pwd)
+    return 0
+  fi
+  for c in "$REPO/../fafu_arm_sdk" "$REPO/vendor/fafu_arm_sdk"
   do
     [ -n "$c" ] || continue
     if [ -f "$c/fafu_robot_python/fafu_robot_controller.py" ]; then
@@ -88,26 +94,21 @@ find_sdk() {
   return 1
 }
 
-copy_tree() {
-  local src="$1" dst="$2"
-  mkdir -p "$dst"
-  python3 - "$src" "$dst" <<'PY'
-import shutil, sys
-from pathlib import Path
-src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-ignore = shutil.ignore_patterns(
-    "__pycache__", ".git", ".venv", "venv", "dist", "build", "build_linux",
-    "*.pyc", "*.pyo", ".github",
-)
-if dst.exists():
-    shutil.rmtree(dst)
-shutil.copytree(src, dst, ignore=ignore, symlinks=True)
-PY
-}
-
 mkdir -p "$CACHE"
-if [ "$FORCE" -eq 1 ] && [ -d "$OUT_DIR" ]; then
-  rm -rf "$OUT_DIR"
+if [ -L "$OUT_DIR" ]; then
+  echo "AppDir cannot be a symlink" >&2
+  exit 1
+fi
+OUT_DIR="$(realpath -m -- "$OUT_DIR")"
+if [ -d "$OUT_DIR" ] && [ -n "$(find "$OUT_DIR" -maxdepth 1 -mindepth 1 -print -quit)" ]; then
+  if [ "$FORCE" -ne 1 ] || [ -e "$OUT_DIR/recordings" ] || [ ! -f "$OUT_DIR/app/station_desktop.py" ] ||
+     [ ! -f "$OUT_DIR/runtime/python310/bin/python3" ]; then
+    echo "Use an empty output directory. --force only retires a prior AppDir without recordings." >&2
+    exit 1
+  fi
+  previous="$(mktemp -d -- "$OUT_DIR.previous.XXXXXX")"
+  mv -- "$OUT_DIR" "$previous/AppDir"
+  echo "Previous build preserved: $previous/AppDir"
 fi
 mkdir -p "$OUT_DIR/runtime" "$OUT_DIR/app" "$OUT_DIR/usr/bin" "$OUT_DIR/usr/share/fafu"
 
@@ -126,8 +127,8 @@ install_python() {
   if [ ! -f "$zip" ]; then
     fetch_url "$url" "$zip"
   fi
+  check_digest "$zip" "$PYTHON_SHA256"
   require_gzip "$zip"
-  rm -rf "$PYDIR"
   mkdir -p "$OUT_DIR/runtime"
   tar -xzf "$zip" -C "$OUT_DIR/runtime"
   if [ -d "$OUT_DIR/runtime/python" ] && [ ! -d "$PYDIR" ]; then
@@ -145,6 +146,7 @@ install_python() {
 install_python
 
 export PYTHONNOUSERSITE=1
+export PYTHONDONTWRITEBYTECODE=1
 export PIP_USER=0
 unset PYTHONHOME || true
 export PYTHONPATH="$OUT_DIR/app"
@@ -155,76 +157,56 @@ echo "Installing pip packages into private runtime"
 core_req="$(mktemp)"
 grep -vE '^[[:space:]]*(#|$)' "$REPO/requirements.txt" | grep -viE '^pyrealsense2' > "$core_req"
 "$PY" -m pip install --no-warn-script-location --no-user -r "$core_req" numpy \
-  'pybind11>=2.12,<3' 'pycairo>=1.20,<2' 'PyGObject>=3.42,<3.52'
+  'pybind11>=2.12,<3' 'pywebview==6.2.1'
+"$PY" -m pip install --only-binary=:all: --no-user --no-compile --no-deps --force-reinstall \
+  --require-hashes -r "$PACK_DIR/requirements-window.txt"
+"$PY" -m pip check
 rm -f "$core_req"
 if ! "$PY" -m pip install --no-warn-script-location --no-user 'pyrealsense2>=2.54'; then
   echo "WARNING: pyrealsense2 not installed; camera stays mock until a cp310 Linux wheel is available"
 fi
 
 echo "Copying app"
-copy_tree "$REPO/robot_station" "$OUT_DIR/app/robot_station"
-copy_tree "$REPO/urdf" "$OUT_DIR/app/urdf"
-cp -f "$REPO/run_station.py" "$OUT_DIR/app/"
-cp -f "$REPO/station_desktop.py" "$OUT_DIR/app/"
-cp -f "$REPO/station_client.conf" "$OUT_DIR/app/"
-cp -f "$REPO/requirements.txt" "$OUT_DIR/app/"
-copy_tree "$REPO/configs" "$OUT_DIR/app/configs"
-rm -f "$OUT_DIR/app/configs/station.yaml"
-
-mkdir -p "$OUT_DIR/app/docs"
-customer=""
-for md in "$REPO/docs/"*.md; do
-  [ -f "$md" ] || continue
-  cp -f "$md" "$OUT_DIR/app/docs/"
-  if grep -q "station-customer-readme-linux" "$md" 2>/dev/null; then
-    customer="$md"
-  fi
-done
-if [ -z "$customer" ]; then
-  for md in "$REPO/docs/"*.md; do
-    if grep -q "station-customer-readme" "$md" 2>/dev/null; then
-      customer="$md"
-      break
-    fi
-  done
-fi
-if [ -z "$customer" ]; then
-  echo "customer readme missing" >&2
+# 以完整的 station-customer-readme-linux 标识选择用户说明，不回退到 Windows 手册。
+STAGE="$PACK_DIR/../stage_assets.py"
+SDK="$(find_sdk || true)"
+stage_args=(stage linux "$OUT_DIR/app")
+verify_args=(linux "$OUT_DIR/app")
+if [ -n "$SDK" ]; then
+  stage_args+=(--sdk "$SDK")
+elif [ -n "${FAFU_ARM_SDK:-}" ]; then
+  echo "Invalid explicit SDK." >&2
   exit 1
+elif [ "$ALLOW_NO_SDK" -eq 1 ]; then
+  verify_args+=(--allow-no-sdk)
 fi
-cp -f "$customer" "$OUT_DIR/app/README.md"
+"$PY" -I -B -X utf8 "$STAGE" "${stage_args[@]}"
 
 cp -f "$PACK_DIR/99-fafu-debug-board.rules" "$OUT_DIR/usr/share/fafu/99-fafu-debug-board.rules"
 
-pkg_ver="1.7.2"
-if grep -q '__version__' "$REPO/robot_station/__init__.py"; then
-  pkg_ver="$(python3 -c "import pathlib,re; t=pathlib.Path('$REPO/robot_station/__init__.py').read_text(encoding='utf-8'); print(re.search(r'__version__\\s*=\\s*\"([^\"]+)\"', t).group(1))")"
-fi
+pkg_ver="$(cd "$OUT_DIR/app" && "$PY" -B -c 'from robot_station import __version__;print(__version__)')"
 printf '%s\npacked %s\n' "$pkg_ver" "$(date -Iseconds)" > "$OUT_DIR/app/VERSION"
 
-SDK=""
-if SDK="$(find_sdk)"; then
-  echo "Copying SDK $SDK"
-  mkdir -p "$OUT_DIR/app/vendor"
-  copy_tree "$SDK" "$OUT_DIR/app/vendor/fafu_arm_sdk"
+if [ -n "$SDK" ]; then
   echo "Building fafu_motor.so for bundled Python"
   "$PY" -c "import sys,sysconfig,pybind11; print('py', sys.executable); print(sys.version); print('inc', sysconfig.get_path('include')); print('lib', sysconfig.get_config_var('LIBDIR')); print('pybind11', pybind11.get_cmake_dir())"
   export Python3_ROOT_DIR="$(cd "$(dirname "$PY")/.." && pwd)"
   export CMAKE_PREFIX_PATH="${Python3_ROOT_DIR}${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
   export LD_LIBRARY_PATH="${Python3_ROOT_DIR}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   export LIBRARY_PATH="${Python3_ROOT_DIR}/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-  "$PY" -m pip install --no-warn-script-location --no-user 'pybind11>=2.12,<3'
-  bash "$OUT_DIR/app/vendor/fafu_arm_sdk/fafu_robot_cpp/linux/build.sh" \
-    --module-only --python "$PY" --jobs 2
+  bash "$SDK/fafu_robot_cpp/linux/build.sh" \
+    --stage-module "$OUT_DIR/app/vendor/fafu_arm_sdk/fafu_robot_python" --python "$PY" --jobs 2
   so="$(ls "$OUT_DIR/app/vendor/fafu_arm_sdk/fafu_robot_python"/fafu_motor.cpython-310*-linux-gnu.so 2>/dev/null | head -n1 || true)"
   if [ -z "$so" ]; then
     echo "fafu_motor.so was not produced" >&2
     exit 1
   fi
-  if command -v patchelf >/dev/null 2>&1; then
-    patchelf --set-rpath '$ORIGIN' --force-rpath "$so" || true
-  fi
+  # 由公共清单脚本在最终目录中核对实载扩展、串口库和模型模块。
 else
+  if [ -n "${FAFU_ARM_SDK:-}" ] || [ -d "$OUT_DIR/app/vendor/fafu_arm_sdk" ]; then
+    echo "Invalid explicit SDK or stale SDK in output." >&2
+    exit 1
+  fi
   echo "WARNING: fafu_arm_sdk not found"
   mkdir -p "$OUT_DIR/app/vendor"
   printf '%s\n' \
@@ -265,113 +247,41 @@ path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zl
 PY
 fi
 
-if ! command -v cc >/dev/null 2>&1 \
-  || ! pkg-config --exists gtk+-3.0 2>/dev/null \
-  || ! pkg-config --exists webkit2gtk-4.0 2>/dev/null; then
-  echo "cc, gtk+-3.0 and webkit2gtk-4.0 are required to bundle GTK/WebKit into the AppImage" >&2
-  exit 1
-fi
-cc -O2 "$PACK_DIR/gtk_probe.c" -o "$OUT_DIR/usr/bin/gtk-probe" \
-  $(pkg-config --cflags --libs gtk+-3.0 webkit2gtk-4.0)
-if [ ! -x "$OUT_DIR/usr/bin/gtk-probe" ]; then
-  echo "gtk-probe was not produced; refusing to wrap without a GTK/WebKit hook" >&2
-  exit 1
-fi
-
+"$PY" -I -B -X utf8 "$PACK_DIR/qt_system_libs.py" "${FAFU_DESKTOP_USR:-/usr}" "$OUT_DIR/usr"
+"$PY" -I -B -X utf8 "$STAGE" inventory "${verify_args[@]}"
+verify=(bash "$PACK_DIR/verify_appimage.sh" --appdir "$OUT_DIR")
 if [ "$SKIP_IMAGE" -eq 1 ]; then
+  if [ "$ALLOW_NO_SDK" -eq 1 ]; then verify+=(--allow-no-sdk); fi
+  "${verify[@]}" --dir-only
   echo "Skip AppImage wrap. AppDir at $OUT_DIR"
   exit 0
 fi
-
-if [ "$ALLOW_NO_SDK" -eq 0 ]; then
-  if [ -f "$OUT_DIR/app/vendor/PUT_SDK_HERE.txt" ]; then
-    echo "No SDK; not wrapping a customer AppImage" >&2
-    exit 1
-  fi
-  if ! ls "$OUT_DIR/app/vendor/fafu_arm_sdk/fafu_robot_python"/fafu_motor.cpython-310*-linux-gnu.so >/dev/null 2>&1; then
-    echo "Missing Linux fafu_motor.so; not wrapping a customer AppImage" >&2
-    exit 1
-  fi
+if [ -f "$OUT_DIR/app/vendor/PUT_SDK_HERE.txt" ]; then
+  echo "No SDK; not wrapping a customer AppImage (--allow-no-sdk requires --skip-image)" >&2
+  exit 1
 fi
 
-LINUXDEPLOY="$CACHE/linuxdeploy-x86_64.AppImage"
-PLUGIN_GTK="$CACHE/linuxdeploy-plugin-gtk.sh"
 APPIMAGETOOL="$CACHE/appimagetool-x86_64.AppImage"
-if [ ! -f "$LINUXDEPLOY" ]; then
-  fetch_url "$LINUXDEPLOY_URL" "$LINUXDEPLOY"
-  chmod +x "$LINUXDEPLOY"
-fi
-if [ ! -f "$PLUGIN_GTK" ]; then
-  fetch_url "$PLUGIN_GTK_URL" "$PLUGIN_GTK"
-  chmod +x "$PLUGIN_GTK"
-fi
 if [ ! -f "$APPIMAGETOOL" ]; then
   fetch_url "$APPIMAGETOOL_URL" "$APPIMAGETOOL"
-  chmod +x "$APPIMAGETOOL"
 fi
-
-export PATH="$CACHE:$PATH"
-export LINUXDEPLOY_PLUGIN_GTK="$PLUGIN_GTK"
-export DEPLOY_GTK_VERSION=3
-export APPIMAGE_EXTRACT_AND_RUN=1
-# Only gtk-probe is passed to linuxdeploy. Bundled Python is launched from AppRun;
-# feeding it as --executable makes linuxdeploy ldd the interpreter and usually fail.
-LD_ARGS=(--appdir "$OUT_DIR" --desktop-file "$OUT_DIR/fafu-arm-station.desktop" --icon-file "$ICON_DST")
-LD_ARGS+=(--executable "$OUT_DIR/usr/bin/gtk-probe" --plugin gtk)
-# linuxdeploy may rewrite AppRun; restore ours afterwards.
-# A failed deploy must not wrap a GTK-less squashfs for customers.
-if ! "$LINUXDEPLOY" "${LD_ARGS[@]}"; then
-  echo "linuxdeploy failed; refusing to wrap a customer AppImage without bundled GTK" >&2
+check_digest "$APPIMAGETOOL" "$TOOL_SHA256"
+chmod +x "$APPIMAGETOOL"
+# 经校验的 Type 2 工具自带运行时。只取 SquashFS 之前的前缀，禁止封装时再下载浮动版本。
+offset="$(env -u APPIMAGE_EXTRACT_AND_RUN "$APPIMAGETOOL" --appimage-offset)"
+if ! [[ "$offset" =~ ^[0-9]+$ ]] || [ "$offset" -lt 64 ] ||
+   [ "$(od -An -tx1 -j "$offset" -N4 "$APPIMAGETOOL" | tr -d ' \n')" != "68737173" ]; then
+  echo "Invalid AppImage runtime offset" >&2
   exit 1
 fi
-cp -f "$PACK_DIR/AppRun" "$OUT_DIR/AppRun"
-chmod +x "$OUT_DIR/AppRun"
-if ! find "$OUT_DIR/usr" -name 'libwebkit2gtk-4.0.so*' | grep -q . \
-  || ! find "$OUT_DIR/usr" -name 'libjavascriptcoregtk-4.0.so*' | grep -q .; then
-  echo "linuxdeploy did not bundle libwebkit2gtk / libjavascriptcoregtk; refusing customer AppImage" >&2
-  exit 1
-fi
-
+runtime="$(mktemp)"
+trap 'rm -f -- "$runtime"' EXIT
+head -c "$offset" "$APPIMAGETOOL" > "$runtime"
 IMAGE_OUT="${IMAGE_OUT:-$REPO/dist/FAFUArmStation-x86_64.AppImage}"
 mkdir -p "$(dirname "$IMAGE_OUT")"
-ARCH=x86_64 "$APPIMAGETOOL" "$OUT_DIR" "$IMAGE_OUT"
+"$PY" -I -B -X utf8 "$STAGE" verify "${verify_args[@]}"
+ARCH=x86_64 "$APPIMAGETOOL" --runtime-file "$runtime" \
+  --mksquashfs-opt -processors --mksquashfs-opt 2 "$OUT_DIR" "$IMAGE_OUT"
 echo "Wrote $IMAGE_OUT"
-
-python3 - "$IMAGE_OUT" "$OUT_DIR" "$pkg_ver" <<'PY'
-import hashlib, json, os, platform, sys
-from pathlib import Path
-image, appdir, version = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-blob = image.read_bytes() if image.is_file() else b""
-digest = hashlib.sha256(blob).hexdigest() if blob else ""
-sdk_ctrl = appdir / "app/vendor/fafu_arm_sdk/fafu_robot_python/fafu_robot_controller.py"
-motors = sorted(p.name for p in (appdir / "app/vendor/fafu_arm_sdk/fafu_robot_python").glob("fafu_motor.cpython-310*-linux-gnu.so")) if sdk_ctrl.is_file() else []
-webkit = []
-jsc = []
-for folder in (appdir / "usr" / "lib", appdir / "usr" / "lib64", appdir / "usr" / "lib" / "x86_64-linux-gnu"):
-    if folder.is_dir():
-        webkit.extend(sorted(p.name for p in folder.rglob("libwebkit2gtk-4.0.so*")))
-        jsc.extend(sorted(p.name for p in folder.rglob("libjavascriptcoregtk-4.0.so*")))
-man = {
-    "magic": "FAFUAPP1",
-    "version": version,
-    "image": image.name,
-    "image_bytes": len(blob),
-    "image_sha256": digest,
-    "sdk_present": sdk_ctrl.is_file(),
-    "fafu_motor": motors[0] if motors else "",
-    "webkit_present": bool(webkit and jsc),
-    "webkit": webkit[0] if webkit else "",
-    "javascriptcore": jsc[0] if jsc else "",
-    "uname_m": platform.machine(),
-    "glibc": os.popen("ldd --version 2>/dev/null | head -n1").read().strip(),
-}
-path = image.parent / "BUILD_MANIFEST.json"
-path.write_text(json.dumps(man, indent=2) + "\n", encoding="utf-8")
-print("Wrote", path)
-PY
-
-verify_args=(--appdir "$OUT_DIR" --image "$IMAGE_OUT")
-if [ "$ALLOW_NO_SDK" -eq 1 ]; then
-  verify_args+=(--allow-no-sdk)
-fi
-bash "$PACK_DIR/verify_appimage.sh" "${verify_args[@]}"
+python3 -I -B "$PACK_DIR/manifest.py" create "$IMAGE_OUT" "$OUT_DIR"
+"${verify[@]}" --image "$IMAGE_OUT"

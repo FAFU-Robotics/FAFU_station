@@ -145,7 +145,7 @@ class PortableEnvTests(unittest.TestCase):
                 with patch("robot_station.portable.looks_like_bundled_python", return_value=False):
                     self.assertTrue(apply_bundled_runtime())
                     self.assertEqual(os.environ.get("PYTHONNOUSERSITE"), "1")
-                    self.assertEqual(os.environ.get("PYTHONPATH"), str(inst / "app"))
+                    self.assertEqual(Path(os.environ["PYTHONPATH"]), (inst / "app").resolve())
                     self.assertNotIn("PYTHONSTARTUP", os.environ)
                     self.assertNotIn("PYTHONHOME", os.environ)
                     self.assertNotEqual(os.environ.get("FAFU_ARM_SDK"), r"C:\not-this-app\fafu_arm_sdk")
@@ -167,8 +167,8 @@ class PortableEnvTests(unittest.TestCase):
             ):
                 with patch("robot_station.portable.looks_like_bundled_python", return_value=False):
                     self.assertTrue(apply_bundled_runtime())
-                    self.assertEqual(os.environ.get("PINOCCHIO_WINDOWS_DLL_PATH"), str(libbin))
-                    self.assertTrue(os.environ["PATH"].startswith(str(libbin)))
+                    self.assertEqual(Path(os.environ["PINOCCHIO_WINDOWS_DLL_PATH"]), libbin.resolve())
+                    self.assertEqual(Path(os.environ["PATH"].split(os.pathsep)[0]), libbin.resolve())
 
     def test_apply_bundled_runtime_sets_ld_library_path_on_posix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -189,8 +189,8 @@ class PortableEnvTests(unittest.TestCase):
                 with patch("robot_station.portable.looks_like_bundled_python", return_value=False):
                     self.assertTrue(apply_bundled_runtime())
                     ld = os.environ.get("LD_LIBRARY_PATH") or ""
-                    self.assertIn(str(lib), ld)
-                    self.assertIn(str(sdk_py), ld)
+                    self.assertIn(str(lib.resolve()), ld)
+                    self.assertIn(str(sdk_py.resolve()), ld)
 
     def test_spawn_motion_does_not_keep_foreign_path_when_portable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -307,7 +307,8 @@ class PortablePackagingFilesTests(unittest.TestCase):
         self.assertIn("FAFUArmStation.ico", ps1)
         self.assertIn("station-customer-readme", ps1)
         self.assertIn('"recordings"', ps1)
-        self.assertRegex(ps1, r'\$xd = @\([^)]*"recordings"')
+        self.assertIn("stage_assets.py", ps1)
+        self.assertNotIn("robocopy", ps1.lower())
         self.assertIn("README.md", ps1)
         self.assertTrue((ROOT / "docs" / "客户使用说明.md").is_file())
         customer = (ROOT / "docs" / "客户使用说明.md").read_text(encoding="utf-8")

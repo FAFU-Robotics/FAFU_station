@@ -4,6 +4,6 @@ PyYAML>=6.0
 pywebview>=5.0
 numpy>=1.23
 pyrealsense2>=2.54
-# Optional Windows cartesian IK (Trac-IK). Not required to start the station.
+# 可选的 Windows V1 运动学离线对照，运行站控无需安装。
 # pytracik>=0.0.3
 

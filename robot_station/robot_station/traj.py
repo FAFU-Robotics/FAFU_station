@@ -6,22 +6,33 @@ waypoint panel.
 """
 from __future__ import annotations
 
+from robot_station.control_clock import now as control_now
+
+import hashlib
 import json
-import math
 import os
 import re
 import threading
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-PLAYBACK_DT = 0.01
-SMOOTH_WINDOW = 7
+from robot_station.control_data import integer, number, six
+from robot_station.asset_io import file_version as _version, stable_reader
+from robot_station.trajectory_data import (
+    GRIPPER_MOTION_TOL_DEG as GRIPPER_MOTION_TOL_DEG,
+    MAX_BYTES, MAX_FRAMES, MAX_LINE, checked_row, classify,
+    read_trajectory, validate_frames, validate_header,
+)
+
+from robot_station.trajectory_playback import (
+    PLAYBACK_DT, SMOOTH_WINDOW as SMOOTH_WINDOW, moving_average, prepare_playback as prepare_playback,
+)
+
+
 REPLAY_RATE_MIN = 0.5
 REPLAY_RATE_MAX = 1.0
-# A gripper channel this flat did not move. Replay must not treat its absolute
-# angle as a target; that angle is often just the untouched command default.
-GRIPPER_MOTION_TOL_DEG = 2.0
 _UNSAFE_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
@@ -82,13 +93,13 @@ def make_traj_path(name: str | None = None) -> Path:
     if not raw:
         raw = default_traj_name()
     path = root / raw
-    if not path.exists():
+    if not path.exists() and not path.with_suffix(".jsonl.partial").exists():
         return path
     stem = path.stem
     i = 2
     while True:
         cand = root / f"{stem}_{i}.jsonl"
-        if not cand.exists():
+        if not cand.exists() and not cand.with_suffix(".jsonl.partial").exists():
             return cand
         i += 1
 
@@ -100,395 +111,315 @@ def resolve_traj_path(name: str) -> Path:
     root = recordings_dir().resolve()
     cand = Path(raw)
     if not cand.is_absolute():
-        cand = root / Path(raw).name
+        if raw != cand.name or _UNSAFE_NAME.search(raw):
+            raise FileNotFoundError("轨迹名称不能包含路径")
+        cand = root / raw
     if cand.suffix.lower() != ".jsonl":
-        cand = cand.with_suffix(".jsonl")
+        cand = cand.with_name(cand.name + ".jsonl")
+    if cand.is_symlink():
+        raise FileNotFoundError("不能通过符号链接访问录制")
     resolved = cand.resolve()
-    try:
-        resolved.relative_to(root)
-    except ValueError as exc:
-        raise FileNotFoundError("轨迹文件不在录制目录内") from exc
+    if resolved.parent != root or _UNSAFE_NAME.search(resolved.name):
+        raise FileNotFoundError("只能访问录制目录顶层的轨迹文件")
     if not resolved.is_file():
         raise FileNotFoundError(f"找不到轨迹 {resolved.name}")
     return resolved
 
 
-def delete_recording(name: str) -> Path:
-    """Remove a jsonl under the recordings directory. Path traversal is refused."""
+_recording_changes = threading.RLock()
+
+
+def _verify_source(path: Path, expected_sha256):
+    if expected_sha256 is None:
+        return
+    if not isinstance(expected_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", expected_sha256):
+        raise ValueError("请重新预览，核对录制文件版本")
+    digest = hashlib.sha256()
+    with stable_reader(path) as (stream, size):
+        if size > MAX_BYTES:
+            raise ValueError("轨迹文件超过字节预算")
+        total = 0
+        while chunk := stream.read(1024*1024):
+            total += len(chunk)
+            if total > size:
+                raise ValueError("录制文件已变化，请重新预览")
+            digest.update(chunk)
+    if total != size or digest.hexdigest() != expected_sha256:
+        raise ValueError("录制文件已变化，请重新预览")
+
+
+def download_recording(name, expected_sha256=None):
     path = resolve_traj_path(name)
-    path.unlink()
-    return path
+    with stable_reader(path) as (stream, size):
+        if size > MAX_BYTES:
+            raise OverflowError("轨迹超过下载字节预算")
+        data = stream.read(size+1)
+    if len(data) != size or (expected_sha256 is not None and hashlib.sha256(data).hexdigest() != expected_sha256):
+        raise ValueError("下载轨迹已变化，请重新加载")
+    return path, data
 
 
-def rename_recording(src: str, dest: str) -> Path:
-    """Rename a jsonl inside the recordings directory. Path traversal is refused."""
-    old = resolve_traj_path(src)
-    new_name = sanitize_traj_name(dest)
-    if not new_name:
-        raise ValueError("请输入有效的文件名")
-    root = recordings_dir().resolve()
-    new = (root / new_name).resolve()
-    try:
-        new.relative_to(root)
-    except ValueError as exc:
-        raise FileNotFoundError("轨迹文件不在录制目录内") from exc
-    if new == old:
-        return old
-    if new.exists():
-        raise FileExistsError(f"已有同名轨迹 {new.name}")
-    old.rename(new)
-    return new
+def delete_recording(name: str, *, expected_sha256=None) -> Path:
+    with _recording_changes:
+        path = resolve_traj_path(name)
+        _verify_source(path, expected_sha256)
+        path.unlink()
+        return path
+
+
+def rename_recording(src: str, dest: str, *, expected_sha256=None) -> Path:
+    with _recording_changes:
+        old = resolve_traj_path(src)
+        new_name = sanitize_traj_name(dest)
+        if not new_name:
+            raise ValueError("请输入有效的文件名")
+        new = old.with_name(new_name)
+        _verify_source(old, expected_sha256)
+        if new == old:
+            return old
+        if new.is_symlink() or new.exists() or new.with_suffix(".jsonl.partial").exists():
+            raise FileExistsError(f"已有同名轨迹或正在录制 {new.name}")
+        if os.name == "nt":
+            old.rename(new)
+        else:
+            os.link(old, new)
+            old.unlink()
+        return new
 
 
 def clip_replay_rate(rate: float) -> float:
-    try:
-        value = float(rate)
-    except (TypeError, ValueError):
-        value = 1.0
-    if value <= 0:
-        value = 1.0
+    value = number(rate, "直接回放倍率", lo=0)
+    if value == 0:
+        raise ValueError("回放倍率必须大于零")
     return max(REPLAY_RATE_MIN, min(REPLAY_RATE_MAX, value))
 
 
-def is_header(obj: dict[str, Any]) -> bool:
-    return obj.get("kind") == "traj" or "pos" not in obj
-
-
 class TrajectoryWriter:
+    """先写不可回放的临时文件，成功关闭后才独占发布。上层必须报告采样和落盘失败。"""
+
     def __init__(self, path: Path, *, teach: str, mode: str, n: int, prefix: list[dict] | None = None,
-                 edit_history: dict | None = None) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self.path = path
-        self.teach = teach
-        self.mode = mode
-        self.n = int(n)
-        self.t0 = time.monotonic()
-        self._perf0 = time.perf_counter()
-        self._last_t = -1.0
-        self.count = 0
-        self._lock = threading.Lock()
-        self._closed = False
-        self._fh = path.open("x", encoding="utf-8")
-        header = {"v": 1, "kind": "traj", "teach": teach, "mode": mode, "n": int(n)}
+                 edit_history: dict | None = None, channel: str | None = None,
+                 position_source="command", gripper_source="command", model_sha256="",
+                 source_sha256="", migration=False, continuation=None) -> None:
+        self.n = integer(n, "轨迹轴数", lo=6, hi=6)
+        self.path, self.teach, self.mode = path, teach, mode
+        self._header = {"v": 2, "kind": "traj", "teach": teach, "mode": mode, "n": self.n,
+                        "position_source": position_source, "gripper_source": gripper_source}
         if edit_history is not None:
-            header["edit_history"] = edit_history
-        self._fh.write(json.dumps(header, ensure_ascii=False) + "\n")
-        if prefix:
-            for row in prefix:
-                self._fh.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
-            self.count = len(prefix)
-            self.t0 = time.monotonic() - float(prefix[-1]["t"]) - PLAYBACK_DT
-            self._perf0 = time.perf_counter() - float(prefix[-1]["t"]) - PLAYBACK_DT
-            self._last_t = float(prefix[-1]["t"])
-        self._fh.flush()
+            self._header["edit_history"] = edit_history
+        if model_sha256:
+            self._header["model_sha256"] = model_sha256
+        if source_sha256:
+            self._header["source_sha256"] = source_sha256
+        if continuation:
+            self._header["continuation"] = dict(continuation)
+        if migration:
+            if not source_sha256 or channel != "none":
+                raise ValueError("迁移副本需要原文件哈希和仅关节声明")
+            self._header["migration"] = "operator_confirmed_joints_only"
+        if channel not in (None, "none", "required"):
+            raise ValueError("无效的夹爪通道声明")
+        if prefix is not None:
+            prefix = validate_frames(prefix)
+            intent = classify(prefix)
+            if channel is None:
+                intent.require_resolved()
+                channel = "required" if intent.low is not None else "none"
+            classify(prefix, {**self._header, "gripper_channel": channel})
+        self._channel = channel
+        self._lock = threading.Lock()
+        self._closed = self._failed = self._headed = False
+        self._last_t = -1.0
+        self.count = self._size = 0
+        self._digest = hashlib.sha256()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            raise FileExistsError(f"轨迹已存在 {path.name}")
+        self._temp = path.with_suffix(".jsonl.partial")
+        self._fh = self._temp.open("xb")
+        try:
+            if channel:
+                self._start_header(channel)
+            if prefix:
+                for row in prefix:
+                    self._write_json(row)
+                self.count = len(prefix)
+                self._last_t = prefix[-1]["t"]
+            self._fh.flush()
+            self.reset_clock()
+        except BaseException:
+            self.abort()
+            raise
 
-    def log(
-        self,
-        pos: list[float],
-        vel: list[float],
-        gripper_pos: float | None = None,
-        gripper_vel: float | None = None,
-    ) -> None:
-        rec = {
-            "t": time.perf_counter() - self._perf0,
-            "pos": [float(x) for x in pos],
-            "vel": [float(x) for x in vel],
-            "gpos": None if gripper_pos is None else float(gripper_pos),
-            "gvel": 0.0 if gripper_vel is None else float(gripper_vel),
-        }
+    def reset_clock(self):
+        # 设备准备和写入续录前缀不占用新的录制时间。
+        start = self._last_t + PLAYBACK_DT if self.count else 0.0
+        self.t0 = control_now() - start
+        self._perf0 = time.perf_counter() - start
+
+    def _write_json(self, row):
+        line = (json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n").encode()
+        self._size += len(line)
+        if len(line) > MAX_LINE or self._size > MAX_BYTES:
+            raise ValueError("录制超出字节预算")
+        if self._fh.write(line) != len(line):
+            raise OSError("录制写入不完整")
+        self._digest.update(line)
+
+    @property
+    def file_sha256(self):
+        return self._digest.hexdigest()
+
+    def _start_header(self, channel):
+        self._channel = channel
+        self._header["gripper_channel"] = channel
+        if channel == "none":
+            self._header["gripper_source"] = "none"
+        validate_header(self._header)
+        self._write_json(self._header)
+        self._headed = True
+
+    def log(self, pos, vel, gripper_pos=None, gripper_vel=None, *, elapsed=None) -> None:
         with self._lock:
-            if self._closed:
-                return
-            rec["t"] = max(rec["t"], self._last_t + 1e-5)
-            self._last_t = rec["t"]
-            line = json.dumps(rec, ensure_ascii=False) + "\n"
-            self._fh.write(line)
-            self.count += 1
-            if self.count % 10 == 0:
-                self._fh.flush()
+            if self._closed or self._failed:
+                raise ValueError("录制已关闭或采样失败")
+            try:
+                if self.count >= MAX_FRAMES:
+                    raise ValueError("录制超过帧数上限")
+                channel = "none" if gripper_pos is None else "required"
+                if not self._headed:
+                    self._start_header(channel)
+                if self._channel != channel:
+                    raise ValueError("录制中夹爪通道缺失或发生变化")
+                stamp = time.perf_counter() - self._perf0 if elapsed is None else elapsed
+                record = {"t": stamp, "pos": pos, "vel": vel}
+                if gripper_pos is not None:
+                    record["gpos"] = gripper_pos
+                if gripper_vel is not None:
+                    record["gvel"] = gripper_vel
+                row = checked_row(record)
+                if row["t"] <= self._last_t:
+                    raise ValueError("录制时钟未递增")
+                self._write_json(row)
+                self._last_t = row["t"]
+                self.count += 1
+                if self.count % 10 == 0:
+                    self._fh.flush()
+            except BaseException:
+                self._failed = True
+                raise
 
-    def close(self) -> None:
+    def abort(self):
+        with self._lock:
+            if not self._closed:
+                self._closed = self._failed = True
+                try:
+                    self._fh.close()
+                finally:
+                    self._temp.unlink(missing_ok=True)
+
+    def close(self):
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             try:
-                self._fh.flush()
-                self._fh.close()
-            except Exception:
-                pass
+                with self._fh:
+                    if self._failed:
+                        raise ValueError("录制中断，未发布不完整轨迹")
+                    if not self._headed:
+                        self._start_header("none")
+                    self._fh.flush()
+                # Windows rename 不会覆盖旧文件。POSIX 使用硬链接做无覆盖提交。
+                if os.name == "nt":
+                    self._temp.rename(self.path)
+                else:
+                    os.link(self._temp, self.path)
+            finally:
+                self._temp.unlink(missing_ok=True)
 
 
 def load_traj(path: str | Path) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    header: dict[str, Any] | None = None
-    frames: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            if not isinstance(obj, dict):
-                continue
-            if is_header(obj):
-                if obj.get("kind") == "traj":
-                    header = obj
-                continue
-            frames.append(obj)
-    return header, frames
+    data = read_trajectory(path, normalize=False)
+    return data.header, data.frames
 
 
-def _moving_average(rows: list[list[float]], window: int) -> list[list[float]]:
-    if window <= 1 or not rows:
-        return rows
-    if window % 2 == 0:
-        window += 1
-    pad = window // 2
-    n = len(rows)
-    cols = len(rows[0])
-    out: list[list[float]] = []
-    inv = 1.0 / float(window)
-    for i in range(n):
-        acc = [0.0] * cols
-        for k in range(-pad, pad + 1):
-            src = rows[min(n - 1, max(0, i + k))]
-            for c in range(cols):
-                acc[c] += float(src[c]) if c < len(src) else 0.0
-        out.append([x * inv for x in acc])
+def _moving_average(rows, window):
+    import numpy as np
+    return moving_average(np.asarray([six(row) for row in rows]), window).tolist()
+
+
+def _gradient(y, t):
+    if len(y) != len(t) or len(t) < 2:
+        raise ValueError("轨迹求导需要至少两个不同时间的值")
+    out = []
+    for i in range(len(y)):
+        a, b = max(i-1, 0), min(i+1, len(y)-1)
+        if i and t[i] <= t[i-1]:
+            raise ValueError("轨迹求导时间戳必须递增")
+        out.append(number((y[b]-y[a])/(t[b]-t[a]), "轨迹导数"))
     return out
 
 
-def _moving_average_1d(values: list[float], window: int) -> list[float]:
-    if not values:
-        return values
-    smoothed = _moving_average([[float(x)] for x in values], window)
-    return [row[0] for row in smoothed]
+def gripper_motion(frames):
+    return classify(frames).active
 
 
-def _interp_series(t: list[float], y: list[float], tq: list[float]) -> list[float]:
-    n = len(t)
-    if n == 0:
-        return [0.0] * len(tq)
-    if n == 1:
-        return [float(y[0])] * len(tq)
-    out: list[float] = []
-    j = 0
-    last = n - 1
-    for tq_i in tq:
-        if tq_i <= t[0]:
-            out.append(float(y[0]))
-            continue
-        if tq_i >= t[-1]:
-            out.append(float(y[-1]))
-            continue
-        while j < last - 1 and t[j + 1] < tq_i:
-            j += 1
-        t0 = t[j]
-        t1 = t[j + 1]
-        span = t1 - t0
-        u = 0.0 if span <= 1e-12 else (tq_i - t0) / span
-        out.append(float(y[j]) + (float(y[j + 1]) - float(y[j])) * u)
-    return out
-
-
-def _gradient(y: list[float], t: list[float]) -> list[float]:
-    n = len(y)
-    if n == 0:
-        return []
-    if n == 1:
-        return [0.0]
-    out = [0.0] * n
-    dt0 = t[1] - t[0]
-    out[0] = (y[1] - y[0]) / dt0 if abs(dt0) > 1e-12 else 0.0
-    dtn = t[-1] - t[-2]
-    out[-1] = (y[-1] - y[-2]) / dtn if abs(dtn) > 1e-12 else 0.0
-    for i in range(1, n - 1):
-        dt = t[i + 1] - t[i - 1]
-        out[i] = (y[i + 1] - y[i - 1]) / dt if abs(dt) > 1e-12 else 0.0
-    return out
-
-
-def gripper_motion(frames: list[dict[str, Any]]) -> bool:
-    """True only when this trajectory's own gripper samples actually move.
-
-    Missing samples, or a peak-to-peak span of at most ``GRIPPER_MOTION_TOL_DEG``,
-    are not a gripper action. Playback must leave the gripper where it already is.
-    """
-    values: list[float] = []
-    for frame in frames:
-        if not isinstance(frame, dict):
-            continue
-        raw = frame.get("gpos")
-        if raw is None or isinstance(raw, bool):
-            continue
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(value):
-            values.append(value)
-    if not values:
-        return False
-    return max(values) - min(values) > math.radians(GRIPPER_MOTION_TOL_DEG)
-
-
-def prepare_playback(
-    samples: list[dict[str, Any]],
-    playback_dt: float = PLAYBACK_DT,
-    smooth_window: int = SMOOTH_WINDOW,
-) -> list[dict[str, Any]]:
-    """Resample to ``playback_dt``, smooth pos, recompute vel from gradient."""
-    frames = [s for s in samples if isinstance(s, dict) and "pos" in s and "t" in s]
-    if playback_dt <= 0:
-        raise ValueError("playback_dt 必须大于 0")
-    if len(frames) < 2:
-        return list(frames)
-
-    kept: list[dict[str, Any]] = []
-    last_t = None
-    for sample in frames:
-        ts = float(sample["t"])
-        if last_t is not None and ts - last_t <= 1e-6:
-            continue
-        kept.append(sample)
-        last_t = ts
-    if len(kept) < 2:
-        return kept
-
-    t0 = float(kept[0]["t"])
-    t = [float(s["t"]) - t0 for s in kept]
-    n_j = max(len(s.get("pos") or []) for s in kept)
-    cols = [
-        [float((s.get("pos") or [0.0] * n_j)[i]) if i < len(s.get("pos") or []) else 0.0 for s in kept]
-        for i in range(n_j)
-    ]
-    end = t[-1]
-    new_t: list[float] = []
-    ts = 0.0
-    while ts < end + playback_dt * 0.5:
-        new_t.append(ts)
-        ts += playback_dt
-    if not new_t:
-        new_t = [0.0]
-    col_series = [_interp_series(t, col, new_t) for col in cols]
-    rows = [list(row) for row in zip(*col_series)]
-    rows = _moving_average(rows, smooth_window)
-    col_series = [list(col) for col in zip(*rows)] if rows else col_series
-    vel_series = [_gradient(col, new_t) for col in col_series]
-
-    has_g = any(s.get("gpos") is not None for s in kept)
-    new_g: list[float] | None = None
-    new_gvel: list[float] | None = None
-    if has_g:
-        g = [float(s["gpos"]) if s.get("gpos") is not None else 0.0 for s in kept]
-        new_g = _moving_average_1d(_interp_series(t, g, new_t), smooth_window)
-        new_gvel = _gradient(new_g, new_t)
-
-    out: list[dict[str, Any]] = []
-    for i, tsi in enumerate(new_t):
-        item: dict[str, Any] = {
-            "t": float(tsi),
-            "pos": [float(col_series[j][i]) for j in range(n_j)],
-            "vel": [float(vel_series[j][i]) for j in range(n_j)],
-        }
-        if new_g is not None and new_gvel is not None:
-            item["gpos"] = float(new_g[i] if i < len(new_g) else new_g[-1])
-            item["gvel"] = float(new_gvel[i] if i < len(new_gvel) else 0.0)
-        out.append(item)
-    return out
-
-
-def sample_at(frames: list[dict[str, Any]], t: float) -> dict[str, Any]:
+def sample_at(frames: list[dict], t: float) -> dict:
+    """已校验轨迹的裁剪边界。只对完整的通道插值。"""
+    from bisect import bisect_right
     if not frames:
-        return {"t": 0.0, "pos": [0.0] * 6, "vel": [0.0] * 6}
-    if t <= float(frames[0]["t"]):
-        return frames[0]
-    if t >= float(frames[-1]["t"]):
-        return frames[-1]
-    lo = 0
-    hi = len(frames) - 1
-    while lo + 1 < hi:
-        mid = (lo + hi) // 2
-        if float(frames[mid]["t"]) <= t:
-            lo = mid
-        else:
-            hi = mid
-    a = frames[lo]
-    b = frames[hi]
-    span = float(b["t"]) - float(a["t"])
-    u = 0.0 if span <= 1e-12 else (t - float(a["t"])) / span
-    pos_a = list(a.get("pos") or [])
-    pos_b = list(b.get("pos") or [])
-    n = max(len(pos_a), len(pos_b))
-    pos = []
-    vel = []
-    vel_a = list(a.get("vel") or [])
-    vel_b = list(b.get("vel") or [])
-    for i in range(n):
-        pa = float(pos_a[i]) if i < len(pos_a) else 0.0
-        pb = float(pos_b[i]) if i < len(pos_b) else 0.0
-        pos.append(pa + (pb - pa) * u)
-        va = float(vel_a[i]) if i < len(vel_a) else 0.0
-        vb = float(vel_b[i]) if i < len(vel_b) else 0.0
-        vel.append(va + (vb - va) * u)
-    item: dict[str, Any] = {"t": float(t), "pos": pos, "vel": vel}
-    ga = a.get("gpos")
-    gb = b.get("gpos")
-    if ga is not None or gb is not None:
-        ga_f = float(ga or 0.0)
-        gb_f = float(gb if gb is not None else ga_f)
-        item["gpos"] = ga_f + (gb_f - ga_f) * u
-        item["gvel"] = 0.0
-    return item
+        raise ValueError("空轨迹不能采样")
+    t = number(t, "采样时间")
+    if t <= frames[0]["t"]:
+        return checked_row(frames[0])
+    if t >= frames[-1]["t"]:
+        return checked_row(frames[-1])
+    hi = bisect_right(frames, t, key=lambda row: row["t"])
+    a, b = checked_row(frames[hi-1]), checked_row(frames[hi])
+    if b["t"] <= a["t"]:
+        raise ValueError("采样时间间隔无效")
+    u = (t-a["t"]) / (b["t"]-a["t"])
+    row = {"t": t, "pos": [x+(y-x)*u for x, y in zip(a["pos"], b["pos"])]}
+    if "vel" in a and "vel" in b:
+        row["vel"] = [x+(y-x)*u for x, y in zip(a["vel"], b["vel"])]
+    ga, gb = a.get("gpos"), b.get("gpos")
+    if (ga is None) != (gb is None):
+        raise ValueError("夹爪采样部分缺失")
+    if ga is not None:
+        row["gpos"] = ga+(gb-ga)*u
+    return checked_row(row)
+
+
+@lru_cache(maxsize=512)
+def _catalog_entry(path: Path, version):
+    # 仅缓存目录展示。编辑、执行、删除和重命名都独立读取并校验内容。
+    data = read_trajectory(path, normalize=False, packed=True)
+    if _version(path.stat()) != version:
+        raise ValueError("轨迹文件读取期间已变化，请刷新")
+    frames = data.frames
+    row = dict(frames=len(frames), teach=str((data.header or {}).get("teach") or ""),
+               s=round(frames.values[-8]-frames.values[0], 2) if frames else 0.0,
+               channel=data.channel.kind, sha256=data.sha256, duplicates=data.duplicates)
+    if len(frames) < 2:
+        row["error"] = "轨迹帧数不足"
+    return row
 
 
 def list_recordings(directory: str | Path | None = None) -> list[dict[str, Any]]:
     root = Path(directory) if directory is not None else recordings_dir()
     if not root.is_dir():
         return []
-    out: list[dict[str, Any]] = []
-    for path in sorted(root.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True):
-        try:
-            header, n, dur = _peek_traj(path)
-        except Exception:
+    out = []
+    for path in root.glob("*.jsonl"):
+        if path.is_symlink() or not path.is_file():
             continue
-        teach = ""
-        if header:
-            teach = str(header.get("teach") or "")
-        out.append(
-            {
-                "name": path.name,
-                "frames": n,
-                "s": round(dur, 2),
-                "teach": teach,
-                "mtime": path.stat().st_mtime,
-            }
-        )
-    return out
-
-
-def _peek_traj(path: Path) -> tuple[dict[str, Any] | None, int, float]:
-    header: dict[str, Any] | None = None
-    n = 0
-    last_t = 0.0
-    with path.open("r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            if is_header(obj):
-                if obj.get("kind") == "traj":
-                    header = obj
-                continue
-            n += 1
-            try:
-                last_t = float(obj.get("t") or last_t)
-            except (TypeError, ValueError):
-                pass
-    return header, n, last_t
+        row = {"name": path.name, "mtime": 0, "frames": 0, "s": 0.0, "teach": ""}
+        try:
+            stat = path.stat()
+            row["mtime"] = stat.st_mtime
+            row.update(_catalog_entry(path.resolve(), _version(stat)))
+        except (OSError, ValueError) as exc:
+            row["error"] = str(exc)
+        out.append(row)
+    return sorted(out, key=lambda row: row["mtime"], reverse=True)

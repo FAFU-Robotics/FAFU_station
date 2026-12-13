@@ -296,6 +296,48 @@ def apply_bundled_runtime() -> bool:
     return True
 
 
+def bundle_child_options() -> dict:
+    """仅让站控子进程继承本轮便携包的通知管道，不继承设备或其它文件。"""
+    import stat
+
+    token = os.environ.get("_STATION_BUNDLE_PIPE")
+    if not token or not sys.platform.startswith("linux") or not is_portable():
+        return {}
+    try:
+        number, inode = token.split("/")
+        fd = int(number)
+        info = os.fstat(fd)
+        if fd >= 3 and info.st_ino == int(inode) and stat.S_ISFIFO(info.st_mode):
+            return {"pass_fds": (fd,)}
+    except (ValueError, OSError, OverflowError):
+        pass
+    raise RuntimeError("便携包进程通知管道无效，已取消启动")
+
+
+def supervise_desktop(script: Path, args: list[str]) -> int:
+    """保留 AppImage 挂载。最后一个使用本包的窗口、网页或运动进程退出后，管道返回 EOF。"""
+    import subprocess
+
+    reader, writer = os.pipe()
+    try:
+        try:
+            env = os.environ.copy()
+            env["_STATION_BUNDLE_PIPE"] = f"{writer}/{os.fstat(writer).st_ino}"
+            window = subprocess.Popen(
+                [sys.executable, "-B", "-X", "utf8", "-u", str(script), *args],
+                env=env, pass_fds=(writer,),
+            )
+        finally:
+            os.close(writer)
+        # 只回收本次创建的窗口。关闭窗口不向站控进程发送任何停止或终止信号。
+        code = window.wait()
+        while os.read(reader, 1):
+            pass
+        return code
+    finally:
+        os.close(reader)
+
+
 def child_env(pythonpath_root: Path) -> dict[str, str]:
     """Environment for a station subprocess. Portable mode does not inherit a foreign PYTHONPATH."""
     env = os.environ.copy()

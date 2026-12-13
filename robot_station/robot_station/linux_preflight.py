@@ -1,4 +1,4 @@
-"""Linux launch checks: GTK WebKit, serial ports, udev, ModemManager.
+"""Linux launch checks: portable Qt / source GTK WebKit, serial ports, udev, ModemManager.
 
 Windows keeps preflight in ``packaging/windows/PortableLauncher.cs``.
 This module is the AppImage / ``启动真机.sh`` equivalent. It never opens
@@ -7,7 +7,9 @@ the arm serial port and never starts a camera pipeline.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -63,18 +65,22 @@ def serial_candidates() -> list[Path]:
     found: list[Path] = []
     seen: set[str] = set()
     root = Path("/dev")
-    names = ["fafu_debug_board"]
+    names: list[str] = []
     if root.is_dir():
         names.extend(sorted(p.name for p in root.glob("ttyUSB*")))
         names.extend(sorted(p.name for p in root.glob("ttyACM*")))
+    names.append("fafu_debug_board")
     for name in names:
         path = root / name
         try:
-            if not (path.exists() or path.is_symlink()):
+            if not path.exists():
                 continue
         except OSError:
             continue
-        key = str(path)
+        try:
+            key = str(path.resolve(strict=True))
+        except (OSError, RuntimeError):
+            continue
         if key in seen:
             continue
         seen.add(key)
@@ -84,7 +90,7 @@ def serial_candidates() -> list[Path]:
 
 def _port_writable(path: Path) -> bool:
     try:
-        return os.access(path, os.W_OK)
+        return os.access(path, os.R_OK | os.W_OK)
     except OSError:
         return False
 
@@ -121,7 +127,32 @@ def udev_rules_path() -> Path | None:
 
 
 def udev_installed() -> bool:
+    """只报告是否存在配置，不推断板卡身份或串口权限。"""
     return UDEV_DEST.is_file()
+
+
+def _legacy_rules() -> bool:
+    try:
+        active = (line.split("#", 1)[0] for line in UDEV_DEST.read_text(encoding="utf-8").splitlines())
+        return any(re.search(r'MODE\s*[:+]?=\s*"0?666"', line) or
+                   ("fafu_debug_board" in line and "serial}" not in line) for line in active)
+    except (OSError, UnicodeError):
+        return True
+
+
+def _udev_helper():
+    # 与 SDK 命令行共用同一个生成器，预检不加载串口驱动或真实控制器。
+    from .sdk_loader import resolve_sdk_root
+    base = resolve_sdk_root() / "fafu_robot_python"
+    path = base / "fafu_udev.py"
+    if not path.is_file() or path.is_symlink() or path.resolve().parent != base.resolve():
+        raise FileNotFoundError("未找到配套的 fafu_udev.py，请核对 SDK 版本")
+    spec = importlib.util.spec_from_file_location("_station_udev", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("无法加载调试板规则生成器")
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    return helper
 
 
 def modemmanager_active() -> bool:
@@ -144,8 +175,14 @@ def modemmanager_active() -> bool:
 def probe_webview() -> tuple[bool, str]:
     try:
         import webview  # noqa: F401
+        from .portable import is_portable
+
+        if is_portable():
+            from .linux_window import check_engine
+
+            return True, check_engine()
     except Exception as exc:
-        return False, f"无法加载 pywebview：{exc}"
+        return False, f"无法加载独立窗口：{exc}"
     display = (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or "").strip()
     try:
         import gi  # type: ignore
@@ -198,12 +235,13 @@ def inspect() -> LinuxPreflight:
     result.webview_ok, result.webview_detail = probe_webview()
     display = (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY") or "").strip()
     if not result.webview_ok:
-        result.blockers.append(
-            "未找到独立窗口组件（pywebview + WebKitGTK）。"
-            "请安装 WebKitGTK / PyGObject，或使用官方 AppImage。"
-            + " " + FUSE_HINT
-        )
-        result.fixes.append("sudo apt install gir1.2-webkit2-4.0 gir1.2-gtk-3.0 python3-gi")
+        from .portable import is_portable
+
+        result.blockers.append(f"独立窗口检查失败 {result.webview_detail}。{FUSE_HINT}")
+        if is_portable():
+            result.fixes.append("请重新核验 AppImage 内的 Qt WebEngine 和系统桌面库。")
+        else:
+            result.fixes.append("请安装与系统匹配的 WebKitGTK / PyGObject 或使用完整 AppImage。")
         result.fixes.append(FUSE_HINT)
     elif not display:
         result.warnings.append(
@@ -221,25 +259,21 @@ def inspect() -> LinuxPreflight:
     if not ports:
         result.warnings.append(
             "未检测到串口（/dev/ttyUSB*、/dev/ttyACM*、/dev/fafu_debug_board）。"
-            "若已插机械臂 USB，请确认调试板驱动（CH340 / CP210x / FTDI）并安装 udev 规则。"
             "软件仍会打开，可先用仿真臂。"
         )
-        result.fixes.append("python3 -m robot_station.linux_preflight --install-udev")
+        result.fixes.append("核对 USB 驱动与设备路径，udev 规则不能代替驱动。")
     elif not result.serial_writable:
-        result.warnings.append(
-            "检测到串口但当前用户无法写入。请安装 udev 规则，或把用户加入 dialout 组后重新登录。"
-        )
-        result.fixes.append("python3 -m robot_station.linux_preflight --install-udev")
-        result.fixes.append("sudo usermod -aG dialout $USER  # 然后重新登录")
+        result.warnings.append("当前用户没有串口读写权限，请管理员核对设备、用户组和访问权限。")
+        result.fixes.append("确认有权加入 dialout 组后由管理员分配，重新登录生效。仍可选择仿真臂。")
     if result.modemmanager:
         result.warnings.append(
-            "ModemManager 正在运行，可能占用 USB 串口。若连不上调试板，可执行："
-            "sudo systemctl stop ModemManager"
+            "ModemManager 正在运行。如果无法连接，请由维护人员核对调试板串口占用。"
         )
-        result.fixes.append("sudo systemctl stop ModemManager")
-    if not result.udev_installed and ports:
-        result.warnings.append("尚未安装 FAFU 调试板 udev 规则（/dev/fafu_debug_board）。")
-        result.fixes.append("python3 -m robot_station.linux_preflight --install-udev")
+        result.fixes.append("核对串口占用，避免中断其他使用 ModemManager 的设备。")
+    if result.udev_installed and _legacy_rules():
+        result.warnings.append("检测到旧版宽泛的调试板规则或无法读取规则，请管理员核对，避免串口别名冲突。")
+    elif not result.udev_installed and ports and not result.serial_writable:
+        result.fixes.append("可选的 udev 别名只适用于已核对唯一序列号的调试板，仍需 dialout 组权限。")
     should_probe = _truthy_env("STATION_PORTABLE") or bool((os.environ.get("FAFU_ARM_SDK") or "").strip())
     if should_probe:
         result.motor_ok, result.motor_detail = probe_fafu_motor()
@@ -290,39 +324,21 @@ def _dialog_question(text: str) -> bool:
     return code == 0
 
 
-def install_udev_rules(rules: Path | None = None) -> str | None:
-    """Copy bundled rules into /etc/udev/rules.d via pkexec. Returns error text or None."""
-    src = rules or udev_rules_path()
-    if src is None or not src.is_file():
-        return "找不到 udev 规则文件"
-    pkexec = shutil.which("pkexec")
-    if not pkexec:
-        return "未找到 pkexec，请手动：sudo cp 规则到 /etc/udev/rules.d/"
-    dest = str(UDEV_DEST)
-    cmd = (
-        f"cp {shlex_quote(str(src))} {shlex_quote(dest)} && "
-        "udevadm control --reload-rules && udevadm trigger"
-    )
+def install_udev_rules(port: str) -> str | None:
+    """由用户核对端口、序列号和权限，再请求安装设备专用规则。"""
     try:
-        proc = subprocess.run(
-            [pkexec, "sh", "-c", cmd],
-            timeout=120,
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        helper = _udev_helper()
+        preview = helper.device_rule(port)
+        if not _dialog_question(
+            f"请核对调试板 {port} 与序列号。\n{preview}\n"
+            "安装可选别名 /dev/fafu_debug_board 需要管理员授权。"
+            "仅设备所有者和 dialout 组可读写。此操作不会加入用户组。\n是否安装？"
+        ):
+            return "已取消安装"
+        helper.install(port, preview, graphical=True)
+    except (ImportError, AttributeError, OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         return str(exc)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
-        return err
     return None
-
-
-def shlex_quote(value: str) -> str:
-    import shlex
-
-    return shlex.quote(value)
 
 
 def run_interactive() -> int:
@@ -332,22 +348,19 @@ def run_interactive() -> int:
         _dialog_error("\n\n".join(result.blockers) + f"\n\n{result.webview_detail}")
         return 1
     if not result.serial_ports:
-        _dialog_info(result.warnings[0] if result.warnings else "未检测到串口，将进入仿真。")
+        _dialog_info("未检测到串口，可在连接页选择本机仿真。")
     elif not result.serial_writable:
-        if _dialog_question(
-            "当前用户无法访问 USB 串口。\n"
-            "可以现在安装调试板 udev 规则（需要管理员密码），"
-            "安装后一般不必加入 dialout 组。\n\n仍要安装吗？"
-        ):
-            err = install_udev_rules()
-            if err:
-                _dialog_error(f"安装 udev 失败：{err}\n仍可先用仿真臂。")
+        ports = [p for p in result.serial_ports if re.fullmatch(r"/dev/tty(?:ACM|USB)[0-9]+", p)]
+        if len(ports) == 1 and not result.udev_installed:
+            err = install_udev_rules(ports[0])
+            if err is None:
+                _dialog_info("规则已写入。请管理员核对用户组，在设备停用后重新插拔并核对别名和读写权限。")
+            elif err != "已取消安装":
+                _dialog_info(f"{err}\n请管理员核对串口权限，仍可使用仿真臂。")
+        else:
+            _dialog_info("请管理员核对具体设备、dialout 组和串口权限。仍可使用仿真臂。")
     if result.modemmanager:
-        _dialog_info(
-            "检测到 ModemManager。它有时会占用调试板串口。\n"
-            "若稍后无法 Connect，请执行：\n"
-            "sudo systemctl stop ModemManager"
-        )
+        _dialog_info("检测到 ModemManager。若无法连接，请由维护人员核对调试板串口占用。")
     return 0
 
 
@@ -356,13 +369,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--inspect", action="store_true", help="打印 JSON，不弹窗")
     parser.add_argument("--interactive", action="store_true", help="zenity 预检（AppRun 用）")
     parser.add_argument("--install-udev", action="store_true", help="请求 pkexec 安装 udev 规则")
+    parser.add_argument("--device", help="已核对的调试板端口，例如 /dev/ttyACM0")
     args = parser.parse_args(argv)
     if args.install_udev:
-        err = install_udev_rules()
+        if not args.device:
+            print("请用 --device 指定并核对唯一设备", file=sys.stderr)
+            return 1
+        err = install_udev_rules(args.device)
         if err:
             print(err, file=sys.stderr)
             return 1
-        print("udev 已安装", UDEV_DEST)
+        print("规则已写入，请管理员核对加载状态和账号权限", UDEV_DEST)
         return 0
     if args.inspect or not args.interactive:
         result = inspect()

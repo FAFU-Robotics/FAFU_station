@@ -49,12 +49,12 @@
     $("armConnectionKind").textContent=(serial?"串口机械臂":"本机仿真")+suffix;
     $("armServerUrl").textContent=serial?(target.port || (online?a.serial_port:"") || "未选择串口")+suffix:
       "本机仿真，无需串口"+suffix;
-    const motors=a.motors || [],count=motors.filter(m=>m.online).length;
+    const state=ui.deviceState(),motors=a.motors || [],count=motors.filter(m=>window.StationControl.available(m,state.hudAge)).length;
     $("armLinkTxt").textContent=!fresh?"状态未更新":online?
       (motors.length && count<motors.length?"已连接 · "+count+"/"+motors.length+" 轴在线":"已连接"):
       ({connecting:"正在连接…",disconnecting:"正在断开…",error:"连接失败"}[c.status] || "未连接");
-    $("armEnabled").textContent=online?(a.enabled?(c.enable_required?"已使能 · 等待确认":"已使能"):"未使能"):"—";
-    $("armGripTxt").textContent=online && a.has_gripper && a.gripper_open!=null?(a.gripper_open?"打开":"闭合"):"—";
+    $("armEnabled").textContent=online?state.powerText+(a.enabled && c.enable_required?" · 等待确认":""):"—";
+    $("armGripTxt").textContent=online?window.StationControl.gripText(a,state.gripAngleFresh,state.gripFresh):"—";
     $("armRobotName").textContent=online?(serial?"FAFU":"FAFU（仿真）"):"—";
     $("armAxisCount").textContent=online && a.n?(a.has_gripper?(a.n+1)+"（"+a.n+" + 夹爪）":String(a.n)):"—";
     $("armCtrlMode").textContent=online?(a.ctrl_mode || "—"):"—";
@@ -65,24 +65,26 @@
     const c=snap?.connection || {},a=snap?.arm || {};
     const {fresh,online}=ui.deviceState();
     const supported=!!snap?.capabilities?.connection_profiles;
-    const working=!!pending || ["connecting","disconnecting"].includes(c.status);
+    const checkingModel=ui.modelSelectionPending();
+    const working=!!pending || checkingModel || ["connecting","disconnecting"].includes(c.status);
     const serial=kind.value==="serial";
-    const permission=diagnostics?.permissions?.serial;
-    const task=["running","paused"].includes(snap?.program?.status) || a.recording || a.replay_active;
+    const permission=fresh && typeof snap?.permissions?.serial==="boolean"?snap.permissions.serial:null;
+    const state=ui.deviceState();
+    const task=state.busy || a.recording || a.rec_closing || a.replay_active;
     kind.disabled=port.disabled=custom.disabled=c.status==="connected" || working;
     $("serialConnectionFields").hidden=!serial;
     custom.hidden=port.value!=="__manual";
     // A denied serial permission has an explanatory click action, never a hardware request.
-    const blocked=!supported?"请重启站控加载新版连接功能":!fresh?"等待最新设备状态":working?"等待连接操作完成":c.status==="connected"?"请先断开当前设备":
+    const blocked=state.role==="observer"?"其他窗口持有控制权":state.locked?"请先核查急停状态":!supported?"请重启站控加载新版连接功能":!fresh?"等待最新设备状态":checkingModel?"等待模型回读完成":working?"等待连接操作完成":c.status==="connected"?"请先断开当前设备":
       serial && !selectedPort()?"请选择或手动输入串口":serial && permission==null?"正在读取串口访问权限":"";
     connect.disabled=!!blocked;
-    disconnect.disabled=!supported || !fresh || working || c.status!=="connected" || !!task;
+    disconnect.disabled=!state.control || state.locked || !supported || !fresh || working || c.status!=="connected" || !!task;
     connect.textContent=pending?.action==="connect" || c.status==="connecting"?"正在连接…":serial?"连接串口":"连接仿真";
     connect.title=blocked || (serial && permission===false?"此进程未开放串口访问，点击查看连接方式":"连接所选设备，之后再单独使能");
     disconnect.textContent=pending?.action==="disconnect" || c.status==="disconnecting"?"正在断开…":"断开";
     const labels={connected:"已连接",disconnected:"未连接",connecting:"正在连接…",disconnecting:"正在断开…",error:"连接失败"};
     const endpoint=c.kind==="simulation"?"本机仿真":c.port?"串口 · "+c.port:"串口机械臂";
-    const partial=online && (a.motors || []).some(m=>!m.online);
+    const partial=online && (a.motors || []).some(m=>!window.StationControl.available(m,state.hudAge));
     $("armModeBadge").textContent=!fresh?"等待设备状态":online?"已连接 · "+endpoint+(partial?" · 部分轴离线":""):
       working?(pending?.action==="disconnect" || c.status==="disconnecting"?"正在断开…":"正在连接…"):(labels[c.status==="connected"?"disconnected":c.status]||"未连接");
     $("armDot").className="status-dot "+(!fresh?"":online?(partial?"warn":"connected"):working?"warn":"off");
@@ -100,7 +102,7 @@
   function perform(action) {
     paint();
     if ((action==="connect"?connect:disconnect).disabled) return;
-    if (action==="connect" && kind.value==="serial" && diagnostics?.permissions?.serial!==true) {
+    if (action==="connect" && kind.value==="serial" && snap?.permissions?.serial!==true) {
       feedback(selectedPort()+" 尚未连接。"+serialPermissionHint,false,{force:true});
       return;
     }
@@ -141,6 +143,8 @@
     }
     finish();paint();
   });
+  window.addEventListener("station:feedback-age",paint);
+  window.addEventListener("station:model-check",paint);
   setInterval(paint,500);
   window.StationConnection={perform};
   paint();

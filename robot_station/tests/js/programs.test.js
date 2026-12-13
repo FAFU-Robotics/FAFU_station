@@ -1,18 +1,16 @@
 "use strict";
 // Real DOM and WebGL; all commands terminate in the fixture, never hardware.
-const assert=require("node:assert/strict"),fs=require("node:fs"),http=require("node:http"),os=require("node:os"),path=require("node:path");
-const {spawn,execFileSync}=require("node:child_process");
+const assert=require("node:assert/strict"),fs=require("node:fs"),http=require("node:http"),path=require("node:path");
+const withBrowser = require("./browser_session.js");
 const root=path.resolve(__dirname,"../../robot_station/web/static");
-const browser=[process.env.CHROME_BIN,"C:/Program Files/Google/Chrome/Application/chrome.exe","C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe","/usr/bin/chromium","/usr/bin/google-chrome"].find(p=>p&&fs.existsSync(p));
-if(!browser){console.log("SKIP: Chrome/Chromium not installed");process.exit(0);}
 const fixture=`
 const copy=x=>JSON.parse(JSON.stringify(x));
-window.testStation={programs:{"取放示例":{name:"取放示例",nodes:[{id:"loop1",type:"loop",count:2,children:[{id:"move1",type:"movej",point:"取料点",speed:20}]},{id:"wait1",type:"wait",seconds:1}]},"返回":{name:"返回",nodes:[{id:"return1",type:"movej",point:"放置点",speed:20}]}},sent:[],errors:[],notices:[],fail:false,snap:{seq:1,program:{status:"idle"},arm:{q_deg:[90,40,40,0,0,0],feedback_deg:[90,40,40,0,0,0],gripper_deg:50,gripper_limits:[0,105]}}};
+window.testStation={programs:{"取放示例":{name:"取放示例",nodes:[{id:"loop1",type:"loop",count:2,children:[{id:"move1",type:"movej",point:"取料点",speed:20}]},{id:"wait1",type:"wait",seconds:1}]},"返回":{name:"返回",nodes:[{id:"return1",type:"movej",point:"放置点",speed:20}]}},sent:[],errors:[],notices:[],fail:false,snap:{seq:1,program:{status:"idle"},arm:{q_deg:[90,40,40,0,0,0],feedback_deg:[90,40,40,0,0,0],gripper_deg:50,gripper_effort_limit:275,gripper_limits:[0,105]}}};
 const points=[{name:"取料点",q:[15,40,40,0,0,0]},{name:"放置点",q:[-20,30,50,0,0,0]}];
-const nativeFetch=fetch;window.fetch=(url,...args)=>url==="/api/workspace"?Promise.resolve({ok:true,json:async()=>({waypoints:copy(points),programs:Object.keys(testStation.programs)})}):url==="/api/traj"?Promise.resolve({ok:true,json:async()=>({files:[{name:"示教.jsonl",frames:101,s:1}]})}):nativeFetch(url,...args);
+const nativeFetch=fetch;window.fetch=(url,...args)=>url==="/api/workspace"?Promise.resolve({ok:true,json:async()=>({waypoints:copy(points),points_sha256:"a".repeat(64),programs:Object.keys(testStation.programs)})}):url==="/api/traj"?Promise.resolve({ok:true,json:async()=>({files:[{name:"示教.jsonl",frames:101,s:1,sha256:"b".repeat(64)}]})}):nativeFetch(url,...args);
 window.emit=(q,status="idle")=>{testStation.snap={seq:testStation.snap.seq+1,program:{status},arm:{...testStation.snap.arm,q_deg:q,feedback_deg:q}};dispatchEvent(new CustomEvent("station:snapshot",{detail:copy(testStation.snap)}));};
 window.emitProgram=program=>{testStation.snap={...testStation.snap,seq:testStation.snap.seq+1,program};dispatchEvent(new CustomEvent("station:snapshot",{detail:copy(testStation.snap)}));};
-window.StationUI={page:()=>location.hash.slice(2),snapshot:()=>copy(testStation.snap),notice:text=>testStation.notices.push(text),releaseManual:()=>{},sendImmediate(msg){
+window.StationUI={page:()=>location.hash.slice(2),snapshot:()=>copy(testStation.snap),notice:text=>testStation.notices.push(text),deviceState:()=>({canMove:!testStation.observer,manual:!testStation.observer,control:!testStation.observer,knownAxes:true,positionsFresh:true,gripReady:true,gripAngleFresh:true,fresh:true}),releaseManual:()=>{},sendImmediate(msg){
   testStation.sent.push(copy(msg));let data={},error="";
   if(testStation.fail){testStation.fail=false;error="模拟保存失败";}
   else if(msg.action==="load")data=copy(testStation.programs[msg.name]);
@@ -31,7 +29,7 @@ window.dragStep=(ident,targetSelector)=>{const source=Array.from(document.queryS
 addEventListener("error",ev=>testStation.errors.push(ev.message));addEventListener("unhandledrejection",ev=>testStation.errors.push(String(ev.reason)));
 `;
 const metrics=`const original=THREE.WebGLRenderer;window.stats={contexts:0,renders:0};THREE.WebGLRenderer=function(options){const r=new original(options);stats.contexts++;const draw=r.render.bind(r);r.render=(scene,camera)=>{stats.renders++;stats.scene=scene;return draw(scene,camera);};return r;};window.firstJoint=()=>stats.scene?.children.find(x=>x.isGroup)?.children.find(x=>x.isGroup)?.quaternion.z;`;
-const html=fs.readFileSync(path.join(root,"index.html"),"utf8").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,"").replace("</body>",'<script src="/fixture.js"></script><script src="/static/vendor/three.min.js"></script><script src="/metrics.js"></script><script src="/static/js/arm3d.js"></script><script src="/static/js/numbers.js"></script><script src="/static/js/dialog.js"></script><script src="/static/js/workbench.js"></script></body>');
+const html=fs.readFileSync(path.join(root,"index.html"),"utf8").replace(/<script\b[^>]*>[\s\S]*?<\/script>/g,"").replace("</body>",'<script src="/static/js/control-state.js"></script><script src="/fixture.js"></script><script src="/static/vendor/three.min.js"></script><script src="/metrics.js"></script><script src="/static/js/arm3d.js"></script><script src="/static/js/numbers.js"></script><script src="/static/js/dialog.js"></script><script src="/static/js/workbench.js"></script></body>');
 const server=http.createServer((req,res)=>{
   if(["/","/fixture.js","/metrics.js"].includes(req.url)){res.setHeader("Content-Type",req.url==="/"?"text/html; charset=utf-8":"text/javascript; charset=utf-8");res.end(req.url==="/"?html:req.url==="/fixture.js"?fixture:metrics);return;}
   const file=path.resolve(root,decodeURIComponent(req.url.split("?")[0]).replace(/^\/static\//,""));
@@ -40,19 +38,26 @@ const server=http.createServer((req,res)=>{
 });
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(fn){const end=Date.now()+15000;while(Date.now()<end){const value=await fn();if(value)return value;await delay(25);}throw new Error("Timed out waiting for program UI");}
-async function main(){
-  await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  const profile=fs.mkdtempSync(path.join(os.tmpdir(),"fafu-programs-"));
-  const child=spawn(browser,["--headless=new","--no-first-run","--no-default-browser-check","--disable-background-networking","--disable-extensions","--use-angle=swiftshader","--enable-unsafe-swiftshader","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],{stdio:"ignore",windowsHide:true});
-  let socket,closeBrowser;
-  try{
-    const portFile=path.join(profile,"DevToolsActivePort");
-    const port=await until(()=>{try{const value=fs.readFileSync(portFile,"utf8").split("\n")[0].trim();return /^\d+$/.test(value)&&Number(value)>0?value:false;}catch(e){if(["ENOENT","EACCES","EBUSY","EPERM"].includes(e.code))return false;throw e;}});
-    const pages=await(await fetch("http://127.0.0.1:"+port+"/json/list")).json();socket=new WebSocket(pages.find(p=>p.type==="page").webSocketDebuggerUrl);await new Promise((resolve,reject)=>{socket.onopen=resolve;socket.onerror=reject;});
-    let serial=0;const pending=new Map();socket.onmessage=ev=>{const msg=JSON.parse(ev.data),task=pending.get(msg.id);if(task){pending.delete(msg.id);msg.error?task.reject(new Error(msg.error.message)):task.resolve(msg.result);}};
-    const cdp=(method,params={})=>new Promise((resolve,reject)=>{const id=++serial;pending.set(id,{resolve,reject});socket.send(JSON.stringify({id,method,params}));});closeBrowser=()=>cdp("Browser.close");
-    const evaluate=async expression=>{const r=await cdp("Runtime.evaluate",{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw new Error(r.exceptionDetails.exception?.description||r.exceptionDetails.text);return r.result.value;};
-    const wait=expr=>until(()=>evaluate(expr)),run=async(name,fn)=>{await fn();console.log("ok - "+name);};
+async function main() {
+  await withBrowser(server, "programs", async ({cdp, evaluate}) => {
+    async function wait(expr){
+      try{return await until(()=>evaluate(expr));}
+      catch(error){
+        const state=await evaluate(`JSON.stringify({
+          ready:document.readyState,page:location.hash,reloadPending:!!window.programReloadPending,
+          connected:window.StationUI?.connected?.(),errors:window.programErrors,
+          library:[...document.querySelectorAll("[data-program]")].map(el=>el.dataset.program),
+          file:document.getElementById("progFileNotice")?.textContent,
+          dirty:document.getElementById("progDirty")?.textContent,
+          notice:document.getElementById("progAck")?.textContent,
+          status:window.StationUI?.snapshot?.()?.program?.status,
+          assets:performance.getEntriesByType("resource").filter(e=>e.name.includes("/api/"))
+            .map(e=>[new URL(e.name).pathname,e.responseStatus,Math.round(e.duration)])
+        })`).catch(e=>e.message);
+        throw new Error(error.message+" while waiting for "+expr+"\n"+state,{cause:error});
+      }
+    }
+    const run=async(name,fn)=>{await fn();console.log("ok - "+name);};
     const screenshot=async name=>{if(!process.env.FAFU_UI_SCREENSHOTS)return;const {data}=await cdp("Page.captureScreenshot",{format:"png",captureBeyondViewport:true});fs.writeFileSync(path.join(process.env.FAFU_UI_SCREENSHOTS,name+".png"),Buffer.from(data,"base64"));};
     await cdp("Emulation.setDeviceMetricsOverride",{width:1440,height:1100,deviceScaleFactor:1,mobile:false});
     if(process.env.FAFU_REAL_STATION_URL){
@@ -76,6 +81,7 @@ async function main(){
       await cdp("Page.reload");await wait('!window.programReloadPending && window.StationUI?.connected() && !!document.querySelector("[data-program=集成程序]")');
       await evaluate('document.querySelector("[data-program=集成程序]").click()');await wait('document.querySelectorAll("#progTree>ol>li[role=treeitem]").length===2');
       assert.equal(await evaluate('document.querySelectorAll("#progTree .tree-block li[role=treeitem]").length'),1);
+      await require("./simulation_session.js")({evaluate,wait});
       await screenshot("programs-station");
       await evaluate('click("#btnProgNew")');await wait('!document.querySelector("[data-node]")');
       await evaluate('edit("#progName","运行状态验证");add("wait");const input=document.querySelector("[data-parameter=seconds]");input.value=3;input.dispatchEvent(new Event("change",{bubbles:true}));click("#btnProgSave")');
@@ -110,6 +116,9 @@ async function main(){
       await evaluate('edit("#progPreviewMode","live")');await wait('Math.abs(firstJoint()-Math.sin(90*Math.PI/360))<1e-6');
       await evaluate('emit([30,40,40,0,0,0])');await wait('Math.abs(firstJoint()-Math.sin(30*Math.PI/360))<1e-6');
       await evaluate('edit("#progPreviewMode","target")');await wait('Math.abs(firstJoint()-Math.sin(-20*Math.PI/360))<1e-6');
+      await evaluate('edit("#progParams select","")');
+      assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".joint-parameter-grid input"),x=>x.value)'),["-20","30","50","0","0","0"]);
+      await evaluate('edit("#progParams select","放置点")');
       assert.equal(await evaluate('document.getElementById("prog3dHost").clientHeight<=240'),true);assert.equal(await evaluate('stats.contexts'),1);
       assert.equal(await evaluate('document.querySelector(".program-execution").getBoundingClientRect().bottom<=document.querySelector(".program-tree-card").getBoundingClientRect().top'),true);
       assert.equal(await evaluate('testStation.sent.some(x=>["path","arm","grip"].includes(x.t)||["run","step"].includes(x.action))'),false);
@@ -119,6 +128,12 @@ async function main(){
       await evaluate('click("#btnProgAdd")');await screenshot("programs-add-step");await evaluate('click("#btnProgAddCancel")');
       assert.equal(await evaluate('document.querySelectorAll(".tree-node").length'),beforeCancel);
       await evaluate('add("gripper")');assert.equal(await evaluate('document.getElementById("progPreview").hidden'),true);
+      assert.equal(await evaluate('document.querySelector("[data-parameter=effort]").value'),"275");
+      await evaluate('testStation.snap.arm.gripper_effort_limit=175;emit([10,40,40,0,0,0]);click("#btnProgRun")');
+      await wait('document.getElementById("progAck").textContent.includes("175 raw")');
+      assert.equal(await evaluate('document.querySelector("[data-parameter=effort]").value'),"275");
+      assert.equal(await evaluate('testStation.sent.some(m=>m.action==="run")'),false);
+      await evaluate('testStation.snap.arm.gripper_effort_limit=275;emit([10,40,40,0,0,0])');
       await delay(150);const idle=await evaluate('stats.renders');await evaluate('emit([60,40,40,0,0,0])');await delay(150);assert.equal(await evaluate('stats.renders'),idle);
     });
     await run("explicit save-as protects originals and inline insertion handles loop, if and else",async()=>{
@@ -169,6 +184,7 @@ async function main(){
       assert.equal(await evaluate('document.getElementById("progPreview").hidden'),true);
       await delay(100);const late=await evaluate('stats.renders');await evaluate('testStation.holdTrajectory=false;testStation.replyTrajectory()');await delay(100);assert.equal(await evaluate('stats.renders'),late,"过期的轨迹响应不得重新打开预览");
       await evaluate('Array.from(document.querySelectorAll("[data-node]")).find(button=>button.dataset.node===replayButtonId).click()');await wait('document.getElementById("progPreviewHint").textContent.includes("末端路径")');
+      assert.equal(await evaluate('testStation.sent.filter(m=>m.action==="traj_process").at(-1).source_sha256'),"b".repeat(64));
       await evaluate('document.getElementById("progPreview").open=false');await delay(150);const count=await evaluate('stats.renders');await evaluate('emit([50,40,40,0,0,0])');await delay(150);assert.equal(await evaluate('stats.renders'),count);
       await evaluate('document.getElementById("progPreview").open=true');await wait('stats.renders>'+count);await screenshot("programs-library-and-tree");
       await cdp("Emulation.setDeviceMetricsOverride",{width:390,height:844,deviceScaleFactor:1,mobile:true});await delay(150);assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true);await screenshot("programs-mobile");
@@ -177,7 +193,7 @@ async function main(){
       await cdp("Emulation.setDeviceMetricsOverride",{width:1440,height:1100,deviceScaleFactor:1,mobile:false});
       await evaluate('window.currentStep=testStation.programs["结构测试"].nodes[0].children[0];Array.from(document.querySelectorAll("[data-node]")).find(button=>button.dataset.node===currentStep.id).click();emitProgram({status:"running",name:"结构测试",completed:4,current_id:currentStep.id,current_type:"movej"});window.scrollTo(0,0)');
       assert.equal(await evaluate('document.getElementById("globalTask").hidden'),true);
-      assert.match(await evaluate('document.getElementById("progCurrentStep").textContent'),/正在执行：MoveJ/);
+      assert.match(await evaluate('document.getElementById("progCurrentStep").textContent'),/正在执行 · MoveJ/);
       assert.equal(await evaluate('document.getElementById("progProgress").textContent'),"已完成 4 步");
       assert.equal(await evaluate('document.querySelector(".tree-tools").hidden && document.getElementById("btnProgRun").hidden && !document.getElementById("btnProgPause").hidden && !document.getElementById("btnProgStop").hidden && document.getElementById("progSpeedScale").hidden'),true);
       assert.equal(await evaluate('getComputedStyle(document.querySelector(".tree-insert-row")).display'),"none");
@@ -192,6 +208,21 @@ async function main(){
       assert.match(await evaluate('document.getElementById("btnProgRun").textContent'),/继续运行/);
       assert.equal(await evaluate('document.querySelector(".tree-node.executing .tree-step-status").textContent'),"已暂停");
       await screenshot("programs-paused");
+      for(const phase of ["preparing","pausing","stopping"]){
+        await evaluate('emitProgram({status:"'+phase+'",run_id:"a1",name:"结构测试"})');
+        assert.equal(await evaluate('document.getElementById("btnProgStep").disabled && document.getElementById("btnProgRun").disabled && document.getElementById("btnProgAdd").hidden'),true);
+      }
+      await evaluate('emitProgram({status:"running",phase:"wait_gripper",current_type:"gripper",speed_scale:0.25,last_result:"replay_verified"})');
+      assert.match(await evaluate('document.getElementById("progEvidence").textContent'),/25%.*回放终点已核验/);
+      assert.match(await evaluate('document.getElementById("progCurrentStep").textContent'),/等待夹爪确认/);
+      await evaluate('emitProgram({status:"paused",checkpoint:{cancel:"cancelled"}})');
+      assert.equal(await evaluate('document.getElementById("btnProgRun").disabled && document.getElementById("btnProgStep").disabled'),true);
+      await evaluate('testStation.observer=true;emitProgram({status:"running"})');
+      assert.equal(await evaluate('document.getElementById("btnProgPause").disabled && document.getElementById("btnProgStop").disabled'),true);
+      await evaluate('emitProgram({status:"running",phase:"wait_gripper",current_id:currentStep.id,current_type:"gripper",name:"另一份程序",current_node:{type:"gripper",open:false,effort:120,release_at:"放置点"}})');
+      assert.match(await evaluate('document.getElementById("progCurrentStep").textContent'),/闭合夹爪.*放置点/);
+      assert.equal(await evaluate('!!document.querySelector(".tree-node.executing")'),false);
+      await evaluate('testStation.observer=false');
       await evaluate('emitProgram({status:"completed",name:"结构测试",completed:5})');
       assert.equal(await evaluate('document.getElementById("progExecution").dataset.status'),"completed");
       assert.equal(await evaluate('document.getElementById("btnProgPause").hidden && document.getElementById("btnProgStop").hidden && !document.querySelector(".tree-tools").hidden'),true);
@@ -219,12 +250,48 @@ async function main(){
       await evaluate('testStation.snap.arm.recording=false;emitProgram({status:"idle"});location.hash="#/work/program"');
       await wait('document.getElementById("page-program").classList.contains("on")');
     });
+    await run("no WebGL still projects measured joints and drops invalid poses",async()=>{
+      const result=await evaluate(`(async()=>{
+        const frame=document.createElement("iframe");
+        frame.style.cssText="position:fixed;left:10px;top:10px;width:620px;height:480px;z-index:99999";
+        document.body.appendChild(frame);
+        const doc=frame.contentDocument,env=frame.contentWindow;
+        doc.body.innerHTML='<div id="arm3dHost" style="width:586px;height:404px"></div><p id="arm3dOverlay"></p>';
+        let attempts=0;
+        env.THREE={...THREE,WebGLRenderer:class{constructor(){attempts++;throw Error("simulated no GL");}}};
+        const js=doc.createElement("script");js.src="/static/js/arm3d.js";
+        await new Promise((resolve,reject)=>{js.onload=resolve;js.onerror=reject;doc.body.appendChild(js);});
+        const arm=env.Arm3D;
+        arm.setPose([0,12,38,25,20,0],60);
+        arm.setActive(true);
+        const canvas=doc.querySelector("canvas");
+        if(!canvas) return {available:false};
+        const read=async()=>{
+          await new Promise(resolve=>setTimeout(resolve,170));
+          return canvas.toDataURL();
+        };
+        const start=await read();
+        arm.setPose([60,12,38,25,20,0],60);
+        const turn=await read();
+        arm.setPose([60,12,38,25,20,0],0);
+        const closed=await read();
+        arm.setPose(null,null);
+        const empty=await read();
+        arm.setPose([0,0,0,0,0,NaN],null);
+        const unknown=await read(),tag=doc.getElementById("arm3dOverlay").textContent;
+        arm.setPose([60,12,38,25,20,0],0);
+        const restore=await read();
+        arm.setPath([{pos:[0,0,0,0,0,0]},{pos:[1,0,0,0,0,0]}]);
+        const path=await read();
+        return {available:true,attempts,changed:start!==turn,grip:turn!==closed,
+          hidden:empty!==closed&&empty===unknown,restored:restore===closed,path:path!==restore,
+          unknown:tag.includes("姿态未知"),label:tag.includes("简化")};
+      })()`);
+      assert.deepEqual(result,{available:true,attempts:1,changed:true,grip:true,hidden:true,restored:true,
+        path:true,unknown:true,label:true});
+      await screenshot("programs-3d-software");
+    });
     assert.deepEqual(await evaluate('testStation.errors'),[]);console.log("program browser tests passed");
-  }finally{
-    if(closeBrowser)await Promise.race([closeBrowser().catch(()=>{}),delay(2000)]);if(socket)socket.close();
-    if(process.platform==="win32"&&child.exitCode===null){try{execFileSync("taskkill",["/PID",String(child.pid),"/T","/F"],{windowsHide:true,stdio:"ignore",timeout:5000});}catch{child.kill();}}else child.kill();server.close();
-    await new Promise(resolve=>{if(child.exitCode!==null)resolve();else child.once("exit",resolve);});
-    assert.ok(path.resolve(profile).startsWith(path.resolve(os.tmpdir())+path.sep)&&path.basename(profile).startsWith("fafu-programs-"));fs.rmSync(profile,{recursive:true,force:true,maxRetries:10,retryDelay:200});
-  }
+  });
 }
-main().catch(error=>{console.error(error);process.exitCode=1;server.close();});
+main().catch(error=>{console.error(error);process.exitCode=1;});

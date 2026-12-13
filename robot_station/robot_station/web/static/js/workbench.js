@@ -5,7 +5,7 @@
   const escape = value => String(value ?? "").replace(/[&<>"']/g, x => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[x]));
   const clone = value => JSON.parse(JSON.stringify(value));
   const state = {nodes:[], points:[], trajectories:[], programs:[], loadedName:null, programBusy:false, selected:null, dirty:false,
-    pointsDirty:false, pointsRevision:0, pointSelection:null, pointCapturing:false, pointsImporting:false,
+    pointsHash:null, loadedHash:null, pointsDirty:false, pointsRevision:0, pointSelection:null, pointCapturing:false, pointsImporting:false,
     pointStarting:false, pointDraft:null, pointDraftTouched:false, pointsSaveError:false, pointMotion:null, pointSnapshotSeq:null,
     pointLastSnapshotAt:0, sourceDirty:false, scriptView:false, history:[], snapshot:null, running:false};
   const pending = new Map();
@@ -13,12 +13,23 @@
   let pendingInsertion = null;
   let draggedStep = null;
   let lastProgramError = "";
-  const RUN_LABELS={idle:"就绪",running:"运行中",paused:"已暂停",completed:"已完成",stopped:"已停止",error:"执行出错"};
+  const Control=window.StationControl;
+  const device=()=>window.StationUI.deviceState();
+  const RUN_LABELS=Control.phases;
+  let sessionVersion=0, starting=false;
+  function guardMotion() {
+    const version=sessionVersion, run=state.snapshot?.program?.run_id, epoch=state.snapshot?.arm?.control_epoch;
+    return () => {
+      if(version!==sessionVersion || run!==state.snapshot?.program?.run_id ||
+         epoch!==state.snapshot?.arm?.control_epoch || !device().canMove)
+        throw new Error("设备、连接或程序状态已变化，请核对后重新操作");
+    };
+  }
   const RUN_ICONS={idle:"M10 3a7 7 0 1 0 0 14a7 7 0 1 0 0-14M10 7v3l2 2",running:"M7 4l9 6-9 6Z",paused:"M7 5v10M13 5v10",completed:"M4 10l4 4 8-8",stopped:"M5 5h10v10H5Z",error:"M10 3L2 17h16L10 3ZM10 8v4M10 14v.1",recording:"M10 4a6 6 0 1 0 0 12a6 6 0 1 0 0-12",replay:"M7 4l9 6-9 6Z"};
   let pointsSaveTask = null;
   let serial = 0;
   const id = () => "n" + Date.now().toString(36) + (++serial).toString(36);
-  const active = () => ["running", "paused"].includes((state.snapshot?.program || {}).status);
+  const active = () => Control.active(state.snapshot?.program);
   const notice = (text, ok = true, target = "progAck") => {
     if (target === "progAck" && window.StationUI.page() === "work/waypoints") target = "wpAck";
     $(target).textContent = text;
@@ -172,14 +183,19 @@
       if (node.point && !state.points.some(p => p.name === node.point)) names.unshift([node.point, node.point + "（路点已缺失）"]);
       selection("目标", [["", "直接填写关节角度"], ...names], node.point || "", point => change(() => {
         if (point) {node.point = point; delete node.q;}
-        else {delete node.point; node.q = clone(state.snapshot?.arm?.feedback_deg || state.snapshot?.arm?.q_deg || [0,40,40,0,0,0]);}
+        else {
+          // 展开路点时沿用这个目标。路点缺失则等待逐轴填齐，不用旧实测替代。
+          node.q=clone(state.points.find(p=>p.name===node.point)?.q || Array(6).fill(null));
+          delete node.point;
+        }
       }));
       numeric("关节速度 °/s", "speed", node.speed, 5, 80);
       if (!node.point) {
         const grid = document.createElement("div"); grid.className = "joint-parameter-grid";
         node.q.forEach((q, index) => {
           const label = document.createElement("label"); label.textContent = "J" + (index + 1) + " °";
-          const input = document.createElement("input"); input.type = "number"; input.step = "0.1"; input.value = q;
+          const input = document.createElement("input"); input.type = "number"; input.step = "0.1"; input.value = q ?? "";
+          input.placeholder="待填写";
           window.StationNumbers.bind(input);
           input.onchange = handle(() => {
             const [min,max] = pointJointRange(index);
@@ -196,11 +212,21 @@
         const data = await request("point_capture"); change(() => {delete node.point; node.q = data.q;});
       });
     } else if (node.type === "gripper") {
-      selection("动作", [["true", "打开"],["false", "闭合"]], String(node.open), value => change(() => {node.open = value === "true";}));
-      numeric("夹持力矩上限 raw", "effort", node.effort, 50, 800, 10);
+      selection("动作", [["true", "打开"],["false", "闭合"]], String(node.open), value => change(() => {node.open = value === "true";if(node.open)delete node.release_at;}));
+      if(!node.open){
+        const targets=state.points.map(point=>[point.name,"持物至 "+point.name]);
+        if(node.release_at&&!targets.some(([name])=>name===node.release_at))
+          targets.unshift([node.release_at,node.release_at+"（路点已缺失）"]);
+        selection("闭合完成条件",[["","到达闭合角，不判定抓取"],...targets],node.release_at||"",name=>change(()=>{
+          if(name)node.release_at=name;else delete node.release_at;
+        }));
+        const explain=document.createElement("p");explain.className="hint";
+        explain.textContent=node.release_at?"持物要求接触和独立抓取信号，须先到放置路点再打开。当前真机接口未接入抓取信号。":"仅验证空夹到位。提前接触或未到位会中止程序。";
+        box.appendChild(explain);
+      }
+      numeric("夹持力矩上限 raw", "effort", node.effort, 50, 800, 1);
       const hint = document.createElement("p"); hint.className = "hint";
-      const factor = state.snapshot?.arm?.gripper_nm_per_raw;
-      hint.textContent = factor ? "按当前电机型号估算约 " + (node.effort * factor).toFixed(2) + " Nm" : "以电机原始力矩上限 raw 设置。";
+      hint.id="progEffortHint";
       box.appendChild(hint);
     } else if (node.type === "wait") numeric("等待时间（秒）", "seconds", node.seconds, 0, 3600, 0.1);
     else if (node.type === "loop") numeric("重复次数", "count", node.count, 1, 1000);
@@ -222,9 +248,18 @@
   function updateSelectedPose() {
     const node = locate(state.selected)?.node;
     const q = node?.type === "movej" ? (node.q || state.points.find(p => p.name === node.point)?.q) : null;
-    $("progSelectedPose").textContent = q ? "所选目标：" + q.map((x,i) => "J"+(i+1)+" "+Number(x).toFixed(1)+"°").join(" · ") : "选中 MoveJ 步骤查看目标路点。";
+    if(node?.type==="gripper" && $("progEffortHint")){
+      const arm=state.snapshot?.arm,cap=Control.gripLimit(arm),factor=arm?.gripper_nm_per_raw;
+      const details=cap==null?"等待设备上限，执行前将重新核对":node.effort>cap?
+        "此步骤超过当前设备的 "+cap+" raw 上限，请核对。":"当前设备上限 "+cap+" raw";
+      setText("progEffortHint",details+(factor?" · 本步约 "+(node.effort*factor).toFixed(2)+" N·m":""));
+      $("progEffortHint").classList.toggle("tone-warn",cap==null||node.effort>cap);
+    }
+    const complete=Array.isArray(q)&&q.length===6&&q.every(Number.isFinite);
+    $("progSelectedPose").textContent=complete?"所选目标 " + q.map((x,i) => "J"+(i+1)+" "+x.toFixed(1)+"°").join(" · "):
+      node?.type==="movej"?"请指定有效路点或填齐六个关节角度。":"选中 MoveJ 步骤查看目标路点。";
     if(node)$("progParamTitle").textContent=label(node);
-    const eligible=(node?.type==="movej" && Array.isArray(q) && q.length===6)||(node?.type==="replay" && !!node.file);
+    const eligible=(node?.type==="movej" && complete)||(node?.type==="replay" && !!node.file);
     $("progPreview").hidden=!eligible;
     const on=!!eligible && window.StationUI.page()==="work/program" && !state.scriptView && $("progPreview").open;
     if(on && !programViewer && window.Arm3D?.create)programViewer=Arm3D.create("prog3dHost","prog3dOverlay");
@@ -238,34 +273,36 @@
   }
   function updateProgramPreview(node,q) {
     if(!programViewer || window.StationUI.page()!=="work/program" || state.scriptView || !$("progPreview").open)return;
-    const arm=state.snapshot?.arm||{}, live=arm.feedback_deg||arm.q_deg||[0,40,40,0,0,0];
+    const arm=state.snapshot?.arm||{}, live=device().positionsFresh&&Control.measured(arm);
+    programViewer.setModel(arm);
     if(arm.gripper_limits?.length===2)programViewer.setGripRange(...arm.gripper_limits);
     const mode=$("progPreviewMode").value;
     const file=state.trajectories.find(file=>file.name===node?.file);
-    const key=mode+":"+(node?.id||"")+":"+(node?.file||"")+":"+(file?.mtime||"")+":"+(file?.frames||"");
-    if(key!==previewKey){previewKey=key;previewGeneration++;previewFrames=null;programViewer.setPath([]);programViewer.fitCamera();}
+    const key=JSON.stringify([mode,node?.id,node?.file,file?.sha256,file?.mtime,file?.frames]);
+    if(key!==previewKey){previewKey=key;previewGeneration++;previewFrames=null;programViewer.setPose(null,null);programViewer.setPath([]);programViewer.fitCamera();}
     if(mode==="live"){
-      programViewer.setPose(live,arm.gripper_deg,arm.gripper_open);
+      if(!live){programViewer.setPose(null,null);$("progPreviewHint").textContent="实测姿态未知，已隐藏模型。";return;}
+      programViewer.setPose(live,device().gripAngleFresh?arm.gripper_deg:null);
       $("progPreviewHint").textContent="当前实测姿态 · 切换到「所选步骤目标」查看动作目标。";return;
     }
     if(node?.type==="replay" && node.file){
       if(!previewFrames){
         previewFrames=[];const generation=previewGeneration;
         $("progPreviewHint").textContent="正在载入轨迹预览…";
-        request("traj_process",{file:node.file}).then(data=>{
+        request("traj_process",{file:node.file,source_sha256:file?.sha256}).then(data=>{
           if(generation!==previewGeneration)return;
           previewFrames=data.frames||[];programViewer.setPath(previewFrames);
-          if(previewFrames.length)programViewer.setPose(previewFrames[0].pos.map(x=>x*180/Math.PI),previewFrames[0].gpos==null?arm.gripper_deg:previewFrames[0].gpos*180/Math.PI);
+          if(previewFrames.length)programViewer.setPose(previewFrames[0].pos.map(x=>x*180/Math.PI),previewFrames[0].gpos==null?null:previewFrames[0].gpos*180/Math.PI);
           $("progPreviewHint").textContent="所选轨迹的起点与末端路径 · 仅屏幕预览。";
         }).catch(error=>{if(generation===previewGeneration)$("progPreviewHint").textContent="无法预览："+error.message;});
       }
       return;
     }
-    programViewer.setPose(q,arm.gripper_deg,arm.gripper_open);
+    programViewer.setPose(q,device().gripAngleFresh?arm.gripper_deg:null);
     $("progPreviewHint").textContent="MoveJ 目标姿态 · 参数修改即时更新，仅屏幕预览。";
   }
   function updateButtons() {
-    const busy = active() || state.programBusy;
+    const busy = active() || state.programBusy || starting;
     const executing=active(), status=state.snapshot?.program?.status||"idle";
     $("progTree").dataset.mode=executing?"execution":"edit";
     $("progTree").dataset.status=status;
@@ -273,9 +310,9 @@
     $("page-program").querySelector(".tree-tools").hidden=executing;
     $("page-program").querySelector(".tree-drag-hint").hidden=executing;
     $("progSpeedScale").hidden=executing;
-    $("btnProgRun").hidden=status==="running";
+    $("btnProgRun").hidden=executing && status!=="paused";
     $("btnProgPause").hidden=status!=="running";
-    $("btnProgStep").hidden=status==="running";
+    $("btnProgStep").hidden=executing && status!=="paused";
     const canStop=executing||status==="error";
     $("btnProgStop").hidden=!canStop;
     for (const ident of ["btnProgAdd","btnProgUp","btnProgDown","btnProgCopy","btnProgRemove","btnProgUndo","btnProgNew","btnProgDelete","btnProgSave","btnProgCopyFile","btnProgCopySave","progCopyName","btnProgApplyScript","progName","progSearch","progScript","progSpeedScale"]) $(ident).disabled = busy;
@@ -293,53 +330,97 @@
     $("progLibrary").querySelectorAll("button").forEach(button=>button.disabled=busy);
     $("progParams").querySelectorAll("input,select,button,textarea").forEach(x => {x.disabled = busy;});
     const hasSteps=state.nodes.length || (state.sourceDirty && $("progScript").value.trim()) || state.snapshot?.program?.status==="paused";
-    $("btnProgRun").disabled = state.programBusy || !hasSteps || (state.snapshot?.program?.status === "running");
+    const d=device(), arm=state.snapshot?.arm, cp=state.snapshot?.program?.checkpoint;
+    const interrupted = status==="paused" && cp?.cancel && cp.cancel!=="idle";
+    const cannotStart = !d.canMove || state.programBusy || starting || !hasSteps || interrupted ||
+      (executing && status!=="paused") || arm?.recording || arm?.replay_active || arm?.rec_closing ||
+      (arm?.ctrl_mode && arm.ctrl_mode!=="Position");
+    $("btnProgRun").disabled=!!cannotStart;
     setText("btnProgRun",status==="paused"?"▶ 继续运行":"▶ 运行");
     setText("btnProgStep",status==="paused"?"下一步":"单步");
-    $("btnProgPause").disabled = state.snapshot?.program?.status !== "running";
-    $("btnProgStep").disabled = state.programBusy || !hasSteps || state.snapshot?.program?.status === "running";
-    $("btnProgStop").disabled = !canStop;
+    $("btnProgPause").disabled = status!=="running" || !d.control || d.locked;
+    $("btnProgStep").disabled = !!cannotStart;
+    $("btnProgStop").disabled = !canStop || !d.control || d.locked || status==="stopping";
+  }
+  function matchesRunningNode(ident) {
+    const program=state.snapshot?.program, action=program?.current_node;
+    if(!action)return !program?.run_id;
+    const draft=locate(ident)?.node;
+    if(!draft || program.name!==$("progName").value || action.id!==ident)return false;
+    for(const key of ["type","point","speed","open","effort","release_at","seconds","file","rate"]){
+      if(action[key]!==draft[key])return false;
+    }
+    if(action.file && action.sha256!==state.trajectories.find(file=>file.name===action.file)?.sha256)return false;
+    const point=name=>state.points.find(p=>p.name===name)?.q;
+    return JSON.stringify(action.q)===JSON.stringify(draft.point?point(draft.point):draft.q) &&
+      JSON.stringify(action.release_q)===JSON.stringify(draft.release_at?point(draft.release_at):undefined);
   }
   function highlight(ident) {
+    const matching=ident && active() && matchesRunningNode(ident);
     $("progTree").querySelectorAll("[data-node]").forEach(button => {
-      const current=button.dataset.node===ident&&active();
+      const current=Boolean(matching && button.dataset.node===ident);
       button.classList.toggle("executing",current);
       const marker=button.querySelector(".tree-step-status");marker.hidden=!current;
-      const text=state.snapshot?.program?.status==="paused"?"已暂停":"执行中";if(marker.textContent!==text)marker.textContent=text;
+      const text=state.snapshot?.program?.status==="running"?"执行中":RUN_LABELS[state.snapshot?.program?.status]||"执行中";if(marker.textContent!==text)marker.textContent=text;
     });
   }
   function setText(id,value){const element=$(id);if(element.textContent!==value)element.textContent=value;}
   function completedText(program){return "已完成 "+Math.max(0,Number(program.completed)||0)+" 步";}
   function paintRunStatus(program={}){
     const status=Object.prototype.hasOwnProperty.call(RUN_LABELS,program.status)?program.status:"idle", root=$("progExecution");
-    if(root.dataset.status!==status){root.dataset.status=status;$("progRunIconPath").setAttribute("d",RUN_ICONS[status]);}
+    if(root.dataset.status!==status){root.dataset.status=status;$("progRunIconPath").setAttribute("d",RUN_ICONS[status]||RUN_ICONS.idle);}
     setText("progRunState",RUN_LABELS[status]);$("progRunState").dataset.status=status;
     setText("progRunName",program.name||"");$("progRunName").hidden=!program.name;$("progRunName").title=program.name||"";
-    const node=locate(program.current_id)?.node;
-    const step=node?label(node):({movej:"MoveJ · 关节运动",gripper:"夹爪动作",wait:"等待",replay:"轨迹回放"}[program.current_type]||"");
-    const detail=status==="running"?(step?"正在执行："+step:"正在准备下一步"):status==="paused"?(step?"暂停于："+step:"点击继续运行，或执行下一步"):status==="completed"?"本次程序执行结束":status==="stopped"?"本次执行已停止":status==="error"?(program.error||"程序执行中断"):"点击运行，或用单步逐项验证";
+    const node=program.current_node || (!program.run_id && locate(program.current_id)?.node);
+    const step=node?label(node)+(node.release_at?" · 持物至 "+node.release_at:""):({movej:"MoveJ · 关节运动",gripper:"夹爪动作",wait:"等待",replay:"轨迹回放"}[program.current_type]||"");
+    const pause=program.checkpoint?.cancel;
+    const pauseHint=pause&&pause!=="idle"?"夹爪动作已中断，请停止并重新预检":step?"暂停于 "+step:"已保存进度，可继续或单步执行";
+    const phase={approach:"接近起点",settling:"确认起点静止",playing:"回放中",wait_gripper:"等待夹爪确认",confirming:"等待实测确认",waiting:"等待中",moving:"运动中",dispatch:"准备发送"}[program.phase];
+    const detail=({preparing:"正在核对设备并预检全部轨迹",pausing:"已请求暂停，等待实测确认",stopping:"已请求停止，等待实测确认",
+      running:step?[phase||"正在执行",step].join(" · "):"正在准备下一步",paused:pauseHint,completed:"本次程序执行结束",
+      stopped:"本次执行已停止",error:program.error||"程序执行中断"})[status]||"点击运行，或用单步逐项验证";
     setText("progCurrentStep",detail);$("progCurrentStep").title=detail;
     $("progCurrentStep").hidden=status==="completed";
+    const verified={joints_stable:"关节到位并静止",opened:"夹爪打开到位",closed_endpoint:"夹爪到达闭合角",
+      grasp_confirmed:"接触及夹持信号已确认",wait_elapsed:"等待计时完成",replay_verified:"回放终点已核验"}[program.last_result];
+    const evidence=[];
+    if(Control.active(program)){
+      if(Number.isFinite(program.speed_scale))evidence.push("作业 "+Math.round(program.speed_scale*100)+"%");
+      if(Number.isFinite(program.effective_rate))evidence.push("回放 "+Number(program.effective_rate.toFixed(4))+"×");
+      if(Number.isFinite(program.effective_speed))evidence.push((program.current_type==="replay"?"接近 ":"速度 ")+Number(program.effective_speed.toFixed(2))+"°/s");
+      if(program.phase==="wait_gripper"){
+        const grip=device();
+        evidence.push(Control.gripText(state.snapshot?.arm,grip.gripAngleFresh,grip.gripFresh));
+      }
+    }
+    if(verified)evidence.push("上一步 "+verified);
+    if(program.holding==="unknown")evidence.push("持物状态未知");
+    else if(program.holding===true)evidence.push(device().gripFresh?"正在监测夹持信号":"持物状态未知");
+    if(program.trace_dropped)evidence.push("控制记录缺失 "+program.trace_dropped+" 条");
+    setText("progEvidence",evidence.join(" · "));$("progEvidence").hidden=!evidence.length;
     setText("progProgress",status==="completed"?"共执行 "+Math.max(0,Number(program.completed)||0)+" 步":completedText(program));$("progProgress").hidden=status==="idle";
   }
   function paintGlobalTask(data=state.snapshot||{}){
-    const program=data.program||{}, arm=data.arm||{}, busy=["running","paused"].includes(program.status);
+    const program=data.program||{}, arm=data.arm||{}, busy=Control.active(program);
     let task=null;
-    if(busy)task={status:program.status,state:program.status==="paused"?"程序已暂停":"程序运行中",name:program.name||"未命名程序",detail:completedText(program),page:"work/program",link:"返回程序",stop:"停止程序"};
+    if(busy)task={status:program.status,state:"程序"+RUN_LABELS[program.status],name:program.name||"未命名程序",detail:completedText(program),page:"work/program",link:"返回程序",stop:"停止程序"};
     else if(arm.recording)task={status:"recording",state:"录制中",name:(arm.traj_file||"示教轨迹").replace(/\.jsonl$/,""),detail:"已录制 "+(Number(arm.rec_s)||0).toFixed(1)+" s",page:"work/trajectories",link:"查看示教",stop:"停止录制"};
     else if(arm.replay_active)task={status:"replay",state:"回放中",name:(arm.traj_file||"示教轨迹").replace(/\.jsonl$/,""),detail:"机械臂正在执行轨迹",page:"work/trajectories",link:"查看示教",stop:"停止运动"};
     else if(program.error)task={status:"error",state:"程序出错",name:program.name||"程序",detail:program.error,page:"work/program",link:"查看程序",stop:"停止运动"};
     const root=$("globalTask");root.hidden=!task||window.StationUI.page()===task.page;
     if(!task)return;
-    if(root.dataset.status!==task.status){root.dataset.status=task.status;$("globalTaskIconPath").setAttribute("d",RUN_ICONS[task.status]);}
+    if(root.dataset.status!==task.status){root.dataset.status=task.status;$("globalTaskIconPath").setAttribute("d",RUN_ICONS[task.status]||RUN_ICONS.idle);}
     setText("globalTaskState",task.state);setText("globalTaskLabel",task.name);setText("globalTaskDetail",task.detail);
     $("globalTaskLabel").title=task.name;$("globalTaskDetail").title=task.detail;
     const link=root.querySelector("a");link.href="#/"+task.page;link.textContent=task.link;
     setText("btnGlobalProgramStop",task.stop);$("btnGlobalProgramStop").hidden=!task.stop;
+    $("btnGlobalProgramStop").disabled=!device().control||device().locked||program.status==="stopping";
   }
   function createNode(type) {
-    const q = clone(state.snapshot?.arm?.feedback_deg || state.snapshot?.arm?.q_deg || [0,40,40,0,0,0]);
-    const values = {movej:{speed:20,...(state.points.length ? {point:state.points[0].name} : {q})}, gripper:{open:true,effort:300},
+    const arm=state.snapshot?.arm;
+    const q=clone((device().positionsFresh && Control.measured(arm)) || Array(6).fill(null));
+    const effort=Math.min(300,Control.gripLimit(arm)??300);
+    const values = {movej:{speed:20,...(state.points.length ? {point:state.points[0].name} : {q})}, gripper:{open:true,effort},
       wait:{seconds:0.5},loop:{count:2,children:[]},if:{condition:"gripper_open",children:[],otherwise:[]},
       replay:{file:state.trajectories[0]?.name || "",rate:1,speed:20},comment:{text:"说明"}};
     return {id:id(),type,...values[type]};
@@ -397,6 +478,7 @@
     state.nodes = data.nodes || []; state.selected = locate(previous) ? previous : (state.nodes[0]?.id || null);
     state.dirty = state.sourceDirty = false;if(!preserve)state.history=[];
     state.loadedName=saved?data.name:null;
+    state.loadedHash=saved?data.program_sha256:null;
     $("progName").value = data.name || nextProgramName(); $("progScript").value = data.script || "";
     $("progName").readOnly=!!state.loadedName;
     $("progFileNotice").textContent="";
@@ -419,10 +501,10 @@
     $("progFileNotice").textContent=message;$("progFileNotice").className="program-file-notice "+(ok?"tone-ok":"tone-bad");
   }
   const fileHandle=fn=>async event=>{try{await fn(event);}catch(error){fileNotice(error.message||String(error),false);notice(error.message||String(error),false);}};
-  async function saveProgram(name){
+  async function saveProgram(name,expected=null){
     return programTask(async()=>{
       if(state.sourceDirty)await applyScript();if(state.pointsDirty)await savePoints();
-      const data=await request("save",{name,nodes:state.nodes});
+      const data=await request("save",{name,nodes:state.nodes,program_sha256:expected});
       $("progSearch").value="";setProgram(data,true);await refreshAssets();fileNotice("已保存到程序库");
       return data;
     });
@@ -432,19 +514,22 @@
     state.programBusy=true;paintFileState();updateButtons();
     try{return await fn();}finally{state.programBusy=false;paintFileState();updateButtons();}
   }
+  let catalogRequest=0;
   async function refreshAssets() {
-    const revision = state.pointsRevision;
+    const ticket=++catalogRequest,revision = state.pointsRevision;
     const refreshPoints = !state.pointsDirty && !pointsSaveTask && !state.pointsImporting && !state.pointStarting;
     const [catalogResponse, trajResponse] = await Promise.all([fetch("/api/workspace"),fetch("/api/traj")]);
     if (!catalogResponse.ok || !trajResponse.ok) throw new Error("无法读取路点或程序库");
-    const catalog = await catalogResponse.json();
+    const [catalog,traj]=await Promise.all([catalogResponse.json(),trajResponse.json()]);
+    if(ticket!==catalogRequest || starting)return;
     if (refreshPoints && !state.pointsDirty && !state.pointsImporting && !state.pointStarting && revision === state.pointsRevision && !$("wpEditor").contains(document.activeElement)) {
       const selectedName = state.pointSelection?.name;
       state.points = catalog.waypoints || [];
+      state.pointsHash=catalog.points_sha256;
       state.pointSelection = state.pointDraft || state.points.find(point => point.name === selectedName) || null;
       paintPoints();
     }
-    state.trajectories = (await trajResponse.json()).files || [];
+    state.trajectories = traj.files || [];
     state.programs=catalog.programs||[];paintProgramLibrary();
     if(!state.loadedName&&!state.dirty&&!state.nodes.length)$("progName").value=nextProgramName();
     paintParameters();paintFileState();updateButtons();
@@ -465,7 +550,8 @@
       try {
         while (state.pointsDirty) {
           const revision = state.pointsRevision;
-          await request("points_save", {points:clone(state.points)});
+          const saved=await request("points_save", {points:clone(state.points),points_sha256:state.pointsHash});
+          state.pointsHash=saved.points_sha256;
           if (revision === state.pointsRevision) state.pointsDirty = false;
         }
         state.pointsSaveError = false;
@@ -490,7 +576,7 @@
     return state.snapshot?.arm?.limits?.[index] || [-360,360];
   }
   function pointMotionActive() {
-    return ["preparing","waiting","moving"].includes(state.pointMotion?.status);
+    return ["preparing","waiting","moving","stopping"].includes(state.pointMotion?.status);
   }
   async function discardPointDraft() {
     const draft = state.pointDraft;
@@ -533,12 +619,15 @@
   }
   function updatePointControls() {
     const locked = state.pointsImporting || pointMotionActive();
-    $("btnWpAdd").disabled = locked || state.pointCapturing;
+    $("btnWpAdd").disabled = locked || state.pointCapturing || !device().knownAxes;
     $("btnWpManual").disabled = locked || state.pointCapturing || !!state.pointDraft;
     $("btnWpClear").disabled = locked || !state.points.length;
     $("btnWpImport").disabled = locked || state.pointCapturing;
     $("btnWpExport").disabled = locked;
-    $("btnWpRun").disabled = locked || !state.points.includes(state.pointSelection) || state.pointStarting || active();
+    $("btnWpRun").disabled = locked || !state.points.includes(state.pointSelection) || state.pointStarting || active() || !device().manual;
+    const arm=state.snapshot?.arm, d=device();
+    const canStop=pointMotionActive()||active()||arm?.motion_target||arm?.replay_active||arm?.joint_path_active;
+    $("btnWpStop").disabled=!d.control||d.locked||!canStop||state.pointMotion?.status==="stopping";
     $("wpList").querySelectorAll("button").forEach(element => {element.disabled = state.pointsImporting;});
     $("wpEditor").querySelectorAll("input,button").forEach(element => {element.disabled = locked;});
     $("wpRunTarget").textContent = state.pointDraft ? "未完成路点" : state.pointSelection?.name || "尚未选择";
@@ -659,30 +748,54 @@
   }
   function trackPointMotion(data, fresh) {
     const motion = state.pointMotion, arm = data.arm || {};
-    if (!motion || motion.status !== "moving" || !fresh) return;
+    if (!motion || !fresh) return;
+    if(motion.status==="stopping"){
+      const confirmation=arm.interruption;
+      if (!motion.stopId || confirmation?.id!==motion.stopId) {
+        if (Date.now()-motion.stopAt>3000) finishPointMotion("error","停止反馈未匹配，结果未知");
+        return;
+      }
+      if (confirmation.status==="confirmed") finishPointMotion("stopped","已停止，实测静止已确认");
+      if (confirmation.status==="unknown") finishPointMotion("error",confirmation.reason || "停止结果未知");
+      return;
+    }
+    if (motion.status!=="moving") return;
     if (arm.online === false) {finishPointMotion("error","连接已中断，运动状态未知");return;}
     if (data.safety === "ESTOP_LATCHED" || active() || arm.replay_active) {finishPointMotion("stopped","前往「"+motion.name+"」的运动已中止");return;}
-    const q = arm.feedback_deg || arm.q_deg;
-    const near = Array.isArray(q) && q.length >= 6 && motion.q.every((value,index) => Number.isFinite(q[index]) && Math.abs(q[index]-value) <= 0.5);
-    const now = Date.now();
-    if (arm.moving) {motion.seenMoving = true;motion.stableAt = 0;motion.stoppedAt = 0;return;}
-    if (near) {
-      motion.stoppedAt = 0;
-      motion.stableAt ||= now;
-      if (now-motion.stableAt >= 150) finishPointMotion("arrived","已到达「"+motion.name+"」");
-    } else {
-      motion.stableAt = 0;
-      if (motion.seenMoving || now-motion.acceptedAt > 2000) {
-        motion.stoppedAt ||= now;
-        if (now-motion.stoppedAt >= 400) finishPointMotion("stopped","运动已停止，未到达「"+motion.name+"」");
-      }
+    const q=Control.measured(arm);
+    if(!device().knownAxes||!q||arm.writer_error){finishPointMotion("error",arm.writer_error||"实测姿态未知，无法确认到位");return;}
+    // 路点和程序共用运动进程的到位判据。旧快照、保持帧和替换后的目标均不能确认路点。
+    const event=arm.joint_action, now=Date.now();
+    if (event?.id!==motion.jointId) {
+      motion.stableAt=0;
+      if (motion.matched || now-motion.acceptedAt>3000) finishPointMotion("error","关节动作编号已变化，无法确认到位");
+      return;
     }
+    motion.matched=true;
+    if (["failed","interrupted"].includes(event.status)) {
+      finishPointMotion("error",event.reason || "关节运动中断，未确认到位");
+      return;
+    }
+    const near = arm.joint_serial>motion.initialSerial && !arm.joint_path_active && arm.moving===false &&
+      motion.q.every((value,index) => Number.isFinite(q[index]) && Math.abs(q[index]-value)<=0.75+1e-9);
+    if(event.status!=="confirmed"||!near){
+      motion.stableAt=0;
+      if(event.status==="confirmed") {
+        motion.deviatedAt ||= now;
+        if(now-motion.deviatedAt>400) finishPointMotion("error","实测姿态已偏离路点，无法确认到位");
+      }
+      return;
+    }
+    motion.deviatedAt=0;
+    motion.stableAt ||= now;
+    if (now-motion.stableAt >= 150) finishPointMotion("arrived","已到达「"+motion.name+"」");
   }
   async function runSelectedPoint() {
     const point = state.pointSelection;
     if (!point || !state.points.includes(point)) throw new Error("请先选择目标路点");
     const speed = window.StationNumbers.read($("wpRunSpeed"),{label:"速度",min:5,max:80});
     if (state.pointStarting) return;
+    const recheck=guardMotion();
     const motion = {status:"preparing",text:"正在准备前往「"+point.name+"」…",name:point.name,cancelled:false};
     state.pointMotion = motion; paintPointMotion();
     state.pointStarting = true; updatePointControls();
@@ -692,10 +805,12 @@
       if (active()) throw new Error("请先停止正在运行的程序");
       if (state.pointSelection !== point || !state.points.includes(point)) throw new Error("目标路点已变化，请重新选择");
       window.StationUI.releaseManual();
+      recheck();motion.initialSerial=state.snapshot?.arm?.joint_serial??0;
       motion.q = clone(point.q); motion.status = "waiting"; motion.text = "正在下发前往「"+point.name+"」的指令…"; paintPointMotion();
-      await sendRequest({t:"path",q:[motion.q],speed});
+      const receipt=await sendRequest({t:"path",q:[motion.q],speed});
       if (!motion.cancelled) {
-        Object.assign(motion,{status:"moving",text:"正在前往「"+point.name+"」",acceptedAt:Date.now(),stableAt:0,seenMoving:false});
+        if(!receipt.joint_id)throw new Error("缺少关节动作编号，请核对站控版本");
+        Object.assign(motion,{status:"moving",text:"正在前往「"+point.name+"」",jointId:receipt.joint_id,acceptedAt:Date.now(),stableAt:0});
         state.pointLastSnapshotAt = Date.now(); paintPointMotion();
       }
     } catch (error) {
@@ -703,20 +818,42 @@
       throw error;
     } finally { state.pointStarting = false; updatePointControls(); }
   }
-  async function runProgram(single = false) {
-    $("progAck").textContent="";
-    window.StationUI.releaseManual();
-    if (state.sourceDirty) await applyScript();
-    if (state.pointsDirty) await savePoints();
-    const program = state.snapshot?.program || {};
-    if (program.status === "paused") await request(single ? "step" : "resume");
-    else {
-      if (!state.nodes.length) throw new Error("请先添加程序步骤");
-      const checked = await request("parse", {nodes:state.nodes}); state.nodes = checked.nodes; paintTree(); paintParameters();
-      await request(single ? "step" : "run", {name:$("progName").value, nodes:state.nodes, speed_scale:Number($("progSpeedScale").value)/100});
+  function reviewedAssets(nodes) {
+    const hashes=new Map(state.trajectories.map(file=>[file.name,file.sha256]));
+    const trajectories=Object.create(null), stack=nodes.slice();
+    while(stack.length) {
+      const node=stack.pop();
+      if(node.type==="replay") trajectories[node.file]=hashes.get(node.file);
+      if(node.type==="gripper"){
+        const cap=Control.gripLimit(state.snapshot?.arm);
+        if(cap==null)throw new Error("夹爪力矩上限未知，请检查当前设备");
+        if(node.effort>cap)throw new Error("步骤 "+node.id+" 的夹爪力矩超过当前设备上限 "+cap+" raw");
+      }
+      stack.push(...(node.children||[]),...(node.otherwise||[]));
     }
-    // An earlier stop/pause ACK can arrive while parsing this new run.
-    $("progAck").textContent="";
+    return {points_sha256:state.pointsHash,trajectories};
+  }
+  async function runProgram(single = false) {
+    if(starting || state.programBusy)return;
+    const recheck=guardMotion(), program=state.snapshot?.program||{};
+    starting=true; updateButtons(); $("progAck").textContent="";
+    try{
+      window.StationUI.releaseManual();
+      if(program.status==="paused"){
+        recheck();
+        await request(single?"step":"resume",{run_id:program.run_id});
+      }else{
+        if(state.sourceDirty)await applyScript();
+        if(state.pointsDirty)await savePoints();
+        if(!state.nodes.length)throw new Error("请先添加程序步骤");
+        const assets=reviewedAssets(state.nodes);
+        const checked=await request("parse",{nodes:state.nodes});
+        state.nodes=checked.nodes;paintTree();paintParameters();
+        recheck();
+        await request(single?"step":"run",{name:$("progName").value,nodes:checked.nodes,assets,speed_scale:Number($("progSpeedScale").value)/100});
+      }
+      $("progAck").textContent="";
+    } finally {starting=false;updateButtons();}
   }
   function snapshot(data) {
     const fresh = data.seq == null || data.seq !== state.pointSnapshotSeq;
@@ -728,7 +865,7 @@
     if(program.error&&program.error!==lastProgramError)notice(program.error,false);
     if(!program.error&&lastProgramError)for(const id of ["progAck","wpAck"])if($(id).textContent===lastProgramError)$(id).textContent="";
     lastProgramError=program.error||"";
-    $("progLivePose").textContent = (data.arm?.feedback_deg || data.arm?.q_deg || []).map((q,i)=>"J"+(i+1)+" "+Number(q).toFixed(1)+"°").join("　") || "等待反馈";
+    $("progLivePose").textContent = (device().positionsFresh && Control.measured(data.arm) || []).map((q,i)=>"J"+(i+1)+" "+Number(q).toFixed(1)+"°").join("　") || "等待反馈";
     const busy = active();
     $("manualProgramHint").hidden = !busy;
     if (busy && !state.running) window.StationUI.releaseManual();
@@ -806,8 +943,13 @@
   $("btnProgNew").onclick = fileHandle(async () => {if(await confirmDiscard()) {$("progSearch").value="";setProgram({name:nextProgramName()},false,false);await setView(false);markDirty();$("progName").focus();$("progName").select();}});
   $("btnProgSave").onclick = fileHandle(async () => {
     const name=state.loadedName||$("progName").value.trim();if(!name)throw new Error("请填写程序名称");
-    if(state.programs.includes(name)&&name!==state.loadedName&&!await window.StationDialog.confirm({title:"覆盖已有程序？",message:"程序库中已有「"+name+"」，保存将替换其内容。",confirmText:"覆盖保存",destructive:true}))return;
-    await saveProgram(name);
+    let expected=state.loadedHash;
+    if(state.programs.includes(name)&&name!==state.loadedName){
+      // 确认框期间若另一个窗口已经改过，后端会拒绝本次覆盖。
+      expected=(await request("load",{name})).program_sha256;
+      if(!await window.StationDialog.confirm({title:"覆盖已有程序？",message:"程序库中已有「"+name+"」，保存将替换其内容。",confirmText:"覆盖保存",destructive:true}))return;
+    }
+    await saveProgram(name,expected);
   });
   $("btnProgCopyFile").onclick=()=>{
     if(active()||state.programBusy)return;
@@ -826,21 +968,33 @@
   $("btnProgDelete").onclick = fileHandle(async () => {
     const name=state.loadedName;if(!name)throw new Error("当前草稿尚未保存");
     if(!await window.StationDialog.confirm({title:"删除程序？",message:"确定删除程序「"+name+"」？此操作无法撤销。"+(state.dirty?"\n当前未保存的修改也将被放弃。":""),confirmText:"删除程序",destructive:true}))return;
-    await programTask(async()=>{await request("delete",{name});await refreshAssets();setProgram({name:nextProgramName()},false,false);fileNotice("已删除「"+name+"」");});
+    await programTask(async()=>{await request("delete",{name,program_sha256:state.loadedHash});await refreshAssets();setProgram({name:nextProgramName()},false,false);fileNotice("已删除「"+name+"」");});
   });
   $("progPreview").ontoggle=syncProgramPreview;
   $("progPreviewMode").onchange=()=>{previewKey="";updateSelectedPose();};
   $("btnProgRefresh").onclick = handle(async () => {await refreshAssets();notice("路点、轨迹和程序库已刷新");});
   $("btnProgRun").onclick = handle(() => runProgram(false));
   $("btnProgStep").onclick = handle(() => runProgram(true));
-  $("btnProgPause").onclick = handle(async () => {await request("pause");notice("已暂停并保持姿态；继续时重新执行当前步骤，轨迹回放会重新走到起点。");});
+  $("btnProgPause").onclick=handle(async()=>{await request("pause",{run_id:state.snapshot?.program?.run_id});});
   async function stopMotion() {
-    if (pointMotionActive()) finishPointMotion("stopped","正在停止运动…");
+    const motion=pointMotionActive()?state.pointMotion:null;
+    if (motion?.status==="stopping") return;
+    if (motion?.status==="preparing") {
+      finishPointMotion("cancelled","已取消前往，路点指令未发送");
+      return;
+    }
+    if (motion) {
+      motion.stopAt=Date.now();
+      finishPointMotion("stopping","已请求停止，等待实测确认…");
+    }
     try {
-      await request("stop");
-      finishPointMotion("stopped","运动已停止并保持当前位置");
-      notice("运动已停止并保持当前位置");
-    } catch (error) {finishPointMotion("error","停止请求失败："+error.message);throw error;}
+      const result=await request("stop",{run_id:state.snapshot?.program?.run_id});
+      if(motion&&motion.status==="stopping")motion.stopId=result.interruption?.id;
+      if(!active() && result.interruption?.status==="stopping")notice("已请求停止，等待实测确认");
+    } catch (error) {
+      if (motion&&state.pointMotion===motion) finishPointMotion("error","停止请求失败 "+error.message);
+      throw error;
+    }
   }
   for (const ident of ["btnProgStop","btnWpStop"]) $(ident).onclick = handle(stopMotion);
   $("btnGlobalProgramStop").onclick = handle(async () => {if(state.snapshot?.arm?.recording && !active())window.StationUI.sendImmediate({t:"rec_stop"});else await stopMotion();});
@@ -860,15 +1014,31 @@
     if (!await discardPointDraft()) {ev.target.value="";return;}
     state.pointsImporting=true;paintPoints();
     try {
-      const parsed=JSON.parse(await file.text());const points=Array.isArray(parsed)?parsed:parsed.waypoints;
+      // 直接传入 UTF-8 原文。先在浏览器 JSON.parse 会丢失重复字段，无法复核。
+      const source=new TextDecoder("utf-8",{fatal:true}).decode(await file.arrayBuffer());
       await savePoints();
-      const result=await request("points_save",{points});state.points=result.waypoints;state.pointSelection=null;state.pointMotion=null;state.pointsRevision++;state.pointsDirty=false;state.pointsSaveError=false;paintPoints();notice("路点已导入",true,"wpAck");
+      const result=await request("points_import",{source,points_sha256:state.pointsHash});
+      state.pointsHash=result.points_sha256;state.points=result.waypoints;state.pointSelection=null;state.pointMotion=null;state.pointsRevision++;state.pointsDirty=false;state.pointsSaveError=false;paintPoints();notice("路点已导入",true,"wpAck");
     } finally {state.pointsImporting=false;ev.target.value="";updatePointControls();}
   });
   $("btnWpExport").onclick = handle(async () => {
-    if(state.pointsDirty)await savePoints();
+    // 版本冲突时也能导出本地改动，避免为保留草稿先覆盖其他窗口的修改。
     const blob=new Blob([JSON.stringify({version:1,waypoints:state.points},null,2)],{type:"application/json"});
     const url=URL.createObjectURL(blob);const anchor=document.createElement("a");anchor.href=url;anchor.download="FAFU-waypoints.json";anchor.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  });
+  window.addEventListener("station:reset",()=>{
+    sessionVersion++;previewKey="";previewGeneration++;
+    for(const task of pending.values()){
+      clearTimeout(task.timer);task.reject(new Error("站控连接已变化，原操作结果未知"));
+    }
+    pending.clear();
+    if(pointMotionActive()||state.pointMotion?.status==="stopping")finishPointMotion("error","反馈中断，运动状态未知");
+    $("progLivePose").textContent="等待最新反馈";paintRunStatus(state.snapshot?.program);updateButtons();updatePointControls();
+  });
+  window.addEventListener("station:feedback-age",ev=>{
+    if(!ev.detail.positionsFresh)$("progLivePose").textContent="等待最新反馈";
+    paintRunStatus(state.snapshot?.program);
+    updateButtons();updatePointControls();syncProgramPreview();
   });
   window.addEventListener("station:snapshot", ev => snapshot(ev.detail));
   window.addEventListener("station:page", ev => {
@@ -878,7 +1048,7 @@
   });
   window.addEventListener("beforeunload", ev => {if(state.dirty||state.pointsDirty||state.sourceDirty||state.pointDraftTouched){ev.preventDefault();ev.returnValue="";}});
   setInterval(() => {
-    if (state.pointMotion?.status === "moving" && Date.now()-state.pointLastSnapshotAt > 3000) finishPointMotion("error","反馈已中断，运动状态未知，请检查连接");
+    if (["moving","stopping"].includes(state.pointMotion?.status) && Date.now()-state.pointLastSnapshotAt > 3000) finishPointMotion("error","反馈已中断，运动状态未知，请检查连接");
   }, 500);
   paintProgramLibrary();paintFileState();paintTree();paintParameters();paintPoints();syncProgramPreview();paintRunStatus();paintGlobalTask();
   if(window.StationUI.snapshot())snapshot(window.StationUI.snapshot());

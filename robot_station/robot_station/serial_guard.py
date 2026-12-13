@@ -30,3 +30,11 @@ def apply_live_arm_policy(kind: str) -> str:
             name,
         )
     return name
+
+
+def motion_permissions(snapshot: dict) -> dict:
+    """只采信运动进程在本次连接中声明的权限。网页环境与其可能不同。"""
+    flags = snapshot.get("permissions")
+    if not isinstance(flags, dict):
+        flags = {}
+    return {key: flags[key] if type(flags.get(key)) is bool else None for key in ("serial", "motion")}

@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from robot_station.adapters.fafu_sim import FakeFafuController
 from robot_station.config import StationConfig
@@ -47,6 +48,77 @@ class ServoOptsSimTests(unittest.TestCase):
         self.assertLess(abs(fake.q_rad[0] - goal[0]), 1.0)
 
 
+class TickTimingTests(unittest.TestCase):
+    def schedule(self, *, delay=0., busy=.001):
+        """控制时钟与消息时钟分开。让第二次唤醒迟到或令第二拍占时过长。"""
+        core = MotionCore(StationConfig(arm="sim", camera="mock", control_hz=100))
+        timer = SimpleNamespace(t=0.)
+        starts = []
+
+        def step(now, dt):
+            starts.append((timer.t, dt))
+            timer.t += busy if len(starts) == 2 else .001
+            if len(starts) == 4:
+                core._stop.set()
+
+        def wait(deadline):
+            timer.t = max(timer.t, deadline) + (delay if len(starts) == 1 else 0.)
+
+        with patch("robot_station.motion.time", SimpleNamespace(perf_counter=lambda: timer.t)), \
+                patch("robot_station.motion._sleep_until", wait), patch.object(core, "_step", step):
+            core._run_ticks()
+        return starts
+
+    def test_normal_ticks_do_not_drift_with_small_work_or_wakeup_jitter(self):
+        starts = self.schedule(delay=.001)
+        for (actual, _), expected in zip(starts, (0, .011, .020, .030), strict=True):
+            self.assertAlmostEqual(actual, expected)
+
+    def test_late_wakeup_does_not_batch_delayed_control_ticks(self):
+        for delay in (.009, .012, .047):
+            with self.subTest(delay=delay):
+                starts = self.schedule(delay=delay)
+                self.assertAlmostEqual(starts[1][1], .010 + delay)
+                self.assertGreaterEqual(starts[2][0] - starts[1][0], .0059)
+                self.assertAlmostEqual(starts[3][1], .010)
+
+    def test_stalled_step_does_not_immediately_repeat_after_return(self):
+        for busy in (.009, .015, .053):
+            with self.subTest(busy=busy):
+                starts = self.schedule(busy=busy)
+                self.assertGreaterEqual(starts[2][0] - starts[1][0] - busy, .00499)
+                self.assertAlmostEqual(starts[3][1], .010)
+
+    def test_interval_overruns_are_distinct_from_arm_lock_misses(self):
+        core = MotionCore(StationConfig(arm="sim", camera="mock", control_hz=50))
+        self.addCleanup(core.stop)
+        core.arm.start()
+
+        def tick(t):
+            with patch("robot_station.motion.control_now", return_value=t):
+                core._step(t, .02)
+            return core.snapshot()["control"]
+
+        first = tick(1.)
+        self.assertIsNone(first["interval_ms"])
+        self.assertIsNone(first["max_interval_ms"])
+        self.assertEqual(tick(1.03)["late_intervals"], 0)
+        last = tick(1.075)
+        self.assertEqual((last["ticks"], last["late_intervals"], last["skipped"]), (3, 1, 0))
+        self.assertAlmostEqual(last["max_interval_ms"], 45.)
+        with patch.object(core, "_arm_lock") as lock:
+            lock.acquire.return_value = False
+            blocked = tick(1.09)
+            lock.acquire.assert_called_once_with(blocking=False)
+            lock.release.assert_not_called()
+        self.assertEqual((blocked["ticks"], blocked["late_intervals"], blocked["skipped"],
+                          blocked["lock_misses"]), (3, 1, 1, 1))
+        core._arm_switching = True
+        switched = tick(1.11)
+        self.assertEqual((switched["skipped"], switched["lock_misses"]), (2, 1))
+        self.assertAlmostEqual(switched["interval_ms"], 45.)
+
+
 class WaitSnapTests(unittest.TestCase):
     def test_wait_snap_advances_with_tick(self) -> None:
         core = MotionCore(
@@ -85,17 +157,27 @@ class StreamSendTests(unittest.TestCase):
                 self.sent: list[dict] = []
                 self.called: list[dict] = []
 
-            def send(self, msg: dict) -> None:
+            def latest(self):
+                return {"connection": {"session": "web-session"}, "capabilities": {"control_protocol": 2}}
+
+            def supports_control(self):
+                from robot_station.connection import compatible_control
+                return compatible_control(self.latest()["capabilities"])
+
+            def send(self, msg: dict) -> bool:
                 self.sent.append(msg)
+                return True
 
             def call(self, msg: dict, timeout_s: float = 1.0) -> dict:
                 self.called.append(msg)
                 return {"t": "ack", "ok": True}
 
         front.motion = FakeMotion()  # type: ignore[assignment]
+        front.clients.add("c")
         self.assertIsNone(front.on_cartesian("c", [0.001, 0.0, 0.0], [0.0, 0.0, 0.0], t0=12.5))
         self.assertEqual(front.motion.called, [])
         self.assertEqual(front.motion.sent[0]["t"], "cart")
+        self.assertEqual(front.motion.sent[0]["session"], "web-session")
         self.assertEqual(front.motion.sent[0]["t0"], 12.5)
         self.assertIsNone(front.on_arm_targets("c", [0.0] * 6, 40.0, stream=True))
         self.assertTrue(front.motion.sent[-1].get("stream"))

@@ -28,6 +28,9 @@ module.exports = async function({evaluate,wait,cdp,screenshot,run,delay}) {
     assert.equal(await evaluate('document.getElementById("btnWpRun").disabled'),true);
   });
   await run("arrival is confirmed by stable measured feedback, never command acceptance",async()=>{
+    await evaluate('window.beforeWrite={arm:{online:true,moving:false,feedback_deg:[15,40,40,0,0,0],joint_serial:0}};feedback([],false,beforeWrite)');
+    await delay(180);await evaluate('feedback([],false,beforeWrite)');
+    assert.match(await motionMessage(),/正在前往/,"没有实际写入序号，即使位置重合也不能确认到位");
     await evaluate('feedback([0,40,40,0,0,0])');
     assert.match(await motionMessage(),/正在前往/);
     await evaluate('feedback([8,40,40,0,0,0],true);feedback([15,40,40,0,0,0])');

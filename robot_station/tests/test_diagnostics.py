@@ -59,3 +59,13 @@ class ConnectionDiagnosticsTests(unittest.TestCase):
         report = connection_diagnostics(StationConfig(), {"arm": {"online": True, "serial_port": "COM7"}})
         self.assertEqual(report["serial"]["configured_port"], "")
         self.assertEqual(report["serial"]["active_port"], "COM7")
+
+    def test_permissions_come_from_motion_process_and_are_unknown_until_reported(self):
+        for serial, motion in ((True, True), (True, False), (False, False)):
+            snapshot = {"permissions": {"serial": serial, "motion": motion}}
+            cfg = StationConfig(arm_allow_motion=not motion)
+            report = connection_diagnostics(cfg, snapshot, motion_connected=True)
+            self.assertEqual(report["permissions"], snapshot["permissions"])
+        for bad in ({}, {"permissions": {"serial": "false", "motion": 1}}):
+            self.assertEqual(connection_diagnostics(StationConfig(), bad)["permissions"],
+                             {"serial": None, "motion": None})

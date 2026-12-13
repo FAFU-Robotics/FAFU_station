@@ -77,6 +77,8 @@ class TrajFileTests(unittest.TestCase):
         missing = [{"t": 0.0, "pos": [0.0] * 6}, {"t": 0.2, "gpos": None}]
         self.assertFalse(gripper_motion(missing))
         barely = [{"t": 0.0, "gpos": 0.0}, {"t": 0.2, "gpos": math.radians(2.0)}]
+        self.assertTrue(gripper_motion(barely))
+        barely[1]["gpos"] = math.radians(0.0000005)
         self.assertFalse(gripper_motion(barely))
         moved = [{"t": 0.0, "gpos": math.radians(75.0)}, {"t": 0.2, "gpos": math.radians(8.0)}]
         self.assertTrue(gripper_motion(moved))
@@ -140,6 +142,38 @@ class TrajFileTests(unittest.TestCase):
                 rename_recording(str(tmp / ".." / "outside.jsonl"), "x")
             with self.assertRaises(ValueError):
                 rename_recording(new.name, "???")
+
+    def test_history_and_diagnostics_are_never_public_recordings(self):
+        with recordings_tmpdir() as tmp:
+            for folder in ("diagnostics", "workspace/trajectory_history"):
+                target = tmp/folder/"secret.jsonl"
+                target.parent.mkdir(parents=True)
+                target.write_text("{}", encoding="utf-8")
+                for name in (str(target), str(target.relative_to(tmp))):
+                    with self.assertRaises(FileNotFoundError):
+                        delete_recording(name)
+                self.assertTrue(target.is_file())
+            self.assertEqual(list_recordings(tmp), [])
+
+    def test_catalog_cache_not_authoritative_or_mutable(self):
+        import hashlib
+        with recordings_tmpdir() as tmp:
+            path = tmp/"catalog.jsonl"
+            path.write_bytes(b'{"t":3,"pos":[0,0,0,0,0,0]}\n{"t":4,"pos":[0,0,0,0,0,0]}\n')
+            item = list_recordings()[0]
+            self.assertEqual(item["s"], 1)
+            original = item["sha256"]
+            item["s"] = 999
+            with patch("robot_station.traj.read_trajectory", side_effect=AssertionError("重复解析")):
+                self.assertEqual(list_recordings()[0]["s"], 1)
+            path.write_bytes(path.read_bytes()+b"\n")
+            with self.assertRaises(ValueError):
+                delete_recording(path.name, expected_sha256=original)
+            self.assertEqual(list_recordings()[0]["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+            (tmp/"busy.jsonl.partial").touch()
+            with self.assertRaises(FileExistsError):
+                rename_recording(path.name, "busy")
+            self.assertTrue(path.is_file())
 
     def test_resolve_rejects_outside_dir(self) -> None:
         with recordings_tmpdir():

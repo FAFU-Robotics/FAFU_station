@@ -4,6 +4,7 @@ import math
 import re
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 from pathlib import Path
 
 from robot_station.adapters.fafu_kin import (
@@ -44,7 +45,7 @@ def _parse_urdf_chain(text: str) -> list[tuple[tuple[float, float, float], tuple
 
 
 def _parse_js_joints(text: str) -> list[tuple[list[float], list[float]]]:
-    chunk = text.split("var JOINTS = [", 1)[1].split("];", 1)[0]
+    chunk = text.split("var REFERENCE = [", 1)[1].split("];", 1)[0]
     found = re.findall(
         r"xyz:\s*\[([^\]]+)\].*?axis:\s*\[([^\]]+)\]",
         chunk,
@@ -214,6 +215,32 @@ class FafuKinTests(unittest.TestCase):
         self.assertGreater(xyz2[0], xyz[0] + 0.015)
         self.assertLess(abs(xyz2[0] - (xyz[0] + 0.02)), 0.002)
 
+    def test_optional_solver_does_not_truncate_or_clip_inputs_and_results(self):
+        from robot_station.adapters import fafu_tracik as optional
+        xyz, rot, _ = forward_pose([0.]*6)
+        solver = Mock()
+        with patch.object(optional, "_load_solver", return_value=solver):
+            for seed, pos in (([], xyz), ([0.]*6, xyz + [2]), ([0.]*6, [True]*3),
+                              ([0., -.1, 0., 0., 0., 0.], xyz)):
+                with self.subTest(seed=seed, pos=pos), self.assertRaises(ValueError):
+                    optional.inverse_tracik(pos, rot, seed)
+            solver.ik.assert_not_called()
+            for raw in ([0.]*7, [0.]*5, [0., -.1, 0., 0., 0., 0.], [float("nan")]*6):
+                solver.ik.return_value = raw
+                with self.subTest(raw=raw):
+                    self.assertIsNone(optional.inverse_tracik(xyz, rot, [0.]*6))
+            solver.ik.return_value = [0.]*6
+            self.assertIsNone(optional.inverse_tracik(xyz, rpy_to_matrix([0., 0., .01]), [0.]*6))
+            self.assertIsNone(optional.inverse_tracik([xyz[0]+.001, *xyz[1:]], rot, [0.]*6))
+
+    def test_position_fallback_must_not_erase_an_orientation_request(self):
+        seed = [0.] * 6
+        xyz, _, _ = forward_pose(seed)
+        with patch("robot_station.adapters.fafu_kin.inverse", side_effect=[None, seed]):
+            solved = inverse_with_fallback(xyz, seed_rad=seed, rotation=rpy_to_matrix([0., 0., .1]),
+                                           is_euler=False)
+        self.assertIsNone(solved)
+
     def test_tracik_optional_matches_station_fk(self) -> None:
         from robot_station.adapters.fafu_tracik import available, inverse_tracik
 
@@ -303,7 +330,8 @@ class FafuKinTests(unittest.TestCase):
             [0.3, math.radians(50.0), math.radians(70.0), -0.4, 0.2, -0.15],
         )
         for q in samples:
-            pin.forwardKinematics(model, data, q)
+            import numpy as np
+            pin.forwardKinematics(model, data, np.asarray(q, dtype=float))
             pin.updateFramePlacements(model, data)
             pose = data.oMf[fid]
             xyz, rot, _ = forward_pose(q)

@@ -4,7 +4,7 @@ cd /d "%~dp0"
 
 REM Live arm: select a Python that can import this SDK. Keep this file ASCII-only.
 
-set "STATION_ALLOW_LIVE_ARM=1"
+set "STATION_ALLOW_LIVE_ARM=0"
 
 if exist "%~dp0app\station_desktop.py" (
   set "APP_DIR=%~dp0app"
@@ -20,29 +20,13 @@ if exist "%APP_DIR%\urdf" (
   set "STATION_URDF_DIR=%~dp0urdf"
 )
 
-if exist "%APP_DIR%\vendor\fafu_arm_sdk\fafu_robot_python\fafu_robot_controller.py" (
-  set "FAFU_ARM_SDK=%APP_DIR%\vendor\fafu_arm_sdk"
-)
-if not defined FAFU_ARM_SDK if exist "%~dp0vendor\fafu_arm_sdk\fafu_robot_python\fafu_robot_controller.py" (
-  set "FAFU_ARM_SDK=%~dp0vendor\fafu_arm_sdk"
-)
-
-REM Portable package: run in place. Do not robocopy the tree before the window.
+REM Portable package uses the private SDK. Never let a check open the GUI.
 if exist "%~dp0runtime\python310\python.exe" goto portable
-
-if not defined FAFU_ARM_SDK if exist "%~dp0..\fafu_arm_sdk\fafu_robot_python\fafu_robot_controller.py" (
+if not defined FAFU_ARM_SDK if exist "%~dp0..\fafu_arm_sdk\fafu_robot_python" (
   set "FAFU_ARM_SDK=%~dp0..\fafu_arm_sdk"
 )
-
-if not defined FAFU_ARM_SDK (
-  if exist "D:\fafu_arm_sdk\fafu_robot_python\fafu_robot_controller.py" (
-    set "FAFU_ARM_SDK=D:\fafu_arm_sdk"
-  )
-)
-if not defined FAFU_ARM_SDK (
-  if exist "%~dp0vendor\fafu_arm_sdk\fafu_robot_python\fafu_robot_controller.py" (
-    set "FAFU_ARM_SDK=%~dp0vendor\fafu_arm_sdk"
-  )
+if not defined FAFU_ARM_SDK if exist "%APP_DIR%\vendor\fafu_arm_sdk\fafu_robot_python" (
+  set "FAFU_ARM_SDK=%APP_DIR%\vendor\fafu_arm_sdk"
 )
 
 REM Source tree: prefer Python 3.12, retaining 3.10 if its extension is available.
@@ -79,16 +63,19 @@ set "PIN=NO"
 "%STATION_PY%" -c "import pinocchio" 1>nul 2>nul
 if not errorlevel 1 set "PIN=YES"
 
+set "STATION_ALLOW_LIVE_ARM=1"
 echo Live station: STATION_ALLOW_LIVE_ARM=1  arm=fafu  allow-motion
 echo PY=%STATION_PY%
 echo pinocchio=%PIN%
 echo SDK=%FAFU_ARM_SDK%
-echo E-stop: page button or unplug USB. Clear the workspace before Enable.
+echo Software stop needs feedback. Verify the hardware emergency stop before use.
 "%STATION_PY%" -u "%DESKTOP_PY%" %*
 if errorlevel 1 pause
 exit /b %ERRORLEVEL%
 
 :portable
+set "FAFU_ARM_SDK=%APP_DIR%\vendor\fafu_arm_sdk"
+if not exist "%FAFU_ARM_SDK%\fafu_robot_python" set "FAFU_ARM_SDK=%~dp0vendor\fafu_arm_sdk"
 set "STATION_PORTABLE=1"
 set "STATION_INSTALL_ROOT=%~dp0"
 set "PYTHONNOUSERSITE=1"
@@ -103,13 +90,25 @@ if exist "%~dp0runtime\python310\Library\bin" (
 ) else (
   set "PATH=%~dp0runtime\python310;%~dp0runtime\python310\Scripts;%PATH%"
 )
+set "STATION_PY="
+call :try_python "%~dp0runtime\python310\python.exe"
+if /i "%~1"=="--check-python" (
+  if not defined STATION_PY exit /b 1
+  echo %STATION_PY%
+  exit /b 0
+)
+if defined STATION_PY (
+  set "STATION_ALLOW_LIVE_ARM=1"
+) else (
+  echo SDK preflight failed. Only simulation is available.
+)
 if exist "%~dp0install_shortcut.vbs" (
   start "" /b cscript //nologo "%~dp0install_shortcut.vbs" "%~dp0"
 )
-echo Live station: portable Python  STATION_ALLOW_LIVE_ARM=1  arm=fafu  allow-motion
+echo Portable station: STATION_ALLOW_LIVE_ARM=%STATION_ALLOW_LIVE_ARM%
 echo SDK=%FAFU_ARM_SDK%
 echo Private runtime in place. Does not change system PATH.
-echo E-stop: page button or unplug USB. Clear the workspace before Enable.
+echo Software stop needs feedback. Verify the hardware emergency stop before use.
 "%~dp0runtime\python310\python.exe" -u "%DESKTOP_PY%" %*
 if errorlevel 1 pause
 exit /b %ERRORLEVEL%
@@ -135,6 +134,6 @@ goto :eof
 :try_python
 if defined STATION_PY goto :eof
 if not exist "%~1" goto :eof
-"%~1" -c "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.argv[1]) / 'fafu_robot_python')); import fafu_motor; import fafu_robot_controller" "%FAFU_ARM_SDK%" 1>nul 2>nul
+"%~1" -B -X utf8 -c "import sys; sys.path.insert(0,sys.argv[1]); from robot_station.sdk_loader import preflight; preflight()" "%APP_DIR%\." 1>nul 2>nul
 if not errorlevel 1 set "STATION_PY=%~1"
 goto :eof

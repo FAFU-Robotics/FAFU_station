@@ -20,6 +20,18 @@ from tests.test_traj import recordings_tmpdir
 
 
 class WaypointCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_incompatible_web_client_cannot_start_motion_or_a_legacy_resume(self):
+        station = SimpleNamespace(on_command=Mock(), on_workbench=Mock(), on_estop=Mock())
+        ws = SimpleNamespace(send=AsyncMock())
+        for msg in ({"t": "path"}, {"t": "workbench", "action": "resume"}, {"t": "clear"}):
+            for bad in (None, 1, 2., "2"):
+                await _on_text(station, "c", json.dumps({**msg, "control_protocol": bad}), ws)
+                self.assertFalse(json.loads(ws.send.call_args.args[0])["ok"])
+        station.on_command.assert_not_called()
+        station.on_workbench.assert_not_called()
+        await _on_text(station, "c", '{"t":"e","control_protocol":1}', ws)
+        station.on_estop.assert_called_once()
+
     async def test_session_routed_commands_preserve_the_request_id(self):
         for error in (None, "连接会话已变化"):
             with self.subTest(error=error):
@@ -27,26 +39,23 @@ class WaypointCommandTests(unittest.IsolatedAsyncioTestCase):
                     "t": "ack", "op": "path", "ok": error is None, "error": error,
                 }))
                 ws = SimpleNamespace(send=AsyncMock())
-                command = {"t":"path", "request_id":"wp-18", "session":"test-session", "q":[[1,40,40,0,0,0]], "speed":20}
+                command = {"t":"path", "control_protocol":2, "request_id":"wp-18", "session":"test-session", "q":[[1,40,40,0,0,0]], "speed":20}
                 await _on_text(station, "operator", json.dumps(command), ws)
                 station.on_command.assert_called_once_with("operator", command)
                 reply = json.loads(ws.send.call_args.args[0])
                 self.assertEqual(reply["request_id"], "wp-18")
                 self.assertEqual(reply["ok"], error is None)
 
-    async def test_motion_acceptance_and_rejection_echo_the_request_id(self):
-        for error in (None, "请先切回 Position 再跑路点"):
-            with self.subTest(error=error):
-                station = SimpleNamespace(on_path=Mock(return_value=error))
-                ws = SimpleNamespace(send=AsyncMock())
-                await _on_text(station, "operator", json.dumps({
-                    "t": "path", "request_id": "wp-17", "q": [[1, 40, 40, 0, 0, 0]], "speed": 20,
-                }), ws)
-                station.on_path.assert_called_once_with("operator", [[1., 40., 40., 0., 0., 0.]], 20., None)
-                reply = json.loads(ws.send.call_args.args[0])
-                self.assertEqual(reply["request_id"], "wp-17")
-                self.assertEqual(reply["ok"], error is None)
-                self.assertEqual(reply["error"], error)
+    async def test_missing_session_handler_cannot_fall_back_to_an_unchecked_path(self):
+        station = SimpleNamespace(on_path=Mock())
+        ws = SimpleNamespace(send=AsyncMock())
+        await _on_text(station, "operator", json.dumps({
+            "t": "path", "control_protocol": 2, "request_id": "wp-17", "q": [[1, 40, 40, 0, 0, 0]], "speed": 20,
+        }), ws)
+        station.on_path.assert_not_called()
+        reply = json.loads(ws.send.call_args.args[0])
+        self.assertEqual(reply["request_id"], "wp-17")
+        self.assertFalse(reply["ok"])
 
 
 @unittest.skipUnless(shutil.which("node"), "node not installed")
@@ -66,7 +75,6 @@ class WaypointSimulationBrowserTests(unittest.TestCase):
             station, stop = Station(cfg), threading.Event()
             worker = threading.Thread(target=serve_http, args=(station, cfg, stop), daemon=True)
             station.start()
-            self.assertIsNone(station.on_power("test", True))
             worker.start()
             base = f"http://127.0.0.1:{port}"
             try:

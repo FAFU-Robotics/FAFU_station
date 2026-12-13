@@ -165,35 +165,3 @@ class FafuDynTests(unittest.TestCase):
             self.assertAlmostEqual(mass, LINK_MASS[i], places=6)
             for j in range(3):
                 self.assertAlmostEqual(com[j], LINK_COM[i][j], places=6)
-
-    def test_matches_pinocchio_when_installed(self) -> None:
-        try:
-            import pinocchio as pin  # type: ignore
-        except Exception:
-            self.skipTest("pinocchio 未安装")
-        from robot_station.adapters.fafu_arm import default_urdf_path, resolve_sdk_root
-
-        try:
-            resolve_sdk_root()
-        except FileNotFoundError:
-            self.skipTest("本机未安装 fafu_arm_sdk")
-        urdf = default_urdf_path()
-        self.assertIsNotNone(urdf)
-        assert urdf is not None
-        model = pin.buildModelFromUrdf(str(urdf))
-        data = model.createData()
-        gvec = model.gravity.linear.copy()
-        model.gravity.linear = [0.0, 0.0, -9.81]
-        samples = (
-            [0.0] * 6,
-            [0.0, math.radians(40.0), math.radians(40.0), 0.0, 0.0, 0.0],
-            [0.3, math.radians(50.0), math.radians(70.0), -0.4, 0.2, -0.15],
-        )
-        try:
-            for q in samples:
-                g_pin = pin.computeGeneralizedGravity(model, data, q)
-                g = gravity_torque(q)
-                for i in range(6):
-                    self.assertAlmostEqual(g[i], float(g_pin[i]), places=6)
-        finally:
-            model.gravity.linear = gvec

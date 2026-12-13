@@ -35,7 +35,7 @@ class StartupPlanTests(unittest.TestCase):
         self.assertEqual(plan.action, "attach")
         self.assertIn("复用", plan.reason)
 
-    def test_replace_kills_live(self) -> None:
+    def test_replace_requests_idle_exit(self) -> None:
         plan = plan_startup(_st(http_up=True, motion_up=True, lock_held=True), replace=True)
         self.assertEqual(plan.action, "replace_then_start")
 

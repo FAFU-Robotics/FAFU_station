@@ -19,12 +19,49 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-internal static class SingleFileLauncher
+public static class SingleFileLauncher
 {
     const string Title = "FAFU 机械臂站控";
     const string Magic = "FAFUEXE1";
     const int FooterSize = 48;
     const string StampName = ".bundle_sha256";
+
+    const string InstallMutex = @"Local\FAFUArmStation-SingleExe";
+    static readonly HashSet<string> PackageNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+        "app", "runtime", StampName, "FAFUArmStation.exe", "FAFUArmStation.ico", "Install.bat",
+        "Uninstall.bat", "install_shortcut.vbs", "Readme.txt", "StartLive.bat", "启动真机.bat"
+    };
+
+    static string InstallRoot()
+    {
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrEmpty(local) || !Path.IsPathRooted(local))
+            throw new InvalidOperationException("找不到当前用户的本地应用目录。");
+        return Path.Combine(local, "FAFUArmStation");
+    }
+
+    // 两个批处理从内存调用，与单文件安装共用互斥量、目录检查、占用检查和回滚。
+    // 目的地只能是当前用户的程序目录，不能从批处理参数指定。
+    public static string Maintain(string action, string source)
+    {
+        string dest = InstallRoot();
+        using (Mutex mutex = new Mutex(false, InstallMutex))
+        {
+            if (!mutex.WaitOne(0))
+                throw new InvalidOperationException("站控正在安装或卸载，请稍后重试。");
+            try
+            {
+                if (action == "install")
+                    ReplaceInstall(source, dest);
+                else if (action == "uninstall")
+                    RetireInstall(dest);
+                else
+                    throw new ArgumentException("未知的维护操作。");
+            }
+            finally { mutex.ReleaseMutex(); }
+        }
+        return dest;
+    }
 
     [STAThread]
     static int Main()
@@ -33,9 +70,7 @@ internal static class SingleFileLauncher
         Application.SetCompatibleTextRenderingDefault(false);
 
         string logPath = Path.Combine(Path.GetTempPath(), "fafu-station-setup.log");
-        string dest = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "FAFUArmStation");
+        string dest = InstallRoot();
         string err = null;
         bool unpacked = false;
 
@@ -43,7 +78,7 @@ internal static class SingleFileLauncher
         bool created = false;
         try
         {
-            mutex = new Mutex(true, @"Local\FAFUArmStation-SingleExe", out created);
+            mutex = new Mutex(true, InstallMutex, out created);
             if (!created)
             {
                 if (!mutex.WaitOne(180000))
@@ -130,7 +165,11 @@ internal static class SingleFileLauncher
         string hex = Hex(hash);
         string inner = Path.Combine(dest, "FAFUArmStation.exe");
         string python = Path.Combine(dest, "runtime", "python310", "python.exe");
-        if (File.Exists(inner) && File.Exists(python) && File.Exists(stampPath))
+        RequireOrdinaryDirectory(dest);
+        VerifyPayload(self, zipOffset, zipLen, hash);
+        if (File.Exists(inner) && File.Exists(python) && File.Exists(stampPath)
+            && File.Exists(Path.Combine(dest, "app", "station_desktop.py"))
+            && File.Exists(Path.Combine(dest, "app", "BUILD_ASSETS.json")))
         {
             string prev = "";
             try { prev = File.ReadAllText(stampPath, Encoding.ASCII).Trim(); } catch { }
@@ -146,7 +185,6 @@ internal static class SingleFileLauncher
         splash.SetStatus("正在安装机械臂站控（只需这一次）…");
         Application.DoEvents();
         EnsureInstallAvailable(dest);
-        VerifyPayload(self, zipOffset, zipLen, hash);
 
         string staging = Path.Combine(Path.GetTempPath(), "FAFUArmStation-unpack-" + Guid.NewGuid().ToString("N"));
         string tmpZip = staging + ".zip";
@@ -286,16 +324,54 @@ internal static class SingleFileLauncher
         }
     }
 
+    static void RequireOrdinaryDirectory(string path)
+    {
+        if (!Directory.Exists(path) && !File.Exists(path)) return;
+        FileAttributes attrs = File.GetAttributes(path);
+        if ((attrs & FileAttributes.ReparsePoint) != 0 || (attrs & FileAttributes.Directory) == 0)
+            throw new InvalidOperationException("目录类型无效或指向其他位置：" + path);
+    }
+
+    static bool HasLayout(string root)
+    {
+        return File.Exists(Path.Combine(root, "FAFUArmStation.exe"))
+            && File.Exists(Path.Combine(root, "runtime", "python310", "python.exe"))
+            && File.Exists(Path.Combine(root, "app", "station_desktop.py"));
+    }
+
     static void ReplaceInstall(string staging, string dest)
     {
         staging = Path.GetFullPath(staging).TrimEnd(Path.DirectorySeparatorChar);
         dest = Path.GetFullPath(dest).TrimEnd(Path.DirectorySeparatorChar);
-        string parent = Path.GetDirectoryName(dest);
-        if (string.IsNullOrEmpty(parent) || IsWithin(staging, dest) || IsWithin(dest, staging))
+        if (IsWithin(staging, dest) || IsWithin(dest, staging))
             throw new InvalidOperationException("安装暂存目录与目标目录不能重叠。");
-        // A payload must never replace user programs, waypoints or trajectories.
-        if (Directory.Exists(Path.Combine(staging, "recordings")) || File.Exists(Path.Combine(staging, "recordings")))
-            throw new InvalidOperationException("安装包不能包含 recordings 用户数据目录。");
+        RequireOrdinaryDirectory(staging);
+        if (!HasLayout(staging) || !File.Exists(Path.Combine(staging, "app", "BUILD_ASSETS.json")))
+            throw new InvalidOperationException("安装包缺少启动器、私有运行时、站控入口或文件清单。");
+        foreach (string child in Directory.GetFileSystemEntries(staging))
+        {
+            if (!PackageNames.Contains(Path.GetFileName(child)))
+                throw new InvalidOperationException("安装包中有非程序文件，禁止覆盖用户数据：" + child);
+            // 完整遍历以排除目录链接及误带的录制和本地配置，禁止递归跟随重解析点。
+            foreach (string file in InstallFiles(child)) { }
+        }
+        ReplaceManagedEntries(staging, dest);
+    }
+
+    static void RetireInstall(string dest)
+    {
+        dest = Path.GetFullPath(dest).TrimEnd(Path.DirectorySeparatorChar);
+        RequireOrdinaryDirectory(dest);
+        if (!HasLayout(dest))
+            throw new InvalidOperationException("未找到完整的站控安装目录，未删除文件。");
+        ReplaceManagedEntries(null, dest);
+    }
+
+    static void ReplaceManagedEntries(string staging, string dest)
+    {
+        string parent = Path.GetDirectoryName(dest);
+        if (string.IsNullOrEmpty(parent))
+            throw new InvalidOperationException("不能把磁盘根目录作为安装目录。");
         EnsureInstallAvailable(dest);
         Directory.CreateDirectory(dest);
         string backup = Path.Combine(parent, Path.GetFileName(dest) + "-previous-" + Guid.NewGuid().ToString("N"));
@@ -310,7 +386,9 @@ internal static class SingleFileLauncher
                 MoveEntry(child, Path.Combine(backup, name));
                 moved.Add(name);
             }
-            foreach (string child in Directory.GetFileSystemEntries(staging))
+            // 卸载只移出已验证的程序文件，保留 recordings 和其它非程序项。
+            string[] incoming = staging == null ? new string[0] : Directory.GetFileSystemEntries(staging);
+            foreach (string child in incoming)
             {
                 string name = Path.GetFileName(child);
                 copied.Add(name); // Track partial copies as well.
@@ -340,8 +418,7 @@ internal static class SingleFileLauncher
             throw new InvalidOperationException(
                 "更新失败，旧版文件已恢复，用户录制目录未改动。\n" + installError.Message, installError);
         }
-        // The new runtime is complete, including its stamp. A delayed antivirus
-        // handle on the backup must not turn a successful update into a failure.
+        // 旧程序已隔离。清理被占用的备份失败时保留路径，不回滚完整的新安装。
         try { Directory.Delete(backup, true); }
         catch (Exception ex)
         {
@@ -358,7 +435,7 @@ internal static class SingleFileLauncher
     static IEnumerable<string> InstallEntries(string root)
     {
         foreach (string child in Directory.GetFileSystemEntries(root))
-            if (!string.Equals(Path.GetFileName(child), "recordings", StringComparison.OrdinalIgnoreCase))
+            if (PackageNames.Contains(Path.GetFileName(child)))
                 yield return child;
     }
 
@@ -366,6 +443,13 @@ internal static class SingleFileLauncher
     {
         if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) != 0)
             throw new InvalidOperationException("安装目录中存在链接，不能自动替换：" + entry);
+        string name = Path.GetFileName(entry);
+        if (string.Equals(name, "recordings", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "workspace", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, ".selected", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(name, "station.yaml", StringComparison.OrdinalIgnoreCase)
+            || entry.EndsWith(".jsonl", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("程序目录内有旧版用户数据，请先备份并移出程序目录：" + entry);
         if (!Directory.Exists(entry))
         {
             yield return entry;
@@ -378,8 +462,14 @@ internal static class SingleFileLauncher
 
     static void EnsureInstallAvailable(string dest)
     {
+        RequireOrdinaryDirectory(dest);
         if (!Directory.Exists(dest)) return;
         string root = Path.GetFullPath(dest).TrimEnd(Path.DirectorySeparatorChar);
+        if (!HasLayout(root))
+        {
+            foreach (string entry in InstallEntries(root))
+                throw new InvalidOperationException("目标不是完整的站控安装，不能替换：" + entry);
+        }
         List<string> running = new List<string>();
         foreach (Process process in Process.GetProcesses())
         {
@@ -434,13 +524,15 @@ internal static class SingleFileLauncher
 
     static void CopyTree(string src, string dest)
     {
+        RequireOrdinaryDirectory(src);
+        RequireOrdinaryDirectory(dest);
         Directory.CreateDirectory(dest);
         foreach (string dir in Directory.GetDirectories(src))
             CopyTree(dir, Path.Combine(dest, Path.GetFileName(dir)));
         foreach (string file in Directory.GetFiles(src))
         {
             string to = Path.Combine(dest, Path.GetFileName(file));
-            File.Copy(file, to, true);
+            File.Copy(file, to, false);
         }
     }
 

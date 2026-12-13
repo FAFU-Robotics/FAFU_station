@@ -21,7 +21,8 @@
       <div class="led power-status" id="powerStatus" data-state="unknown" role="status"><span class="dot"></span><span id="powerStatusText">使能未知</span></div>
       <div class="led">指令 <b id="hzTxt">—</b></div>
       <div class="led">RTT <b id="rttTxt">—</b></div>
-      <div class="led">连接 <b id="cliTxt">0</b></div>
+      <div class="led">窗口 <b id="cliTxt">0</b></div>
+      <button type="button" class="led lease" id="btnReleaseControl" disabled>控制权未知</button>
       <div class="led">安全 <b id="safeTxt">—</b></div>
       <div class="led"><span class="dot warn" id="mockDot"></span> <span id="mockTxt">等待连接目标</span></div>
     </div>
@@ -34,13 +35,13 @@
           <div>
             <h3>指令</h3>
             <ul class="hotkey-list">
-              <li data-hot="estop"><span class="hot-keys"><kbd>Esc</kbd></span><span>急停（刹车模式）</span></li>
+              <li data-hot="estop"><span class="hot-keys"><kbd>Esc</kbd></span><span>请求软件急停</span></li>
               <li data-hot="clear"><span class="hot-keys"><kbd>U</kbd></span><span>解除急停</span></li>
               <li data-hot="home"><span class="hot-keys"><kbd>H</kbd></span><span>复位回零</span></li>
               <li data-hot="send"><span class="hot-keys"><kbd>Enter</kbd></span><span>发送位置</span></li>
               <li data-hot="enable"><span class="hot-keys"><kbd>P</kbd></span><span>使能</span></li>
               <li data-hot="disable"><span class="hot-keys"><kbd>L</kbd></span><span>去使能</span></li>
-              <li data-hot="grip-toggle"><span class="hot-keys"><kbd>空格</kbd></span><span>夹爪开 / 合（按当前状态切换）</span></li>
+              <li data-hot="grip-toggle"><span class="hot-keys"><kbd>空格</kbd></span><span>夹爪开 / 合（中间角度请用开合按钮）</span></li>
               <li data-hot="follow"><span class="hot-keys"><kbd>F</kbd></span><span>实时跟随开/关</span></li>
               <li data-hot="joint"><span class="hot-keys"><kbd>J</kbd></span><span>关节空间</span></li>
               <li data-hot="cartspace"><span class="hot-keys"><kbd>T</kbd></span><span>笛卡尔空间</span></li>
@@ -64,7 +65,7 @@
     <button class="ok" type="button" id="btnClear" data-hot="clear" data-idle="解除急停">解除急停</button>
     <button class="danger estop" type="button" id="btnEstop" data-hot="estop" data-idle="急停 ESTOP">急停 ESTOP</button>
   </div>
-  <div class="banner" id="estopBanner">急停已锁存。电机已切入刹车（无保持力矩，抬着的臂可能下沉）。可点「复位」受控回零；其它运动请先「解除急停」。</div>
+  <div class="banner" id="estopBanner" role="alert"></div>
   <div class="banner collect on" id="collectBanner">等待设备状态，请在「总览与连接」选择目标并连接。</div>
   <nav class="navtabs" id="navTabs" aria-label="主导航">
     <a href="#/home" data-group="home">总览与连接</a>
@@ -182,22 +183,23 @@
               <button type="button" id="btnHome" data-hot="home" data-idle="复位">复位</button>
             </div>
             <div class="grip-row">
-              <span>夹爪 · J7</span>
+              <label for="gripDeg">M7 目标</label>
               <input id="gripRange" type="range" min="8" max="75" step="0.5" value="75"/>
               <input id="gripDeg" type="number" step="0.5" value="75"/>
               <span>deg</span>
             </div>
             <div class="grip-row">
-              <span>夹持力矩</span>
-              <input id="gripEffortRange" type="range" min="50" max="800" step="10" value="300"/>
-              <input id="gripEffort" type="number" min="50" max="800" step="10" value="300"/>
+              <label for="gripEffort">力矩上限</label>
+              <input id="gripEffortRange" type="range" min="50" max="800" step="1" value="300"/>
+              <input id="gripEffort" type="number" min="50" max="800" step="1" value="300"/>
               <span id="gripEffortUnit">raw</span>
             </div>
             <div class="row" style="margin-top:8px">
               <button class="ok" type="button" id="btnGripOpen" data-hot="grip-open" data-idle="打开">打开</button>
               <button type="button" id="btnGripClose" data-hot="grip-close" data-idle="闭合">闭合</button>
             </div>
-            <p class="hint">夹持力矩为原始上限值；Nm 估算跟随已连接电机的型号。键盘 <kbd>空格</kbd> 按当前状态切换开/合。易碎物可把力矩降到 80–120。</p>
+            <p class="grip-feedback" id="gripFeedback" role="status">等待夹爪反馈</p>
+            <p class="hint">力矩上限以 raw 设置。角度到位或接触均不能单独证明夹紧工件。</p>
             <p class="hint" id="armAck"></p>
           </div>
 
@@ -220,7 +222,7 @@
         </div>
           <div class="card" id="panel-kb">
             <h2>键盘控制 · 笛卡尔</h2>
-            <p class="hint" style="margin-top:0">按住 W/S、A/D、Q/E 平移末端，1–6 调整姿态，松开停止。<kbd>空格</kbd> 切换夹爪，其他操作见顶栏「快捷键」。</p>
+            <p class="hint" style="margin-top:0">按住 W/S、A/D、Q/E 平移末端，1–6 调整姿态，松开请求停止。<kbd>空格</kbd> 切换夹爪，其他操作见顶栏「快捷键」。</p>
             <div class="kb-map">
               <div><kbd>W</kbd>/<kbd>S</kbd> <span data-axis="x">X</span> 前后</div>
               <div><kbd>A</kbd>/<kbd>D</kbd> <span data-axis="y">Y</span> 左右</div>
@@ -228,7 +230,7 @@
               <div><kbd>1</kbd>/<kbd>2</kbd> <span data-axis="r">R</span>　<kbd>3</kbd>/<kbd>4</kbd> <span data-axis="p">P</span>　<kbd>5</kbd>/<kbd>6</kbd> <span data-axis="yaw">Y</span></div>
               <div><kbd>空格</kbd> 夹爪开 / 合</div>
             </div>
-            <p class="hint" id="kbAck">松开按键停止，快捷键仅在手动控制页生效。</p>
+            <p class="hint" id="kbAck">松开按键请求停止，快捷键仅在手动控制页生效。</p>
           </div>
         </div>
         <div class="arm-col">
@@ -281,7 +283,7 @@
           <button type="button" id="btnTrajNew" class="primary traj-new">＋ 新建录制</button>
           <input id="trajSearch" type="search" placeholder="搜索轨迹…" aria-label="搜索轨迹"/>
           <div id="trajLibrary" class="traj-files" role="listbox" aria-label="轨迹文件"></div>
-          <div class="traj-file-actions"><input id="trajLibraryName" aria-label="轨迹文件名称" placeholder="选择文件后可重命名" maxlength="96"/><div class="row"><button type="button" id="btnRecRename">重命名</button><button type="button" id="btnTrajCopy">创建副本</button><button type="button" id="btnRecDelete" class="destructive">删除</button></div></div>
+          <div class="traj-file-actions"><p class="hint" id="trajChannel"></p><button id="btnTrajMigrate" type="button" hidden>另存仅关节副本</button><input id="trajLibraryName" aria-label="轨迹文件名称" placeholder="选择文件后可重命名" maxlength="96"/><div class="row"><button type="button" id="btnRecRename">重命名</button><button type="button" id="btnTrajCopy">创建副本</button><button type="button" id="btnRecDelete" class="destructive">删除</button></div></div>
           <p class="hint">文件保存在本机。编辑和续录均保留原文件。</p>
         </aside>
         <div class="traj-main">
@@ -309,13 +311,14 @@
           <div class="card" id="panel-traj"><div class="section-bar"><h2>录制动作</h2><span id="trajRecordKind">新建录制</span></div>
             <label for="trajRecordName">录制名称</label><input id="trajRecordName" placeholder="留空则按时间命名" maxlength="96"/>
             <label for="trajInputMode">动作输入方式</label><select id="trajInputMode"><option value="drag">手动拖臂 · 重力补偿</option><option value="soft">界面操控 · 位置控制</option></select>
+            <label class="traj-record-grip"><input id="trajRecordGrip" type="checkbox" checked/>新录制包含夹爪实测</label>
             <p id="trajInputHint" class="hint"></p>
             <button type="button" id="btnRecStart" class="traj-record">● 开始录制</button>
             <p id="trajRecordStatus" class="hint" aria-live="polite">准备好后开始，停止时自动保存。</p>
             <a class="button-link" href="#/arm/control">打开手动控制 →</a>
-            <details class="traj-mode-help"><summary>两种输入方式有什么区别？</summary><p>两者都按时间记录关节角、速度和夹爪。手动拖臂会启用重力补偿，由你扶住并拖动机械臂；界面操控使用位置控制，通过关节滑条或笛卡尔操作生成动作。仿真臂通过滑条示教。</p><p>录制会跨页面继续，顶部状态栏可随时停止。</p></details>
+            <details class="traj-mode-help"><summary>两种输入方式有什么区别？</summary><p>两种输入方式都记录关节角和速度，夹爪实测按选项采集。手动拖臂会请求重力补偿，请核实模型、负载和模式回读。界面操控使用位置控制。仿真拖动需单独开启。</p><p>录制会跨页面继续，顶部状态栏可随时停止。</p></details>
           </div>
-          <div class="card traj-continuation"><h2>继续录制</h2><p class="hint">先移动机械臂到轨迹末点，再录制后续动作；结果另存为新轨迹。</p><div class="traj-stack"><button type="button" id="btnTrajEndpoint" class="traj-motion-hold" aria-pressed="false" aria-describedby="trajEndpointStatus"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19h16M7 19v-5l5-4-3-5 4-2 5 8-5 4v4M18 11l3 2-2 3"/><circle cx="12" cy="10" r="1.5"/></svg><span id="trajEndpointLabel">按住移动到末点</span><small>10°/s</small></button><button type="button" id="btnTrajContinue" class="primary traj-continue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="12" r="5" fill="currentColor" stroke="none"/><path d="M19 8v8M15 12h8"/></svg><span>继续录制轨迹</span></button></div><p class="hint" id="trajEndpointStatus" role="status">按住时机械臂运动，松开立即停止。</p><p class="hint">关节与夹爪均接近末点（误差 ≤ 3°）后可续录。</p></div>
+          <div class="card traj-continuation"><h2>继续录制</h2><p class="hint">先对齐轨迹末点。续录沿用原有动作通道，结果另存为新轨迹。</p><div class="traj-stack"><button type="button" id="btnTrajEndpoint" class="traj-motion-hold" aria-pressed="false" aria-describedby="trajEndpointStatus"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19h16M7 19v-5l5-4-3-5 4-2 5 8-5 4v4M18 11l3 2-2 3"/><circle cx="12" cy="10" r="1.5"/></svg><span id="trajEndpointLabel">按住移动到末点</span><small>10°/s</small></button><button type="button" id="btnTrajContinue" class="primary traj-continue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="9" cy="12" r="5" fill="currentColor" stroke="none"/><path d="M19 8v8M15 12h8"/></svg><span>继续录制轨迹</span></button></div><p class="hint" id="trajEndpointStatus" role="status">按住时机械臂运动，松开请求停止。</p><p class="hint">关节误差须 ≤ 0.25°。含夹爪动作的轨迹还需夹爪误差 ≤ 1.5°，静止后才能续录。</p></div>
           <div class="card traj-execution"><h2>机械臂执行</h2><p class="hint">使用已保存的文件。先缓慢到起点，再按轨迹执行。</p><div class="traj-exec-settings"><label>回放倍率<select id="trajRobotRate"><option value="0.5" selected>0.5×</option><option value="0.75">0.75×</option><option value="1">1×</option></select></label><label>起点速度 / °/s<input id="trajApproachSpeed" type="number" min="5" max="30" value="10"/></label></div><button id="btnTrajExecute" type="button" class="ok">▷ 执行已保存轨迹</button><button id="btnTrajStop" type="button" class="destructive" hidden>■ 停止执行</button><p id="trajExecutionHint" class="hint">编辑草稿需先保存后执行。</p></div>
         </aside>
       </div>
@@ -323,7 +326,7 @@
     <section class="page" id="page-program"><div class="page-head"><h1>程序</h1><p>像编辑操作步骤一样编程：添加动作、选择路点、设置参数，再逐步验证。</p></div>
       <div class="program-layout"><aside class="card program-library" aria-label="程序文件管理"><div class="section-bar"><h2>程序</h2><button type="button" id="btnProgNew" class="ghost">＋ 新建</button></div><div class="program-current"><label for="progName">正在编辑</label><input id="progName" value="程序_1" maxlength="64" aria-label="程序名称"/><span id="progDirty" class="program-save-state" role="status">新程序 · 尚未保存</span><button type="button" id="btnProgSave" class="primary">保存程序</button><div class="program-file-actions"><button type="button" id="btnProgCopyFile">另存副本…</button><button type="button" id="btnProgDelete" class="destructive-subtle">删除程序</button></div><p id="progFileNotice" class="program-file-notice" role="status"></p></div><details class="program-saved" open><summary>已保存的程序 <span id="progLibraryCount">0 个</span></summary><input id="progSearch" type="search" placeholder="搜索程序…" aria-label="搜索程序"/><div id="progLibrary" class="program-files" role="listbox" aria-label="已保存的程序"></div></details></aside><div class="program-editor">
       <div class="program-view-tabs"><button type="button" id="btnProgTree" class="on">程序树</button><button type="button" id="btnProgScript">脚本</button><button type="button" id="btnProgRefresh">刷新路点与轨迹</button></div>
-      <div class="execution-bar program-execution" id="progExecution" data-status="idle" aria-label="程序执行"><div class="program-run-summary"><span class="program-run-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path id="progRunIconPath" d="M10 3a7 7 0 1 0 0 14a7 7 0 1 0 0-14M10 7v3l2 2"/></svg></span><div class="program-run-copy"><div class="program-run-heading"><span class="run-state" id="progRunState" role="status">就绪</span><span id="progRunName" class="program-run-name"></span></div><div class="program-run-meta"><span id="progCurrentStep">点击运行，或用单步逐项验证</span><span id="progProgress" hidden></span></div></div></div><div class="program-run-controls"><label class="program-speed">速度 <input id="progSpeedScale" type="range" min="10" max="100" value="100"/><span id="progSpeedLabel">100%</span></label><button type="button" id="btnProgRun" class="primary">▶ 运行</button><button type="button" id="btnProgPause" class="program-pause" hidden>Ⅱ 暂停</button><button type="button" id="btnProgStep">单步</button><button type="button" id="btnProgStop" class="destructive" hidden>■ 停止</button></div></div>
+      <div class="execution-bar program-execution" id="progExecution" data-status="idle" aria-label="程序执行"><div class="program-run-summary"><span class="program-run-icon" aria-hidden="true"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path id="progRunIconPath" d="M10 3a7 7 0 1 0 0 14a7 7 0 1 0 0-14M10 7v3l2 2"/></svg></span><div class="program-run-copy"><div class="program-run-heading"><span class="run-state" id="progRunState" role="status">就绪</span><span id="progRunName" class="program-run-name"></span></div><div class="program-run-meta"><span id="progCurrentStep">点击运行，或用单步逐项验证</span><span id="progProgress" hidden></span></div><span id="progEvidence" class="program-evidence" hidden></span></div></div><div class="program-run-controls"><label class="program-speed">速度 <input id="progSpeedScale" type="range" min="10" max="100" value="100"/><span id="progSpeedLabel">100%</span></label><button type="button" id="btnProgRun" class="primary">▶ 运行</button><button type="button" id="btnProgPause" class="program-pause" hidden>Ⅱ 暂停</button><button type="button" id="btnProgStep">单步</button><button type="button" id="btnProgStop" class="destructive" hidden>■ 停止</button></div></div>
       <div class="program-workspace" id="programWorkspace">
         <div class="card program-tree-card"><div class="section-bar"><div><h2>程序步骤</h2><span id="progNodeCount" class="hint">0 步</span></div><button type="button" id="btnProgAdd" class="primary">＋ 在程序末尾添加</button></div>
           <div class="row tree-tools" role="toolbar" aria-label="编辑所选步骤"><button type="button" id="btnProgUp" title="上移" aria-label="上移步骤">↑</button><button type="button" id="btnProgDown" title="下移" aria-label="下移步骤">↓</button><button type="button" id="btnProgCopy" class="primary">复制</button><button type="button" id="btnProgRemove" class="destructive">删除步骤</button><button type="button" id="btnProgUndo" class="tree-undo">撤销</button></div>
@@ -352,6 +355,7 @@
 <script src="/static/js/notifications.js"></script>
 <script src="/static/vendor/three.min.js"></script>
 <script src="/static/js/arm3d.js"></script>
+<script src="/static/js/control-state.js"></script>
 <script src="/static/js/cmdqueue.js"></script>
 <script src="/static/js/app.js"></script>
 <script src="/static/js/connections.js"></script>

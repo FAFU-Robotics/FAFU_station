@@ -40,7 +40,7 @@ class FafuSimTests(unittest.TestCase):
         self.assertEqual(fake.kwargs.get("gripper_motor_id"), 7)
         self.assertTrue(fake.closed)
         self.assertEqual(_motion_calls(fake), [])
-        self.assertIn("get_joint_values", fake.calls)
+        self.assertGreater(fake._sample_seq, 0)
         self.assertIn("close_connection", fake.calls)
 
     def test_rad_to_deg_and_fault_bits(self) -> None:
@@ -100,7 +100,7 @@ class FafuSimTests(unittest.TestCase):
             core.on_estop("sim")
             fake = FakeFafuController.last
             assert fake is not None
-            self.assertGreater(fake.calls.count("get_joint_values"), 3)
+            self.assertGreater(fake._sample_seq, 3)
             self.assertEqual(_motion_calls(fake), [])
             self.assertNotIn("enable", fake.calls)
             self.assertNotIn("brake", fake.calls)
@@ -139,7 +139,9 @@ class FafuSimTests(unittest.TestCase):
             self.assertFalse(motors[3]["online"])
             self.assertTrue(motors[1]["online"])
             self.assertTrue(motors[7]["online"])
-            self.assertTrue(snap.enabled)
+            self.assertFalse(snap.enabled)
+            self.assertIsNone(snap.feedback_deg)
+            self.assertFalse(snap.command_enabled)
         finally:
             arm.stop()
 
@@ -174,10 +176,9 @@ class FafuSimTests(unittest.TestCase):
             assert fake is not None
             fake._missing_motors = [7]
             self.assertIsNone(arm.set_powered(True))
-            fake.enable()
             snap = arm.poll()
             self.assertTrue(snap.enabled)
-            self.assertEqual(list(fake._cfg.motor_ids), [1, 2, 3, 4, 5, 6])
+            self.assertEqual(list(fake._cfg.motor_ids), [1, 2, 3, 4, 5, 6, 7])
             self.assertIsNone(arm.apply_targets([12.0, 40.0, 40.0, 0.0, 0.0, 0.0], 40.0))
             err = arm.set_gripper_open(True)
             self.assertIsNotNone(err)
@@ -185,7 +186,7 @@ class FafuSimTests(unittest.TestCase):
         finally:
             arm.stop()
 
-    def test_vendor_enable_noise_cleared_when_joints_enabled(self) -> None:
+    def test_writer_error_not_cleared_by_enabled_feedback(self) -> None:
         core = MotionCore(
             StationConfig(arm="sim", open_browser=False, control_hz=50, watchdog_s=2.0)
         )
@@ -199,34 +200,32 @@ class FafuSimTests(unittest.TestCase):
                 "使能失败: enable failed even after motor_reset; check the diagnostic above."
             )
             core.arm._writer_err = core._cmd_err
-            deadline = time.monotonic() + 1.2
-            while time.monotonic() < deadline:
-                err = str(core.snapshot().get("cmd_err") or "")
-                if "motor_reset" not in err.lower() and "使能失败" not in err:
-                    break
-                time.sleep(0.04)
-            err = str(core.snapshot().get("cmd_err") or "")
-            self.assertNotIn("motor_reset", err.lower(), err)
-            self.assertNotIn("使能失败", err)
-            self.assertTrue(core.snapshot()["arm"]["enabled"])
+            seq = core.snapshot()["seq"]
+            core.wait_snap(seq, 1)
+            _, latest = core.wait_snap(seq+1, 1)
+            self.assertIn("motor_reset", latest["cmd_err"])
+            self.assertTrue(latest["arm"]["enabled"])
+            self.assertFalse(latest["arm"]["command_enabled"])
+            self.assertIsNotNone(core.on_home("a", 20))
         finally:
             core.stop()
 
-    def test_enable_succeeds_without_one_joint(self) -> None:
+    def test_enable_refused_without_one_joint(self) -> None:
         arm = FafuArm(required=True, allow_motion=True, controller_cls=FakeFafuController)
         arm.start()
         try:
             fake = FakeFafuController.last
             assert fake is not None
             fake._missing_motors = [3]
-            self.assertIsNone(arm.set_powered(True))
+            self.assertIn("J3", arm.set_powered(True))
             snap = arm.poll()
-            self.assertTrue(snap.enabled)
-            self.assertNotIn(3, [int(m) for m in fake._cfg.motor_ids])
+            self.assertFalse(snap.enabled)
+            self.assertNotIn("enable", fake.calls)
+            self.assertIn(3, [int(m) for m in fake._cfg.motor_ids])
             motors = {int(m["id"]): m for m in (snap.motors or [])}
             self.assertFalse(motors[3]["online"])
             self.assertTrue(motors[1]["online"])
-            self.assertIsNone(arm.apply_targets([12.0, 40.0, 40.0, 0.0, 0.0, 0.0], 40.0))
+            self.assertIsNotNone(arm.apply_targets([12.0, 40.0, 40.0, 0.0, 0.0, 0.0], 40.0))
         finally:
             arm.stop()
 
@@ -239,448 +238,29 @@ class FafuSimTests(unittest.TestCase):
             fake._missing_motors = [1, 2, 3, 4, 5, 6, 7]
             err = arm.set_powered(True)
             self.assertIsNotNone(err)
-            self.assertIn("没有在线", err or "")
+            self.assertIn("J1 离线", err or "")
         finally:
             arm.stop()
 
-    def test_soft_precheck_warns_instead_of_raising(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _with_soft_precheck
-
-        class Dummy:
-            def _precheck_communication(self) -> None:
-                raise RuntimeError("motors [7] did not respond within 500ms")
-
-        wrapped = _with_soft_precheck(Dummy)
-        obj = wrapped.__new__(wrapped)
-        obj._ht = SimpleNamespace(read_motor_state=lambda mid, _t: None if int(mid) == 7 else object())
-        obj._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6, 7])
-        obj._precheck_communication()
-        self.assertEqual(obj._missing_motors, [7])
-        self.assertEqual(list(obj._cfg.motor_ids), [1, 2, 3, 4, 5, 6])
-
-    def test_overlay_joint_timeout_does_not_fail_construct(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _uses_controlled_motors, _with_soft_precheck
-
-        class OverlayLike:
-            def _controlled_motor_ids(self) -> list[int]:
-                return [1, 2, 3, 4, 5, 6]
-
-            def __init__(self, **_kwargs: object) -> None:
-                self._ht = SimpleNamespace(read_motor_state=lambda *_a, **_k: None)
-                self._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6])
-                self._gripper_motor_id = 7
-                self._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-                self._precheck_communication()
-
-            def _precheck_communication(self) -> None:
-                raise RuntimeError(
-                    "motors [1, 2, 3, 4, 5, 6] did not respond within 500ms; "
-                    "check power, wiring and motor IDs"
-                )
-
-        self.assertTrue(_uses_controlled_motors(OverlayLike))
-        obj = _with_soft_precheck(OverlayLike)()
-        self.assertEqual(list(getattr(obj, "_missing_motors", []) or []), [])
-
-    def test_wrapped_enable_skips_gripper_but_keeps_noop_frame_slot(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _with_soft_precheck
-
-        switched: list[int] = []
-
-        class Motor:
-            def __init__(self, mode: int = 0) -> None:
-                self.mode = mode
-                self.online = True
-
-        cache = {i: Motor(0) for i in range(1, 8)}
-
-        class Ht:
-            def read_motor_state(self, mid: int, _t: float) -> Motor | None:
-                return cache.get(int(mid))
-
-            def get_cached_state(self, mid: int) -> Motor | None:
-                return cache.get(int(mid))
-
-            def set_motor_mode(self, mid: int, mode: int) -> Motor:
-                if int(mid) == 7:
-                    raise AssertionError("must not enable gripper")
-                switched.append(int(mid))
-                cache[int(mid)] = Motor(mode)
-                return cache[int(mid)]
-
-            def motor_reset(self, mid: int) -> None:
-                raise AssertionError(f"must not reset motor {mid}")
-
-        class Dummy:
-            MODE_POSITION = 0x0A
-
-            def _precheck_communication(self) -> None:
-                raise RuntimeError("motors [7] did not respond within 500ms")
-
-            def _set_state(self, new: object) -> None:
-                self._state = new
-
-            def get_motor_states(self, prefer_cache: bool = True) -> dict[int, Motor]:
-                return dict(cache)
-
-            def enable(self, **_k: object) -> None:
-                raise AssertionError("vendor enable must not run")
-
-            def servo_start(self, opts: object = None) -> None:
-                self.servo_slots = int(max(self._cfg.motor_ids))
-                self._servo_max_motor_id = self.servo_slots
-                self.started = True
-
-        class St:
-            value = "disabled"
-            IDLE = "idle"
-
-        wrapped = _with_soft_precheck(Dummy)
-        obj = wrapped.__new__(wrapped)
-        obj._ht = Ht()
-        obj._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6, 7])
-        obj._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-        obj._gripper_motor_id = 7
-        obj._state = St()
-        obj._precheck_communication()
-        obj.enable()
-        self.assertNotIn(7, switched)
-        self.assertEqual(sorted(set(switched)), [1, 2, 3, 4, 5, 6])
-        self.assertTrue(obj.is_enabled)
-        obj.servo_start()
-        self.assertTrue(obj.started)
-        self.assertEqual(obj.servo_slots, 6)
-        # 0x8090 is still an arm-only command, but M7 needs an explicit
-        # NAN/no-op slot. Otherwise the 48-byte CAN-FD padding is parsed by
-        # some gripper firmware as an M7 command on every servo tick.
-        self.assertEqual(obj._servo_max_motor_id, 7)
-        self.assertEqual(obj._servo_mit_max_motor_id, 6)
-        self.assertNotIn(7, list(obj._cfg.motor_ids))
-
-    def test_silent_gripper_dropped_before_vendor_enable(self) -> None:
-        from robot_station.adapters.fafu_arm import _install_gripper_offline_gate
-
-        class Ht:
-            def get_cached_state(self, mid: int) -> object | None:
-                return None if int(mid) == 7 else object()
-
-            def start_state_polling(self, ids: list[int], _hz: float) -> None:
-                self.polled = [int(x) for x in ids]
-
-        class Dummy:
-            def enable(self, **_k: object) -> None:
-                ids = list(self._joint_motor_ids)
-                if self._has_gripper and self._gripper_online:
-                    ids.append(int(self._gripper_motor_id))
-                if 7 in ids:
-                    raise RuntimeError(
-                        "enable failed even after motor_reset; check the diagnostic above."
-                    )
-                self.ok = True
-
-            def servo_start(self, opts: object = None) -> None:
-                self.enable()
-                self.started = True
-
-        gated = _install_gripper_offline_gate(Dummy)
-        obj = gated.__new__(Dummy)
-        obj._ht = Ht()
-        obj._has_gripper = True
-        obj._gripper_online = True
-        obj._gripper_motor_id = 7
-        obj._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-        obj._missing_motors = []
-        obj.enable()
-        self.assertFalse(obj._gripper_online)
-        self.assertTrue(obj.ok)
-        obj.servo_start()
-        self.assertTrue(obj.started)
-        self.assertIn(7, obj._missing_motors)
-
-    def test_faulted_gripper_dropped_before_vendor_enable(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _install_gripper_offline_gate
-
-        class Ht:
-            def get_cached_state(self, mid: int) -> object | None:
-                if int(mid) == 7:
-                    return SimpleNamespace(online=False, fault=1, mode=0)
-                return SimpleNamespace(online=True, fault=0, mode=0x0A)
-
-            def start_state_polling(self, ids: list[int], _hz: float) -> None:
-                self.polled = [int(x) for x in ids]
-
-        class Dummy:
-            def enable(self, **_k: object) -> None:
-                ids = list(self._joint_motor_ids)
-                if self._has_gripper and self._gripper_online:
-                    ids.append(int(self._gripper_motor_id))
-                if 7 in ids:
-                    raise RuntimeError(
-                        "enable failed even after motor_reset; check the diagnostic above."
-                    )
-                self.ok = True
-
-            def servo_start(self, opts: object = None) -> None:
-                if not self._gripper_online:
-                    self.ok = True
-                    self.started = True
-                    self._servo_max_motor_id = max(self._joint_motor_ids)
-                    return
-                self.enable()
-                self.started = True
-
-        gated = _install_gripper_offline_gate(Dummy)
-        obj = gated.__new__(Dummy)
-        obj._ht = Ht()
-        obj._has_gripper = True
-        obj._gripper_online = True
-        obj._gripper_motor_id = 7
-        obj._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-        obj._missing_motors = []
-        obj._station_offline_ids = [7]
-        obj.servo_start()
-        self.assertFalse(obj._gripper_online)
-        self.assertTrue(obj.ok)
-        self.assertTrue(obj.started)
-        self.assertEqual(obj._servo_max_motor_id, 6)
-
-    def test_stream_link_ok_ignores_silent_gripper(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _with_soft_precheck
-
-        class Motor:
-            def __init__(self, mode: int = 0x0A) -> None:
-                self.mode = mode
-
-        cache = {i: Motor() for i in range(1, 7)}
-
-        class Stats:
-            last_rx_age_ms = 50.0
-
-        class Ht:
-            def is_async_rx(self) -> bool:
-                return True
-
-            def get_stats(self) -> Stats:
-                return Stats()
-
-            def get_cached_state(self, mid: int) -> Motor | None:
-                return cache.get(int(mid))
-
-        class Dummy:
-            MODE_POSITION = 0x0A
-            _dead_rx_timeout_ms = 500.0
-
-            def _enter_dead(self, reason: str) -> None:
-                raise AssertionError(f"must not latch DEAD: {reason}")
-
-            def _stream_link_ok(self) -> bool:
-                self._enter_dead("no CAN RX for 5000 ms")
-                return False
-
-        wrapped = _with_soft_precheck(Dummy)
-        obj = wrapped.__new__(wrapped)
-        obj._ht = Ht()
-        obj._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6, 7])
-        obj._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-        obj._gripper_motor_id = 7
-        obj._missing_motors = [7]
-        self.assertTrue(obj._stream_link_ok())
-
-    def test_stream_link_ok_false_when_usb_silent(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _with_soft_precheck
-
-        class Motor:
-            def __init__(self, mode: int = 0x0A) -> None:
-                self.mode = mode
-
-        cache = {i: Motor() for i in range(1, 7)}
-        dead: list[str] = []
-
-        class Stats:
-            last_rx_age_ms = 5000.0
-
-        class Ht:
-            def is_async_rx(self) -> bool:
-                return True
-
-            def get_stats(self) -> Stats:
-                return Stats()
-
-            def get_cached_state(self, mid: int) -> Motor | None:
-                return cache.get(int(mid))
-
-        class Dummy:
-            MODE_POSITION = 0x0A
-            _dead_rx_timeout_ms = 500.0
-
-            def _enter_dead(self, reason: str) -> None:
-                dead.append(reason)
-
-            def _stream_link_ok(self) -> bool:
-                self._enter_dead("vendor would latch DEAD")
-                return False
-
-        wrapped = _with_soft_precheck(Dummy)
-        obj = wrapped.__new__(wrapped)
-        obj._ht = Ht()
-        obj._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6, 7])
-        obj._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-        obj._gripper_motor_id = 7
-        obj._missing_motors = [7]
-        obj._station_had_rx = True
-        self.assertFalse(obj._stream_link_ok())
-        self.assertTrue(dead)
-
-    def test_stream_link_ok_when_driver_never_rx(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _with_soft_precheck
-
-        class Stats:
-            last_rx_age_ms = -1.0
-
-        class Ht:
-            def is_async_rx(self) -> bool:
-                return True
-
-            def get_stats(self) -> Stats:
-                return Stats()
-
-            def get_cached_state(self, _mid: int) -> None:
-                return None
-
-        class Dummy:
-            MODE_POSITION = 0x0A
-            _dead_rx_timeout_ms = 500.0
-
-            def _enter_dead(self, reason: str) -> None:
-                raise AssertionError(f"never-RX must not latch DEAD: {reason}")
-
-            def _stream_link_ok(self) -> bool:
-                self._enter_dead("vendor would latch DEAD")
-                return False
-
-        wrapped = _with_soft_precheck(Dummy)
-        obj = wrapped.__new__(wrapped)
-        obj._ht = Ht()
-        obj._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6, 7])
-        obj._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-        obj._gripper_motor_id = 7
-        obj._missing_motors = []
-        self.assertTrue(obj._stream_link_ok())
-        self.assertFalse(bool(getattr(obj, "_station_had_rx", False)))
-
-    def test_vendor_enable_impl_does_not_reset_offline_gripper(self) -> None:
-        """SDK enable() calls _enable_impl on every cfg.motor_ids, including M7."""
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _with_soft_precheck
-
-        switched: list[int] = []
-
-        class Motor:
-            def __init__(self, mode: int = 0) -> None:
-                self.mode = mode
-                self.online = True
-
-        cache = {i: Motor(0) for i in range(1, 7)}
-
-        class Ht:
-            def read_motor_state(self, mid: int, _t: float) -> Motor | None:
-                if int(mid) == 7:
-                    return None
-                return cache.get(int(mid))
-
-            def get_cached_state(self, mid: int) -> Motor | None:
-                return cache.get(int(mid))
-
-            def set_motor_mode(self, mid: int, mode: int) -> Motor:
-                if int(mid) == 7:
-                    raise AssertionError("must not enable gripper")
-                switched.append(int(mid))
-                cache[int(mid)] = Motor(mode)
-                return cache[int(mid)]
-
-            def motor_reset(self, mid: int) -> None:
-                raise AssertionError(f"must not reset motor {mid}")
-
-        class Dummy:
-            MODE_POSITION = 0x0A
-
-            def _precheck_communication(self) -> None:
-                return
-
-            def _set_state(self, new: object) -> None:
-                self._state = new
-
-            def get_motor_states(self, prefer_cache: bool = True) -> dict[int, Motor]:
-                return dict(cache)
-
-            def enable(self, *, allow_motor_reset: bool = True) -> None:
-                self._enable_impl(allow_motor_reset=allow_motor_reset)
-
-            def _enable_impl(self, *, allow_motor_reset: bool = True) -> None:
-                raise RuntimeError(
-                    "enable failed even after motor_reset; check the diagnostic above. "
-                    "Likely causes: (a) motor controller in latched FAULT state -> hard power-cycle; "
-                    "(b) USB-CAN bus disconnected / wrong COM port; "
-                    "(c) mechanical jam holding the joint outside soft limits."
-                )
-
-        class St:
-            value = "disabled"
-            IDLE = "idle"
-
-        wrapped = _with_soft_precheck(Dummy)
-        obj = wrapped.__new__(wrapped)
-        obj._ht = Ht()
-        obj._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6, 7])
-        obj._joint_motor_ids = [1, 2, 3, 4, 5, 6]
-        obj._gripper_motor_id = 7
-        obj._state = St()
-        obj._missing_motors = [7]
-        # Unbound parent enable() is what SDK servo_start uses when
-        # is_enabled is False: it must dispatch to our _enable_impl.
-        Dummy.enable(obj)
-        self.assertNotIn(7, list(obj._cfg.motor_ids))
-        self.assertNotIn(7, switched)
-        self.assertEqual(sorted(set(switched)), [1, 2, 3, 4, 5, 6])
-        self.assertTrue(obj.is_enabled)
-
-    def test_cfg_motor_ids_proxy_when_assignment_ignored(self) -> None:
-        from types import SimpleNamespace
-
-        from robot_station.adapters.fafu_arm import _CfgMotorIds, _set_cfg_motor_ids
-
-        class Frozen:
-            def __init__(self) -> None:
-                self._ids = [1, 2, 3, 4, 5, 6, 7]
-
-            @property
-            def motor_ids(self) -> list[int]:
-                return list(self._ids)
-
-            @motor_ids.setter
-            def motor_ids(self, _v: list[int]) -> None:
-                return
-
-        robot = SimpleNamespace()
-        robot._cfg = Frozen()
-        _set_cfg_motor_ids(robot, [1, 2, 3, 4, 5, 6])
-        self.assertIsInstance(robot._cfg, _CfgMotorIds)
-        self.assertEqual(list(robot._cfg.motor_ids), [1, 2, 3, 4, 5, 6])
+    def test_recovering_grip_needs_fresh_healthy_feedback(self):
+        arm = FafuArm(required=True, allow_motion=True, controller_cls=FakeFafuController)
+        arm.start()
+        self.addCleanup(arm.stop)
+        self.assertIsNone(arm.set_powered(True))
+        robot = arm._robot
+        ids = list(robot._cfg.motor_ids)
+        robot._missing_motors = [7]
+        self.assertIsNotNone(arm.set_gripper_open(False))
+        robot._missing_motors = []
+        raw = robot.get_motor_states()
+        for field, value in (("age", 300), ("fault", 38), ("valid_mask", 7), ("mode", 0)):
+            with patch.object(raw[7], field, value), patch.object(robot, "get_motor_states", return_value=raw):
+                self.assertIsNotNone(arm.set_gripper_open(False))
+                self.assertFalse(arm.poll().gripper_action)
+        self.assertEqual(robot._cfg.motor_ids, ids)
+        self.assertIsNone(arm.set_gripper_open(False))
+        arm.servo(0.01)
+        self.assertIn("close_gripper", robot.calls)
 
     def test_auto_stays_offline_when_connect_fails(self) -> None:
         class Boom:
@@ -715,8 +295,7 @@ class FafuSimTests(unittest.TestCase):
         finally:
             core.stop()
 
-    def test_sdk_still_defaults_auto_enable_true(self) -> None:
-        """SDK 默认仍会 enable；适配器必须继续显式传 False。"""
+    def test_sdk_defaults_to_explicit_enable(self) -> None:
         try:
             root = resolve_sdk_root()
         except FileNotFoundError:
@@ -726,33 +305,8 @@ class FafuSimTests(unittest.TestCase):
         except RuntimeError as exc:
             self.skipTest(str(exc))
         default = inspect.signature(cls.__init__).parameters["auto_enable"].default
-        self.assertIs(default, True)
-
-        self.assertTrue(callable(getattr(cls, "_controlled_motor_ids", None)))
-        src = inspect.getsource(cls._precheck_communication)
-        self.assertIn("gripper", src.lower())
-        self.assertIn("_mark_gripper_offline", src)
-        self.assertNotIn("raise RuntimeError", src)
-        overlay = ROOT / "robot_station" / "vendor_fafu" / "fafu_robot_controller.py"
-        src_servo = overlay.read_text(encoding="utf-8")
-        self.assertIn("frame_ids", src_servo)
-        self.assertIn("def servo_start", src_servo)
-        src_ids = inspect.getsource(cls._controlled_motor_ids)
-        self.assertIn("_gripper_online", src_ids)
-        from types import SimpleNamespace
-
-        obj = SimpleNamespace(
-            _joint_motor_ids=[1, 2, 3, 4, 5, 6],
-            _has_gripper=True,
-            _gripper_online=False,
-            _gripper_motor_id=7,
-        )
-        self.assertEqual(cls._controlled_motor_ids(obj), [1, 2, 3, 4, 5, 6])
-        obj._gripper_online = True
-        self.assertEqual(cls._controlled_motor_ids(obj), [1, 2, 3, 4, 5, 6, 7])
-        obj._cfg = SimpleNamespace(motor_ids=[1, 2, 3, 4, 5, 6])
-        obj._ht = SimpleNamespace(get_cached_state=lambda _mid: None)
-        self.assertEqual(cls._controlled_motor_ids(obj), [1, 2, 3, 4, 5, 6])
+        self.assertIs(default, False)
+        self.assertFalse(inspect.signature(cls.enable).parameters["allow_motor_reset"].default)
 
     def test_allow_motion_string_false_is_false(self) -> None:
         self.assertFalse(_as_bool("false"))
