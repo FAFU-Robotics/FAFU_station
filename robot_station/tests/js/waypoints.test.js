@@ -153,9 +153,18 @@ async function main() {
       assert.equal(stopped.joint_action.status,"interrupted");
       assert.ok(stopped.feedback_deg[0]<start+24);
       await evaluate('location.hash="#/arm/control"');
-      await wait('document.getElementById("page-arm").classList.contains("on")');
-      const beforeInvalid=await evaluate('StationUI.snapshot().arm.q_deg[0]');
-      await evaluate('const manualInput=document.querySelector("[data-jn=\\"0\\"]");window.manualValue=manualInput.value;manualInput.focus();manualInput.value="";manualInput.dispatchEvent(new Event("input",{bubbles:true}));document.getElementById("btnSendArm").click()');
+      const {manualOnce}=require("./simulation_session.js");
+      const {value:beforeInvalid}=await manualOnce(wait,()=>{
+        const angle=StationUI.snapshot().arm.feedback_deg[0];
+        const input=document.querySelector('[data-jn="0"]');
+        input.focus();
+        input.value="";
+        input.dispatchEvent(new Event("input",{bubbles:true}));
+        document.getElementById("btnSendArm").click();
+        if(input.getAttribute("aria-invalid")!=="true")throw Error("空白关节目标未被拒绝");
+        return angle;
+      },arm=>arm.moving===false && document.querySelector('[data-jn="0"]')?.disabled===false &&
+        !document.getElementById("btnSendArm").disabled);
       await wait('document.querySelector("[data-jn=\\"0\\"]").getAttribute("aria-invalid")==="true"');
       await delay(200);
       assert.ok(Math.abs(await evaluate('StationUI.snapshot().arm.q_deg[0]')-beforeInvalid)<0.6);

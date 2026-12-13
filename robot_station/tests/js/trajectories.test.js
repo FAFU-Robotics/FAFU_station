@@ -292,8 +292,11 @@ async function main() {
       await evaluate('document.getElementById("btnTrajStop").click()');
       await wait('!StationUI.snapshot().arm.replay_active');
       await evaluate('location.hash="#/arm/control"');
-      await wait('document.getElementById("page-arm").classList.contains("on") && !document.getElementById("btnHome").disabled');
-      await evaluate('document.getElementById("armSpeed").value="40";document.getElementById("btnHome").click()');
+      const {manualOnce}=require("./simulation_session.js");
+      await manualOnce(wait,()=>{
+        document.getElementById("armSpeed").value="40";
+        document.getElementById("btnHome").click();
+      },()=>!document.getElementById("btnHome").disabled);
       await wait('StationUI.snapshot().arm.q_deg.every(q=>Math.abs(q)<0.3) && !StationUI.snapshot().arm.moving');
       await evaluate('document.getElementById("armSpeed").value="10";for(const [j,q] of [[0,30],[1,40],[2,40]]){const input=document.querySelectorAll("[data-jn]")[j];input.value=q;input.dispatchEvent(new Event("input",{bubbles:true}));}document.getElementById("btnSendArm").click()');
       await wait('StationUI.snapshot().arm.moving');
@@ -316,21 +319,8 @@ async function main() {
       await evaluate('{const target=document.querySelectorAll("[data-jn]")[0];target.value=50;target.dispatchEvent(new Event("input",{bubbles:true}));}');
       await delay(100);
       assert.ok(Math.abs((await evaluate('StationUI.snapshot().arm.q_deg[0]'))-beforeDrag)<1e-4,"未启用仿真拖动时姿态应保持；允许 JSON 与 float32 遥测的舍入差异");
-      const {manualOnce}=require("./simulation_session.js");
-      // 切回手动页后，等三维视图就绪且多帧读数连续有效，再开始测试焦点和拖动。
-      await wait(`(()=>{
-        const s=StationUI.deviceState(),a=StationUI.snapshot().arm;
-        const ready=s.manual && s.hudAge<100 && a.recording && a.ctrl_mode==="Gravity" &&
-          !document.getElementById("simTeachEnabled").disabled &&
-          document.querySelector("#arm3dHost canvas")?.style.visibility==="visible";
-        if(!ready){window.teachReady=null;return false;}
-        const stamp=StationUI.snapshot().hud_seq;
-        if(!window.teachReady)window.teachReady={stamp,at:performance.now(),loss:controlLosses.at(-1)};
-        const start=window.teachReady;
-        if(start.loss!==controlLosses.at(-1)){window.teachReady=null;return false;}
-        return stamp!==start.stamp && performance.now()-start.at>=250;
-      })()`);
-      await manualOnce(wait,()=>document.getElementById("simTeachEnabled").click());
+      await manualOnce(wait,()=>document.getElementById("simTeachEnabled").click(),
+        arm=>arm.recording && arm.ctrl_mode==="Gravity" && !document.getElementById("simTeachEnabled").disabled);
       await wait('!document.querySelectorAll("[data-jn]")[0].disabled');
       await evaluate(`(()=>{
         const send=WebSocket.prototype.send;

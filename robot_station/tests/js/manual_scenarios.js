@@ -1,5 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
+const {manualOnce}=require("./simulation_session.js");
 
 // Uses the real browser app and a local simulated station; never hardware.
 module.exports = async function({evaluate, wait, run, delay, cdp, screenshot}) {
@@ -17,10 +18,12 @@ module.exports = async function({evaluate, wait, run, delay, cdp, screenshot}) {
     window.manualGoal=q=>q.forEach((value,i)=>{const field=document.querySelector("[data-jn='"+i+"']");field.value=value;field.dispatchEvent(new Event("input",{bubbles:true}));});
     window.manualSpeed=value=>{const field=document.getElementById("armSpeed");field.value=value;field.dispatchEvent(new Event("input",{bubbles:true}));};
   `);
-  await wait('document.getElementById("page-arm").classList.contains("on") && !document.getElementById("btnSendArm").disabled && !StationUI.snapshot().arm.moving');
-
   await run("manual no-op validates before sending any control command", async()=>{
-    await evaluate('manualGoal(StationUI.snapshot().arm.feedback_deg);manualCommands.length=0;document.getElementById("btnSendArm").click()');
+    await manualOnce(wait,()=>{
+      manualGoal(StationUI.snapshot().arm.feedback_deg);
+      manualCommands.length=0;
+      document.getElementById("btnSendArm").click();
+    },arm=>arm.moving===false && !document.getElementById("btnSendArm").disabled);
     assert.deepEqual(await evaluate('manualCommands'), []);
     assert.match(await evaluate('document.getElementById("armAck").textContent'), /已在目标位置/);
     assert.equal(await evaluate('document.getElementById("armAck").classList.contains("tone-ok")'), true);
