@@ -189,7 +189,9 @@ async function main() {
       for(let i=1;i<=8;i++)await cdp("Input.dispatchMouseEvent",{type:"mouseMoved",x:from.x+(to.x-from.x)*i/8,y:from.y+(to.y-from.y)*i/8,button:"left",buttons:1});
       await cdp("Input.dispatchMouseEvent",{type:"mouseReleased",x:to.x,y:to.y,button:"left",clickCount:1});
     };
-    await cdp("Emulation.setDeviceMetricsOverride",{width:1600,height:1200,deviceScaleFactor:1,mobile:false});
+    // 与路点运动测试一致，给无头软件绘制留出余量。截图和独立绘图测试保留原分辨率。
+    const motionTest=process.env.FAFU_REAL_STATION_URL && !process.env.FAFU_UI_SCREENSHOTS;
+    await cdp("Emulation.setDeviceMetricsOverride",{width:1600,height:1200,deviceScaleFactor:motionTest?0.5:1,mobile:false});
     if(process.env.FAFU_REAL_STATION_URL){
       await cdp("Page.enable");
       await cdp("Page.addScriptToEvaluateOnNewDocument",{source:'window.uiTestErrors=[];addEventListener("error",e=>uiTestErrors.push(e.message));addEventListener("unhandledrejection",e=>uiTestErrors.push(String(e.reason)));'});
@@ -294,12 +296,24 @@ async function main() {
       await evaluate('location.hash="#/arm/control"');
       const {manualOnce}=require("./simulation_session.js");
       await manualOnce(wait,()=>{
+        window.beforeHomeId=StationUI.snapshot().arm.joint_action?.id;
         document.getElementById("armSpeed").value="40";
         document.getElementById("btnHome").click();
       },()=>!document.getElementById("btnHome").disabled);
-      await wait('StationUI.snapshot().arm.q_deg.every(q=>Math.abs(q)<0.3) && !StationUI.snapshot().arm.moving');
-      await evaluate('document.getElementById("armSpeed").value="10";for(const [j,q] of [[0,30],[1,40],[2,40]]){const input=document.querySelectorAll("[data-jn]")[j];input.value=q;input.dispatchEvent(new Event("input",{bubbles:true}));}document.getElementById("btnSendArm").click()');
-      await wait('StationUI.snapshot().arm.moving');
+      // 显示角接近零时，回零可能还未确认。核对实测值和准入后只点击一次。
+      await manualOnce(wait,()=>{
+        document.getElementById("armSpeed").value="10";
+        const inputs=document.querySelectorAll("[data-jn]");
+        for(const [j,q] of [[0,30],[1,40],[2,40]]){
+          inputs[j].value=q;
+          inputs[j].dispatchEvent(new Event("input",{bubbles:true}));
+        }
+        document.getElementById("btnSendArm").click();
+      },arm=>arm.joint_action?.status==="confirmed" && arm.joint_action.id &&
+        arm.joint_action.id!==window.beforeHomeId && arm.moving===false &&
+        arm.feedback_deg?.length===6 && arm.feedback_deg.every(q=>Number.isFinite(q) && Math.abs(q)<0.3) &&
+        !document.getElementById("btnSendArm").disabled);
+      await wait('StationUI.snapshot().arm.moving && Math.abs(StationUI.snapshot().arm.target_deg[0]-30)<0.2');
       await delay(150);
       const afterHome=await evaluate('StationUI.snapshot().arm.q_deg');
       assert.ok(afterHome[1]<8,"发送位置必须按速度插值，不能回到复位前的旧目标");
